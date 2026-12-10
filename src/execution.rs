@@ -11,6 +11,7 @@ pub struct Provider {
     pub driver: String,
     pub url: Option<String>,
     pub key_env: Option<String>,
+    pub key: Option<String>,
     #[serde(default)]
     pub options: Map<String, Value>,
 }
@@ -19,7 +20,9 @@ pub fn load_provider(path: &Path) -> Result<ProviderConfig> {
     let p: Provider = State::read(path)?;
     let mut cfg = ProviderConfig::new(p.driver);
     if let Some(url) = p.url { cfg = cfg.url(url); }
+    ensure!(p.key.is_none() || p.key_env.is_none(), "multiple credential sources");
     if let Some(key) = p.key_env { cfg = cfg.key(std::env::var(key)?); }
+    if let Some(key) = p.key { cfg = cfg.key(key); }
     for (key, value) in p.options {
         ensure!(!matches!(key.as_str(), "key" | "driver" | "url"), "reserved provider option");
         cfg = cfg.option(key, value);
@@ -45,6 +48,12 @@ pub struct Job {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub provider_options: Map<String, Value>,
+    #[serde(default)]
+    pub tools: Vec<crate::bridge::ToolDefinition>,
+    #[serde(default)]
+    pub native_tools: Vec<crate::bridge::NativeTool>,
+    #[serde(default)]
+    pub external_inference: bool,
 }
 fn default_timeout() -> u64 { 120 }
 fn default_steps() -> u32 { 20 }
@@ -72,24 +81,72 @@ impl Job {
         ensure!(self.max_tokens != Some(0), "invalid token limit");
         ensure!(self.temperature.is_none_or(|t| t.is_finite() && (0.0..=2.0).contains(&t)), "invalid temperature");
         ensure!(self.top_p.is_none_or(|p| p.is_finite() && (0.0..=1.0).contains(&p)), "invalid top_p");
+        crate::bridge::validate_catalog(&self.tools)?;
+        ensure!(self.native_tools.is_empty() || !self.external_inference, "native tools require a native provider");
         Ok(())
     }
 }
 
-struct Trace(Arc<Mutex<Vec<Value>>>);
+struct Trace {
+    events: Arc<Mutex<Vec<Value>>>,
+    bridge: Option<crate::bridge::Bridge>,
+    definitions: Vec<crate::bridge::ToolDefinition>,
+    external_inference: bool,
+}
 impl StepMiddleware for Trace {
-    fn handle<'a>(&'a self, step: PendingStep, next: Next<'a>) -> BoxFuture<'a, laravel::Result<StepResult>> {
+    fn handle<'a>(&'a self, mut step: PendingStep, next: Next<'a>) -> BoxFuture<'a, laravel::Result<StepResult>> {
         Box::pin(async move {
             let number = step.number;
-            self.0.lock().unwrap().push(json!({"type":"step_started","step":number}));
+            let id = step.invocation_id.clone();
+            let mut allowed = step.tools.names();
+            if let Some(bridge) = &self.bridge {
+                bridge.active()?;
+                let control = bridge.call("before_step", json!({"step":number,"invocation_id":id,"model":step.model,"timeout":step.timeout,"usage":step.usage,"tools":allowed,"final":step.is_final_step})).await?;
+                if let Some(names) = control.get("tools") {
+                    let selected: Vec<String> = serde_json::from_value(names.clone())?;
+                    if selected.iter().any(|n| !allowed.contains(n)) { return Err(laravel::Error::msg("Controller attempted to expand tool grants")); }
+                    allowed = selected;
+                    step = step.only_tools(&allowed.iter().map(String::as_str).collect::<Vec<_>>());
+                }
+                if let Some(instructions) = control.get("instructions_suffix").and_then(Value::as_str) {
+                    step.instructions.push_str("\n");
+                    step.instructions.push_str(instructions);
+                }
+                if control["stop"] == true { return Err(laravel::Error::msg("Execution stopped by controller")); }
+            }
+            if step.is_final_step {
+                allowed.clear();
+                step = step.with_tools(laravel_ai::Tools::new());
+            }
+            let start_event = json!({"type":"step_started","step":number,"invocation_id":id,"model":step.model,"tools":allowed});
+            self.events.lock().unwrap().push(start_event);
             let start = std::time::Instant::now();
-            let result = next.run(step).await;
+            let result = if self.external_inference {
+                let bridge = self.bridge.as_ref().ok_or_else(||laravel::Error::msg("External inference requires controller"))?;
+                let history: Vec<_> = step.messages.iter().map(crate::bridge::message_value).collect();
+                let catalog: Vec<_> = self.definitions.iter().filter(|t|allowed.contains(&t.name)).collect();
+                let raw = bridge.call("infer", json!({"step":number,"invocation_id":id,"model":step.model,"instructions":step.instructions,"history":history,"tools":catalog,"final":step.is_final_step,"timeout":step.timeout})).await?;
+                crate::bridge::inference_response(raw, &allowed, step.is_final_step).map(StepResult::from)
+            } else { next.run(step).await };
             let duration = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             let event = match &result {
-                Ok(result) => json!({"type":"step_completed","step":number,"duration_ms":duration,"usage":result.response().map(|r|r.usage)}),
-                Err(_) => json!({"type":"step_failed","step":number,"duration_ms":duration}),
+                Ok(result) => {
+                    let response = result.response().ok_or_else(||laravel::Error::msg("Generation stopped"))?;
+                    if response.tool_calls.iter().any(|c| !allowed.contains(&c.name)) {
+                        return Err(laravel::Error::msg("Model requested a tool outside the current grant"));
+                    }
+                    let mut seen=std::collections::HashSet::new();
+                    if response.tool_calls.iter().any(|c|c.id.is_empty() || !seen.insert(c.id.clone())) {
+                        return Err(laravel::Error::msg("Invalid tool call identity"));
+                    }
+                    json!({"type":"step_completed","step":number,"invocation_id":id,"duration_ms":duration,"usage":response.usage,"finish_reason":response.finish_reason,"tool_calls":response.tool_calls,"text":response.text})
+                },
+                Err(_) => json!({"type":"step_failed","step":number,"invocation_id":id,"duration_ms":duration}),
             };
-            self.0.lock().unwrap().push(event);
+            if let Some(bridge) = &self.bridge {
+                bridge.call("after_step", event.clone()).await?;
+            }
+            self.events.lock().unwrap().push(event);
             result
         })
     }
@@ -98,6 +155,7 @@ impl StepMiddleware for Trace {
 struct RuntimeAgent {
     job: Job,
     trace: Arc<Mutex<Vec<Value>>>,
+    bridge: Option<crate::bridge::Bridge>,
 }
 impl Agent for RuntimeAgent {
     fn instructions(&self) -> String { self.job.instructions.clone() }
@@ -115,7 +173,18 @@ impl Agent for RuntimeAgent {
     fn temperature(&self) -> Option<f64> { self.job.temperature }
     fn top_p(&self) -> Option<f64> { self.job.top_p }
     fn provider_options(&self, _: &str) -> Map<String, Value> { self.job.provider_options.clone() }
-    fn middleware(&self) -> Vec<Arc<dyn StepMiddleware>> { vec![Arc::new(Trace(self.trace.clone()))] }
+    fn tools(&self, tools: &mut laravel_ai::Tools) {
+        if let Some(bridge) = &self.bridge {
+            for definition in &self.job.tools {
+                // validate_catalog is checked before constructing the agent.
+                tools.add(crate::bridge::RemoteTool::new(definition.clone(), bridge.clone()));
+            }
+        }
+        for t in &self.job.native_tools { t.add(tools); }
+    }
+    fn middleware(&self) -> Vec<Arc<dyn StepMiddleware>> {
+        vec![Arc::new(Trace { events:self.trace.clone(), bridge:self.bridge.clone(), definitions:self.job.tools.clone(), external_inference:self.job.external_inference })]
+    }
 }
 
 fn response_value(r: &AgentResponse) -> Value {
@@ -124,13 +193,21 @@ fn response_value(r: &AgentResponse) -> Value {
 
 pub async fn execute(job: &Job) -> Value {
     let trace = Arc::new(Mutex::new(Vec::new()));
-    let agent = RuntimeAgent { job: job.clone(), trace: trace.clone() };
+    let bridge = std::env::var_os("RUNNER_CONTROLLER_SOCKET").map(crate::bridge::Bridge::new);
+    if (!job.tools.is_empty() || job.external_inference) && bridge.is_none() {
+        return json!({"outcome":"failed","error":"controller_required"});
+    }
+    let agent = RuntimeAgent { job: job.clone(), trace: trace.clone(), bridge:bridge.clone() };
     let start = std::time::Instant::now();
     let mut value = match agent.prompt(&job.input).provider("worker").model(&job.model).timeout(job.timeout).await {
         Ok(r) if r.has_pending_approvals() => json!({"outcome":"unknown","error":"approval_required"}),
+        Ok(r) if r.text.trim().is_empty() || r.steps.last().is_none_or(|s| s.finish_reason != laravel_ai::data::FinishReason::Stop) => {
+            let mut v=response_value(&r); v["outcome"]=json!("failed"); v["error"]=json!("incomplete_generation"); v
+        },
         Ok(r) => response_value(&r),
-        Err(_) => json!({"outcome":"failed","error":"provider_execution_failed"}),
+        Err(_) => json!({"outcome":"unknown","error":"execution_outcome_uncertain"}),
     };
+    if bridge.as_ref().is_some_and(|b| b.is_fenced()) { value["outcome"]=json!("unknown"); value["error"]=json!("controller_outcome_uncertain"); }
     value["duration_ms"] = json!(start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
     value["trace"] = json!(*trace.lock().unwrap());
     value

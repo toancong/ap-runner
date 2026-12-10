@@ -44,6 +44,10 @@ target/release/ap-runner discover
 
 Results are stored in the private state directory. Interrupted claims are not automatically replayed. The discover command reports executable presence, not authentication or availability.
 
+## Controller integration
+
+A trusted local controller can invoke the execute-job command with a private job and result file. Provider configuration is supplied through RUNNER_PROVIDER_CONFIG. Optional RUNNER_CONTROLLER_SOCKET points at a private Unix socket. Requests and responses use a four-byte big-endian length followed by UTF-8 JSON (maximum 16 MiB). Supported requests are before_step, after_step, tool and infer. The controller must reply with an object containing ok: true and result. A lost or invalid response fences subsequent execution; requests are never automatically replayed. The socket and job files must be owned by the trusted operator, not exposed to arbitrary users.
+
 ## Status
 
-Remote controller integration, authenticated transport, CLI inference, tool execution, workspace isolation, sandboxing and durable tool receipts are not implemented yet. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+The local controller interface supports dynamic tool grants, native provider tools and external inference. A remote controller, authenticated transport, CLI-specific adapters, workspace isolation, sandboxing and durable external tool receipts must be supplied separately. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.

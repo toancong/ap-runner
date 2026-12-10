@@ -12,7 +12,7 @@ anyhow = "1"
 fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["process", "time", "signal", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["process", "time", "signal", "macros", "rt-multi-thread", "net", "io-util"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

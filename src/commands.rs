@@ -167,3 +167,14 @@ async fn daemon(#[arg(long)] state: String, #[arg(long)] capacity: Option<usize>
     }
     run(state,capacity.unwrap_or(4)).await.map_err(failure)
 }
+
+/// Execute one job supplied by a trusted local controller.
+#[command("execute-job")]
+async fn execute_job(#[arg(long)] job: String, #[arg(long)] result: String) -> laravel::Result<()> {
+    let path = PathBuf::from(result);
+    if path.exists() { return Err(laravel::Error::msg("Result already exists")); }
+    let job: Job = State::read(&PathBuf::from(job)).map_err(failure)?;
+    job.validate().map_err(failure)?;
+    let value = crate::execution::execute(&job).await;
+    State::write(&path, &value).map_err(failure)
+}
