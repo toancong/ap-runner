@@ -1,0 +1,169 @@
+use anyhow::{Result, ensure};
+use laravel::console::{command, Console};
+use serde_json::{Value, json};
+use std::{path::PathBuf, collections::HashMap, time::Duration};
+use tokio::process::{Child, Command};
+use crate::{execution::{Job, Provider}, state::State};
+
+fn failure(_: anyhow::Error) -> laravel::Error { laravel::Error::msg("Runner operation failed; inspect private state and configuration.") }
+fn open(path: &str) -> Result<State> { State::open(&PathBuf::from(path)) }
+
+/// Initialize private state and a local execution identity.
+#[command("register")]
+async fn register(#[arg(long)] state: String, console: &mut Console) -> laravel::Result<()> {
+    let state = open(&state).map_err(failure)?;
+    let _guard = state.lock("manager").map_err(failure)?;
+    let path = state.root().join("identity.json");
+    if !path.exists() {
+        State::write(&path, &json!({"id":uuid::Uuid::new_v4().to_string()})).map_err(failure)?;
+    }
+    console.line("Local identity initialized.");
+    Ok(())
+}
+
+/// Discover installed command-line providers without authenticating or running them.
+#[command("discover")]
+async fn discover(console: &mut Console) -> laravel::Result<()> {
+    let names = ["codex", "claude", "agy", "copilot"];
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let found: Vec<_> = names.iter().map(|name| {
+        use std::os::unix::fs::PermissionsExt;
+        let installed = std::env::split_paths(&paths).any(|p| std::fs::metadata(p.join(*name)).is_ok_and(|m|m.is_file() && m.permissions().mode() & 0o111 != 0));
+        json!({"name":name,"installed":installed})
+    }).collect();
+    console.line(serde_json::to_string_pretty(&found)?);
+    Ok(())
+}
+
+/// Install a local provider configuration from a JSON file.
+#[command("configure-provider")]
+async fn configure_provider(#[arg(long)] state: String, #[arg(long)] name: String, #[arg(long)] file: String, console: &mut Console) -> laravel::Result<()> {
+    let state = open(&state).map_err(failure)?;
+    let value: Value = State::read(&PathBuf::from(file)).map_err(failure)?;
+    serde_json::from_value::<Provider>(value.clone())?;
+    State::write(&state.path("providers", &name).map_err(failure)?, &value).map_err(failure)?;
+    console.line("Provider configuration saved.");
+    Ok(())
+}
+
+/// Enqueue an execution request.
+#[command("submit")]
+async fn submit(#[arg(long)] state: String, #[arg(long)] file: String, console: &mut Console) -> laravel::Result<()> {
+    let state = open(&state).map_err(failure)?;
+    let job: Job = State::read(&PathBuf::from(file)).map_err(failure)?;
+    job.validate().map_err(failure)?;
+    let provider = state.path("providers", &job.provider).map_err(failure)?;
+    if !provider.is_file() { return Err(laravel::Error::msg("Provider is not configured")); }
+    let id = uuid::Uuid::new_v4().to_string();
+    State::write(&state.path("queue", &id).map_err(failure)?, &job).map_err(failure)?;
+    console.line(id);
+    Ok(())
+}
+
+/// Display queue and receipt counts.
+#[command("summary")]
+async fn summary(#[arg(long)] state: String, console: &mut Console) -> laravel::Result<()> {
+    let state = open(&state).map_err(failure)?;
+    console.line(json!({"queued":state.ids("queue").map_err(failure)?.len(),"running":state.ids("running").map_err(failure)?.len(),"results":state.ids("results").map_err(failure)?.len()}).to_string());
+    Ok(())
+}
+
+/// Execute a claimed job in an isolated process.
+#[command("worker")]
+async fn worker(#[arg(long)] state: String, #[arg(long)] id: String) -> laravel::Result<()> {
+    let state = open(&state).map_err(failure)?;
+    let _guard = state.lock(&format!("worker-{id}")).map_err(failure)?;
+    let result = state.path("results", &id).map_err(failure)?;
+    if result.exists() { return Err(laravel::Error::msg("Job already has a terminal receipt")); }
+    let job: Job = State::read(&state.path("running", &id).map_err(failure)?).map_err(failure)?;
+    job.validate().map_err(failure)?;
+    let provider_path = state.path("providers", &job.provider).map_err(failure)?;
+    if std::env::var_os("RUNNER_PROVIDER_CONFIG").as_deref() != Some(provider_path.as_os_str()) {
+        return Err(laravel::Error::msg("Worker provider scope mismatch"));
+    }
+    let value = crate::execution::execute(&job).await;
+    State::write(&result, &value).map_err(failure)?;
+    Ok(())
+}
+
+fn settle(state: &State, id: &str) -> Result<()> {
+    let path = state.path("results", id)?;
+    if !path.exists() {
+        State::write(&path, &json!({"outcome":"unknown","error":"worker_outcome_uncertain"}))?;
+    }
+    let running = state.path("running", id)?;
+    if running.exists() { std::fs::remove_file(running)?; }
+    Ok(())
+}
+
+async fn tick(state: &State, children: &mut HashMap<String, Child>, capacity: usize, draining: bool) -> Result<()> {
+    let mut done = Vec::new();
+    for (id, child) in children.iter_mut() {
+        if child.try_wait()?.is_some() { done.push(id.clone()); }
+    }
+    for id in done {
+        settle(state, &id)?;
+        children.remove(&id);
+    }
+    // A previous manager may have died mid-execution. Never replay a claimed job.
+    for id in state.ids("running")? {
+        if !children.contains_key(&id) {
+            if let Ok(_worker) = state.lock(&format!("worker-{id}")) { settle(state, &id)?; }
+        }
+    }
+    if draining { return Ok(()); }
+    let occupied = state.ids("running")?.len();
+    for id in state.ids("queue")?.into_iter().take(capacity.saturating_sub(occupied)) {
+        let job: Job = match State::read(&state.path("queue",&id)?) {
+            Ok(job) => job,
+            Err(_) => {
+                state.claim(&id)?;
+                State::write(&state.path("results",&id)?, &json!({"outcome":"failed","error":"invalid_job"}))?;
+                settle(state,&id)?;
+                continue;
+            }
+        };
+        state.claim(&id)?;
+        if job.validate().is_err() || !state.path("providers",&job.provider)?.is_file() {
+            State::write(&state.path("results",&id)?, &json!({"outcome":"failed","error":"invalid_job_or_provider"}))?;
+            settle(state,&id)?;
+            continue;
+        }
+        let child = Command::new(std::env::current_exe()?)
+            .args(["worker","--state"]).arg(state.root()).args(["--id",&id])
+            .env("RUNNER_PROVIDER_CONFIG",state.path("providers",&job.provider)?)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .kill_on_drop(true).spawn();
+        match child {
+            Ok(child) => { children.insert(id,child); }
+            Err(_) => { settle(state,&id)?; }
+        }
+    }
+    Ok(())
+}
+
+/// Run a bounded manager with graceful draining.
+#[command("daemon")]
+async fn daemon(#[arg(long)] state: String, #[arg(long)] capacity: Option<usize>) -> laravel::Result<()> {
+    async fn run(state: String, capacity: usize) -> Result<()> {
+        ensure!((1..=256).contains(&capacity),"invalid capacity");
+        let state = open(&state)?;
+        ensure!(state.root().join("identity.json").is_file(),"register first");
+        let _guard = state.lock("manager")?;
+        let mut children = HashMap::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
+        let mut draining = false;
+        loop {
+            tokio::select! {
+                _ = &mut interrupt, if !draining => { draining=true; }
+                _ = term.recv(), if !draining => { draining=true; }
+                _ = interval.tick() => { tick(&state,&mut children,capacity,draining).await?; }
+            }
+            if draining && children.is_empty() { return Ok(()); }
+        }
+    }
+    run(state,capacity.unwrap_or(4)).await.map_err(failure)
+}

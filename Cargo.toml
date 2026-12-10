@@ -1,0 +1,19 @@
+[package]
+name = "ap-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+laravel-ai = { git = "https://github.com/toancong/ap-runner.git", rev = "c207b9b8974e0e6bf4154cb8506ab591cab2fe95" }
+laravel-rust = { version = "0.3", default-features = false, features = ["database", "database-sqlite"] }
+anyhow = "1"
+fs2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["process", "time", "signal", "macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
