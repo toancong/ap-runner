@@ -1,0 +1,46 @@
+[package]
+name = "laravel-ai"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Agents, tools, streaming, conversations, every provider, media, embeddings and MCP tools for Laravel Rust: a port of Laravel AI."
+repository = "https://github.com/rivervo/laravel-ai"
+readme = "README.md"
+keywords = ["laravel", "ai", "llm", "agents", "embeddings"]
+categories = ["web-programming", "api-bindings"]
+include = ["src/**", "database/migrations/**", "Cargo.toml", "README.md", "LICENSE.md", "CHANGELOG.md", "rustfmt.toml"]
+
+[features]
+## Enables Laravel's SQLite driver. Applications usually enable their driver on `laravel-rust`
+## themselves, so these features only matter when nothing else selects a driver.
+sqlite = ["laravel-rust/database-sqlite"]
+## Enables Laravel's PostgreSQL driver.
+postgres = ["laravel-rust/database-postgres"]
+## Enables Laravel's MySQL and MariaDB driver.
+mysql = ["laravel-rust/database-mysql"]
+## Lets agents call the tools of a Laravel MCP server: `McpServerTool`.
+mcp = ["dep:laravel-mcp"]
+
+[dependencies]
+laravel-rust = { version = "0.3", default-features = false, features = ["database"] }
+async-stream = "0.3"
+laravel-mcp = { version = "0.4", optional = true }
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["net", "rt"] }
+md-5 = "0.11"
+sha2 = "0.11"
+serde_yaml = "0.9"
+inventory = "0.3"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.3", default-features = false, features = ["database", "database-sqlite"] }
+
+[package.metadata.docs.rs]
+features = ["sqlite"]
