@@ -1,6 +1,6 @@
 # Runner
 
-A reusable Rust runtime library and standalone CLI for executing AI agent workloads. The runtime uses [Laravel AI Rust](https://github.com/rivervo/laravel-ai) directly, preserving its agent, provider, tool, middleware and usage semantics.
+A reusable Rust runtime library and standalone CLI for executing AI agent workloads. The runtime uses a reviewed, repository-owned snapshot of [Laravel AI Rust](https://github.com/rivervo/laravel-ai), preserving its agent, provider, tool, middleware and usage semantics.
 
 ## Build
 
@@ -10,7 +10,7 @@ Install a Rust toolchain supported by the SDK (Rust 1.99 or later).
 cargo build --release
 ```
 
-The original Laravel AI SDK revision is pinned in `Cargo.toml`. The historical `upstream` snapshot is retained for old revisions only; new builds depend directly on the original SDK. Changes to the SDK should be contributed to its upstream project rather than duplicated here.
+The `upstream` branch retains a repository-owned snapshot of Laravel AI Rust, including its original license. The runtime on `main` depends on an exact commit of that snapshot, not the moving branch or the original remote repository. This keeps existing builds independent of upstream repository changes or removal. The snapshot is updated only deliberately after review and compatibility testing; existing pinned commits must remain reachable. It is a backup mirror, not a second runtime development branch. Current snapshot `c207b9b8974e0e6bf4154cb8506ab591cab2fe95` preserves the source tree of original revision `2a72ddcfe35dafb71d748ac7cadb5b47ae9717b2` (Laravel AI Rust 0.4.0). Prefer contributing fixes to the original project rather than introducing untracked divergence in the mirror.
 
 ## Library integration
 
