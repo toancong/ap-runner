@@ -10,6 +10,8 @@ use std::process::ExitCode;
 fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_providers(|p| { p.add(AiServiceProvider); })
+        // The framework auto-discovers the `app` crate, not a custom binary crate.
+        .with_services(|registrar| { registrar.discover(env!("CARGO_CRATE_NAME")); })
         .with_config(|config, _| {
             // Each worker has its own process and immutable provider configuration.
             if let Ok(path) = std::env::var("RUNNER_PROVIDER_CONFIG") {
