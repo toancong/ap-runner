@@ -191,25 +191,37 @@ fn response_value(r: &AgentResponse) -> Value {
     json!({"outcome":"completed","invocation_id":r.invocation_id,"text":r.text,"usage":r.usage,"meta":r.meta,"steps":r.steps,"tool_calls":r.tool_calls(),"tool_results":r.tool_results()})
 }
 
+/// Stable failure categories in a runtime execution receipt. Provider-specific
+/// error classification is separate from these conservative outcome categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionErrorCode {
+    ControllerRequired,
+    ApprovalRequired,
+    IncompleteGeneration,
+    ExecutionOutcomeUncertain,
+    ControllerOutcomeUncertain,
+}
+
 /// Execute a validated job in an active Laravel application context configured
 /// with the worker provider. The optional controller is scoped to this process.
 pub async fn execute(job: &Job) -> Value {
     let trace = Arc::new(Mutex::new(Vec::new()));
     let bridge = std::env::var_os("RUNNER_CONTROLLER_SOCKET").map(crate::bridge::Bridge::new);
     if (!job.tools.is_empty() || job.external_inference) && bridge.is_none() {
-        return json!({"outcome":"failed","error":"controller_required"});
+        return json!({"outcome":"failed","error":ExecutionErrorCode::ControllerRequired});
     }
     let agent = RuntimeAgent { job: job.clone(), trace: trace.clone(), bridge:bridge.clone() };
     let start = std::time::Instant::now();
     let mut value = match agent.prompt(&job.input).provider("worker").model(&job.model).timeout(job.timeout).await {
-        Ok(r) if r.has_pending_approvals() => json!({"outcome":"unknown","error":"approval_required"}),
+        Ok(r) if r.has_pending_approvals() => json!({"outcome":"unknown","error":ExecutionErrorCode::ApprovalRequired}),
         Ok(r) if r.text.trim().is_empty() || r.steps.last().is_none_or(|s| s.finish_reason != laravel_ai::data::FinishReason::Stop) => {
-            let mut v=response_value(&r); v["outcome"]=json!("failed"); v["error"]=json!("incomplete_generation"); v
+            let mut v=response_value(&r); v["outcome"]=json!("failed"); v["error"]=json!(ExecutionErrorCode::IncompleteGeneration); v
         },
         Ok(r) => response_value(&r),
-        Err(_) => json!({"outcome":"unknown","error":"execution_outcome_uncertain"}),
+        Err(_) => json!({"outcome":"unknown","error":ExecutionErrorCode::ExecutionOutcomeUncertain}),
     };
-    if bridge.as_ref().is_some_and(|b| b.is_fenced()) { value["outcome"]=json!("unknown"); value["error"]=json!("controller_outcome_uncertain"); }
+    if bridge.as_ref().is_some_and(|b| b.is_fenced()) { value["outcome"]=json!("unknown"); value["error"]=json!(ExecutionErrorCode::ControllerOutcomeUncertain); }
     value["duration_ms"] = json!(start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
     value["trace"] = json!(*trace.lock().unwrap());
     value

@@ -4,10 +4,10 @@ A reusable Rust runtime library and standalone CLI for executing AI agent worklo
 
 ## Build
 
-Install a Rust toolchain supported by the SDK (Rust 1.99 or later).
+Install the pinned stable Rust toolchain (1.100.1); the committed Cargo.lock records the tested dependency resolution.
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ```
 
 The `upstream` branch retains a repository-owned snapshot of Laravel AI Rust, including its original license. The runtime on `main` depends on an exact commit of that snapshot, not the moving branch or the original remote repository. This keeps existing builds independent of upstream repository changes or removal. The snapshot is updated only deliberately after review and compatibility testing; existing pinned commits must remain reachable. It is a backup mirror, not a second runtime development branch. Current snapshot `c207b9b8974e0e6bf4154cb8506ab591cab2fe95` preserves the source tree of original revision `2a72ddcfe35dafb71d748ac7cadb5b47ae9717b2` (Laravel AI Rust 0.4.0). Prefer contributing fixes to the original project rather than introducing untracked divergence in the mirror.
@@ -24,6 +24,8 @@ ap-runner = { git = "https://github.com/toancong/ap-runner.git", rev = "<reviewe
 Cargo resolves the library and its SDK dependencies during a normal build. No separate binary installation or Git checkout is required. Commit the consuming application's Cargo.lock and build with `--locked`.
 
 The public library exposes `application()`, `run_cli()`, `execution::{Job, Provider, load_provider, execute}`, `ToolDefinition`, `NativeTool`, and the underlying `laravel_ai` crate. `execute` expects a validated job and an active Laravel application context configured for the worker provider. `run_cli()` is a synchronous entrypoint; call it before entering an existing asynchronous runtime. Consumers may spawn their own executable in a separate process to run worker commands. Keep provider credentials scoped to that process. Process isolation alone is not a security sandbox.
+
+See `examples/validate_job.rs` for a typed job and tool schema validation example. The execution receipt preserves its JSON contract; `execution::ExecutionErrorCode` enumerates the known runtime failure codes.
 
 The standalone CLI is a thin entrypoint using the same library. Compatibility is tested against the pinned Laravel AI SDK; this does not imply that every upstream capability is exposed by the runner.
 

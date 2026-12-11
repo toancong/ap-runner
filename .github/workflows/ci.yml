@@ -17,18 +17,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.100.1'
-      # Bootstrap only until the first generated lockfile is committed.
-      - name: Resolve lockfile
-        run: |
-          if [ ! -f Cargo.lock ]; then
-            cargo generate-lockfile
-            echo 'BEGIN_GENERATED_CARGO_LOCK'
-            cat Cargo.lock
-            echo 'END_GENERATED_CARGO_LOCK'
-          fi
+          components: clippy
       - run: cargo test --locked --all-targets
       - run: cargo build --locked --release
       - run: cargo doc --locked --no-deps
+      - run: cargo clippy --locked --all-targets
       - uses: actions/upload-artifact@v4
         if: always()
         with:
