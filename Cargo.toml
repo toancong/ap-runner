@@ -3,10 +3,13 @@ name = "ap-runner"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
+description = "Reusable Rust runtime and CLI for AI agent workloads"
+repository = "https://github.com/toancong/ap-runner"
+readme = "README.md"
 publish = false
 
 [dependencies]
-laravel-ai = { git = "https://github.com/toancong/ap-runner.git", rev = "c207b9b8974e0e6bf4154cb8506ab591cab2fe95" }
+laravel-ai = { git = "https://github.com/rivervo/laravel-ai.git", rev = "2a72ddcfe35dafb71d748ac7cadb5b47ae9717b2" }
 laravel-rust = { version = "0.3", default-features = false, features = ["database", "database-sqlite"] }
 anyhow = "1"
 fs2 = "0.4"

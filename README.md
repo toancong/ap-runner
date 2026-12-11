@@ -1,6 +1,6 @@
 # Runner
 
-A standalone Rust runtime for executing AI agent workloads. The runtime uses Laravel AI Rust from the maintained SDK snapshot in this repository.
+A reusable Rust runtime library and standalone CLI for executing AI agent workloads. The runtime uses [Laravel AI Rust](https://github.com/rivervo/laravel-ai) directly, preserving its agent, provider, tool, middleware and usage semantics.
 
 ## Build
 
@@ -10,7 +10,22 @@ Install a Rust toolchain supported by the SDK (Rust 1.99 or later).
 cargo build --release
 ```
 
-The SDK revision is pinned in Cargo.toml. The SDK source and its original license are available in the upstream branch.
+The original Laravel AI SDK revision is pinned in `Cargo.toml`. The historical `upstream` snapshot is retained for old revisions only; new builds depend directly on the original SDK. Changes to the SDK should be contributed to its upstream project rather than duplicated here.
+
+## Library integration
+
+Add the runtime using an ordinary Cargo Git dependency pinned to a reviewed revision:
+
+```toml
+[dependencies]
+ap-runner = { git = "https://github.com/toancong/ap-runner.git", rev = "<reviewed-commit>" }
+```
+
+Cargo resolves the library and its SDK dependencies during a normal build. No separate binary installation or Git checkout is required. Commit the consuming application's Cargo.lock and build with `--locked`.
+
+The public library exposes `application()`, `run_cli()`, `execution::{Job, Provider, load_provider, execute}`, `ToolDefinition`, `NativeTool`, and the underlying `laravel_ai` crate. `execute` expects a validated job and an active Laravel application context configured for the worker provider. `run_cli()` is a synchronous entrypoint; call it before entering an existing asynchronous runtime. Consumers may spawn their own executable in a separate process to run worker commands. Keep provider credentials scoped to that process. Process isolation alone is not a security sandbox.
+
+The standalone CLI is a thin entrypoint using the same library. Compatibility is tested against the pinned Laravel AI SDK; this does not imply that every upstream capability is exposed by the runner.
 
 ## Local execution
 

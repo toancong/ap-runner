@@ -191,6 +191,8 @@ fn response_value(r: &AgentResponse) -> Value {
     json!({"outcome":"completed","invocation_id":r.invocation_id,"text":r.text,"usage":r.usage,"meta":r.meta,"steps":r.steps,"tool_calls":r.tool_calls(),"tool_results":r.tool_results()})
 }
 
+/// Execute a validated job in an active Laravel application context configured
+/// with the worker provider. The optional controller is scoped to this process.
 pub async fn execute(job: &Job) -> Value {
     let trace = Arc::new(Mutex::new(Vec::new()));
     let bridge = std::env::var_os("RUNNER_CONTROLLER_SOCKET").map(crate::bridge::Bridge::new);

@@ -15,5 +15,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all-targets
-      - run: cargo build --release
+        with:
+          toolchain: '1.100.1'
+      # Bootstrap only until the first generated lockfile is committed.
+      - name: Resolve lockfile
+        run: |
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+            echo 'BEGIN_GENERATED_CARGO_LOCK'
+            cat Cargo.lock
+            echo 'END_GENERATED_CARGO_LOCK'
+          fi
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+      - run: cargo doc --locked --no-deps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: ignore
