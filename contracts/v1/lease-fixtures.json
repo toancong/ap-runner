@@ -1,0 +1,168 @@
+{
+  "offer": {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "job-a",
+    "attempt_id": "attempt-a",
+    "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+    "request_json": "{\"mode\":\"api_inference\",\"provider\":{\"driver\":\"openai-compatible\",\"model\":\"fixture-model\",\"resolution\":{\"type\":\"local_profile\",\"ref\":\"fixture-profile\"}},\"input\":\"Classify the item.\",\"limits\":{\"timeout_ms\":2000,\"max_steps\":1,\"max_output_tokens\":20},\"output\":{\"kind\":\"text\"}}"
+  },
+  "valid": {
+    "renew": {
+      "version": 1,
+      "registration_id": "registration-a",
+      "lease_token": "fixture-proof-a",
+      "job_key": "job-a",
+      "attempt_id": "attempt-a",
+      "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+      "revision": 0
+    },
+    "continue": {
+      "version": 1,
+      "type": "job_control",
+      "job_key": "job-a",
+      "attempt_id": "attempt-a",
+      "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+      "revision": 1,
+      "action": "continue",
+      "lease_expires_at": 1810000101
+    },
+    "cancel": {
+      "version": 1,
+      "type": "job_control",
+      "job_key": "job-a",
+      "attempt_id": "attempt-a",
+      "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+      "revision": 2,
+      "action": "cancel"
+    },
+    "fence": {
+      "version": 1,
+      "type": "job_control",
+      "job_key": "job-a",
+      "attempt_id": "attempt-a",
+      "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+      "revision": 2,
+      "action": "fence"
+    }
+  },
+  "invalid": [
+    {
+      "name": "wrong_version",
+      "value": {
+        "version": 2,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 1,
+        "action": "continue",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "different_job",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-b",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 1,
+        "action": "continue",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "different_attempt",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-b",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 1,
+        "action": "continue",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "different_digest",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "revision": 1,
+        "action": "continue",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "skipped_revision",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 2,
+        "action": "continue",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "stale_revision",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 0,
+        "action": "continue",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "missing_expiry",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 1,
+        "action": "continue"
+      }
+    },
+    {
+      "name": "unknown_action",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 1,
+        "action": "hold",
+        "lease_expires_at": 1810000101
+      }
+    },
+    {
+      "name": "unrecognized_field",
+      "value": {
+        "version": 1,
+        "type": "job_control",
+        "job_key": "job-a",
+        "attempt_id": "attempt-a",
+        "request_sha256": "78242ea4f26d4f423d4f23c7218d77568a26047047f87590042d340fa1ec2ae9",
+        "revision": 1,
+        "action": "continue",
+        "lease_expires_at": 1810000101,
+        "unrecognized": true
+      }
+    }
+  ]
+}

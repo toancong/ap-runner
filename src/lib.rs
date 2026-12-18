@@ -8,6 +8,7 @@ mod bridge;
 mod commands;
 pub mod controller;
 pub mod controller_jobs;
+pub mod controller_guard;
 pub mod controller_probe;
 pub mod controller_transport;
 pub mod execution;

@@ -356,6 +356,7 @@ impl Client {
         policy: &crate::controller_probe::ProbePolicy<'_>,
         json_output: bool,
     ) -> Result<bool> {
+        use crate::controller_guard::{GuardState, LeaseUpdate, supervise};
         use crate::controller_jobs::{ControllerScope, JobLedger};
         use crate::controller_probe::{
             ProbeOutbox, RestartState, error_receipt, execute_once, from_execution,
@@ -429,13 +430,42 @@ impl Client {
                     "unknown",
                 )
             } else {
-                let remaining = claim
+                let original_remaining = claim
                     .lease_expires_at
                     .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-                let prepared = if json_output {
-                    policy.prepare_json(&claim.offer, remaining)
+                let active_lease = if json_output {
+                    let renewal = tokio::time::timeout(
+                        Duration::from_secs(original_remaining),
+                        self.renew_execution_lease(
+                            &base,
+                            &session,
+                            &claim.offer,
+                            &claim.lease_token,
+                            0,
+                        ),
+                    )
+                    .await
+                    .unwrap_or(LeaseUpdate::Unavailable);
+                    match renewal {
+                        LeaseUpdate::Continue {
+                            revision,
+                            remaining,
+                        } => Some((revision, remaining)),
+                        LeaseUpdate::Stop => {
+                            outbox.clear(alias)?;
+                            anyhow::bail!("controller fenced the claim before execution")
+                        }
+                        LeaseUpdate::Unavailable => {
+                            anyhow::bail!("no authenticated lease before execution")
+                        }
+                    }
                 } else {
-                    policy.prepare(&claim.offer, remaining)
+                    None
+                };
+                let prepared = if let Some((_, remaining)) = active_lease {
+                    policy.prepare_json(&claim.offer, remaining.as_secs())
+                } else {
+                    policy.prepare(&claim.offer, original_remaining)
                 };
                 match prepared {
                     Ok(job) => match reserve_probe(store.state.root(), record.id())? {
@@ -447,9 +477,47 @@ impl Client {
                             "unknown",
                         ),
                         RestartState::New => {
-                            match execute_once(store.state.root(), record.id(), &job, policy.driver)
+                            let work =
+                                execute_once(store.state.root(), record.id(), &job, policy.driver);
+                            let execution = if let Some((revision, remaining)) = active_lease {
+                                match supervise(
+                                    work,
+                                    revision,
+                                    remaining,
+                                    Duration::from_secs(10),
+                                    |last| {
+                                        self.renew_execution_lease(
+                                            &base,
+                                            &session,
+                                            &claim.offer,
+                                            &claim.lease_token,
+                                            last,
+                                        )
+                                    },
+                                )
                                 .await
-                            {
+                                {
+                                    GuardState::Finished(result) => result,
+                                    GuardState::Uncertain => {
+                                        Err(anyhow::anyhow!("lease or provider outcome uncertain"))
+                                    }
+                                    GuardState::Stopped => {
+                                        let fenced = error_receipt(
+                                            &claim.offer,
+                                            "unknown",
+                                            "controller_fenced",
+                                            "outcome_uncertain",
+                                            "unknown",
+                                        );
+                                        ledger.commit_receipt(&scope, &fenced)?;
+                                        outbox.clear(alias)?;
+                                        anyhow::bail!("controller fenced the running claim");
+                                    }
+                                }
+                            } else {
+                                work.await
+                            };
+                            match execution {
                                 Ok(response) if json_output => from_json_execution(
                                     &claim.offer,
                                     policy.driver,
@@ -499,6 +567,54 @@ impl Client {
         ReceiptAck::decode(&ack)?;
         outbox.clear(alias)?;
         Ok(true)
+    }
+
+    async fn renew_execution_lease(
+        &self,
+        base: &Url,
+        session: &Session,
+        offer: &serde_json::Value,
+        proof: &str,
+        previous: u64,
+    ) -> crate::controller_guard::LeaseUpdate {
+        use crate::controller_guard::LeaseUpdate;
+        use crate::controller_transport::{LeaseAction, LeaseControl, RENEW_PATH, RenewRequest};
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+        };
+        let Ok(path) = base.join(RENEW_PATH) else {
+            return LeaseUpdate::Unavailable;
+        };
+        let Ok(body) = RenewRequest::new(&session.registration_id, proof, offer, previous) else {
+            return LeaseUpdate::Unavailable;
+        };
+        // If the response was lost, retry the exact presented revision once.
+        for _ in 0..2 {
+            let Ok(bytes) = self
+                .post_bytes(path.clone(), &body, Some(&session.access_token), 4096)
+                .await
+            else {
+                continue;
+            };
+            let Ok(at) = now() else {
+                return LeaseUpdate::Unavailable;
+            };
+            let Ok(response) = LeaseControl::decode(&bytes, offer, previous, at) else {
+                return LeaseUpdate::Unavailable;
+            };
+            return match response.action {
+                LeaseAction::Continue => LeaseUpdate::Continue {
+                    revision: response.revision,
+                    remaining: Duration::from_secs(
+                        response.lease_expires_at.unwrap_or(at).saturating_sub(at),
+                    ),
+                },
+                LeaseAction::Cancel | LeaseAction::Fence => LeaseUpdate::Stop,
+            };
+        }
+        LeaseUpdate::Unavailable
     }
 
     async fn post<T: Serialize, R: DeserializeOwned>(

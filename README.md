@@ -108,3 +108,12 @@ returns a strict JSON object candidate. The offered schema guides inference;
 the controller still owns authoritative schema and business validation.
 The local outbox can resend the same receipt after transport interruption.
 This command does not enable daemon scheduling, lease renewal or CLI execution.
+
+For a short attended polling session, use the same profile options with
+`controller-json-loop`. Set `--max-jobs`, `--idle-polls`, and
+`--interval-seconds` to bound the session. The loop drains its current job on
+SIGTERM or SIGINT before exiting rather than claiming more work. JSON jobs
+require an authenticated lease renewal before starting and renew during work;
+a fence stops the local execution and uncertain provider outcomes are never
+replayed automatically. This is a single-controller loop, not a replacement
+for a multi-controller production service.

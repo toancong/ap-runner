@@ -96,6 +96,34 @@ async fn controller_json_once(
     Ok(())
 }
 
+/// Poll one controller over a bounded number of JSON jobs with graceful drain.
+#[command("controller-json-loop")]
+async fn controller_json_loop(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
+    #[arg(long)] driver: String, #[arg(long)] model: String, #[arg(long)] max_jobs: Option<u16>,
+    #[arg(long)] idle_polls: Option<u16>, #[arg(long)] interval_seconds: Option<u64>, console: &mut Console,
+) -> laravel::Result<()> {
+    async fn run(
+        state: String, alias: &str, policy: &crate::controller_probe::ProbePolicy<'_>,
+        max_jobs: u16, idle_polls: u16, interval_seconds: u64,
+    ) -> Result<crate::controller_guard::LoopSummary> {
+        ensure!((1..=64).contains(&max_jobs) && (1..=20).contains(&idle_polls)
+            && (5..=120).contains(&interval_seconds), "invalid controller loop bounds");
+        let store = crate::controller::Store::open(PathBuf::from(state).as_path())?;
+        let client = crate::controller::Client::new()?;
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let shutdown = async { tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} } };
+        crate::controller_guard::bounded_work_loop(shutdown,max_jobs,idle_polls,
+            Duration::from_secs(interval_seconds), || client.run_json_job(&store,alias,policy)).await
+    }
+    let policy=crate::controller_probe::ProbePolicy{profile:&profile,driver:&driver,model:&model};
+    let summary=run(state,&alias,&policy,max_jobs.unwrap_or(8),idle_polls.unwrap_or(3),
+        interval_seconds.unwrap_or(15)).await.map_err(failure)?;
+    console.line(format!("Acknowledged receipts: {}; drained: {}.",summary.completed,summary.drained));
+    Ok(())
+}
+
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
 async fn discover(console: &mut Console) -> laravel::Result<()> {

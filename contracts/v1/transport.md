@@ -1,8 +1,8 @@
-# Runner v1: poll, lease proof and terminal receipt
+# Runner v1: poll, lease renewal and terminal receipt
 
-The Runner repository owns these envelopes. Both endpoints are HTTPS JSON
+The Runner repository owns these envelopes. These endpoints are HTTPS JSON
 POSTs relative to the controller's configured base ending in /runner/v1/.
-Use the active access token in the Authorization: Bearer header on both.
+Use the active access token in the Authorization: Bearer header on every request.
 No automatic redirects, credential logging or changes of controller origin
 are permitted. The trusted controller determines the app/workspace/tenant
 scope bound to each registration; registration_id is a correlation field,
@@ -26,11 +26,38 @@ then records the offer durably before execution. Persisted offer identity
 alone is not permission to invoke again after a crash. If an invoked attempt
 is uncertain, fence it instead of assuming the provider was never called.
 
-This bounded transport slice does not renew leases: Controllers must
-budget a lease for the allowed execution and settlement, and the Runner
-rejects a lease already expired on receipt. Controllers must not assign
-new work on expired leases; the Runner must not promote incomplete outputs.
-A future renewing daemon would need a separate agreed control loop.
+The initial claim starts at revision 0. Jobs and receipts remain bound to
+the original execution identity and lease proof even when authority is renewed.
+
+## POST renew
+
+The request contains version, registration_id, the original lease_token,
+job_key, attempt_id, request_sha256, and the last accepted revision. Retries
+of the same unresolved request present the same revision and proof.
+Authenticate the active registration before looking up the lease. Check
+the original correlation fields and bound registration, not just a token
+or a revision number.
+
+The response is a v1 job_control containing the same job key, attempt and
+request digest. Its revision is exactly the presented revision plus one.
+A successful continue carries lease_expires_at in Unix seconds, strictly
+later than the runner's current time when accepted. A cancel or fence
+carries no expiry; an explicit null is invalid too. Apply responses only
+to the outstanding request. Neither a stale nor a skipped revision
+authorizes continuing work.
+
+The controller commits each renewal outcome once. If a response is lost,
+the exact still-authorized retry returns the already committed control
+message; it does not grant a longer expiry or advance a second revision.
+A changed correlation or token is not a retry. A cancelled, fenced, or
+expired execution cannot be made active again by a delayed renewal or
+result. Do not assume an expired worker never reached its provider.
+
+The runner stops when cancellation, fencing, or expiry is observed. A
+transient renewal failure does not extend the last accepted lease.
+An implementation that does not renew must stay within its single
+granted lease. Authentication, restart fencing and stopping execution
+are implementation responsibilities outside the DTO.
 
 ## POST receipt
 
@@ -59,7 +86,11 @@ transport.schema.json references the bundled execution.schema.json. Resolve
 the sibling in an offline schema registry at the matching synthetic
 schema URI; the reserved .invalid host is not a network endpoint.
 transport-fixtures.json has synthetic positive and negative JSON bodies
-which can be validated in any client language. The wire-size limits and
-lease-expiry comparison are protocol checks beyond schema shape. Schema
+which can be validated in any client language. lease-fixtures.json also
+contains correlated lease-renewal vectors. Their invalid examples include
+well-shaped controls with a wrong identity or unexpected revision. Those
+require the exact offer, previous revision, current time and registration
+context to detect. The wire-size limits and expiry checks also go beyond
+schema shape. Schema
 success does not authorize execution, prove a lease exists, validate an
 LLM result, or implement receipt deduplication.
