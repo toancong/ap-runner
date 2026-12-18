@@ -81,6 +81,21 @@ async fn controller_probe(
     Ok(())
 }
 
+/// Execute one scoped API job returning a JSON object for controller validation.
+#[command("controller-json-once")]
+async fn controller_json_once(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
+    #[arg(long)] driver: String, #[arg(long)] model: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
+    let sent = client.run_json_job(&store, &alias, &policy).await.map_err(failure)?;
+    if sent { console.line("One JSON-job receipt acknowledged; inspect its outcome at the controller."); }
+    else { console.line("No job was available."); }
+    Ok(())
+}
+
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
 async fn discover(console: &mut Console) -> laravel::Result<()> {

@@ -97,3 +97,14 @@ verify workspace execution, production providers, or an application workflow.
 ## Status
 
 The local controller interface supports dynamic tool grants, native provider tools and external inference. Production remote dispatch and renewal, CLI-specific adapters, workspace isolation, sandboxing and durable external tool receipts are not yet implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+
+## Bounded structured inference
+
+A controller may lease a JSON-output API job to an operator-pinned local
+profile, driver and model. Use the one-shot command
+`controller-json-once --state ./storage --alias example --profile fixture --driver openai-compatible --model fixture-model`.
+It accepts one bounded API inference without tools or filesystem access and
+returns a strict JSON object candidate. The offered schema guides inference;
+the controller still owns authoritative schema and business validation.
+The local outbox can resend the same receipt after transport interruption.
+This command does not enable daemon scheduling, lease renewal or CLI execution.

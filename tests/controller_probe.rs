@@ -72,3 +72,95 @@ fn pending_claim_keeps_its_original_lease_proof_across_restart() {
     restarted.clear("alpha").unwrap();
     assert!(restarted.load("alpha", "registration-1").unwrap().is_none());
 }
+
+#[test]
+fn structured_profile_accepts_only_bounded_single_step_json_inference() {
+    let policy = ProbePolicy {
+        profile: "fixture-a",
+        driver: "openai-compatible",
+        model: "fixture-model",
+    };
+    let request = json!({
+        "mode":"api_inference",
+        "provider":{"driver":"openai-compatible","model":"fixture-model","resolution":{"type":"local_profile","ref":"fixture-a"}},
+        "input":"Classify the item.",
+        "instructions":"Use the provided categories.",
+        "limits":{"timeout_ms":120000,"max_steps":1,"max_output_tokens":8192},
+        "output":{"kind":"json","json_schema":{"type":"object","properties":{"category":{"enum":["A","B"]}},"required":["category"]}}
+    });
+    let offer = |req: &serde_json::Value| json!({"request_json":req.to_string()});
+    let job = policy.prepare_json(&offer(&request), 125).unwrap();
+    assert_eq!(
+        (job.provider.as_str(), job.model.as_str()),
+        ("fixture-a", "fixture-model")
+    );
+    assert_eq!(
+        (job.timeout, job.max_steps, job.max_tokens),
+        (120, 1, Some(8192))
+    );
+    assert!(job.tools.is_empty() && job.native_tools.is_empty() && !job.external_inference);
+    assert!(job.instructions.contains("\"category\""));
+    assert!(policy.prepare_json(&offer(&request), 124).is_err());
+    assert!(policy.prepare(&offer(&request), 125).is_err());
+
+    for (key, value) in [
+        ("tool_grant_refs", json!([])),
+        ("tool_grants", json!(["not_granted"])),
+        ("workspace", json!({"ref":"fixture-b","access":"read_only"})),
+        ("input_artifacts", json!([])),
+        ("output", json!({"kind":"text"})),
+        ("output", json!({"kind":"json","json_schema":false})),
+        ("input", json!("a".repeat(65537))),
+        (
+            "limits",
+            json!({"timeout_ms":121000,"max_steps":1,"max_output_tokens":200}),
+        ),
+        (
+            "limits",
+            json!({"timeout_ms":120000,"max_steps":2,"max_output_tokens":200}),
+        ),
+        (
+            "limits",
+            json!({"timeout_ms":120000,"max_steps":1,"max_output_tokens":8193}),
+        ),
+        (
+            "output",
+            json!({"kind":"json","json_schema":{"description":"a".repeat(16385)}}),
+        ),
+    ] {
+        let mut changed = request.clone();
+        changed[key] = value;
+        assert!(
+            policy.prepare_json(&offer(&changed), 125).is_err(),
+            "accepted invalid {key}"
+        );
+    }
+    let mut changed = request.clone();
+    changed["provider"]["resolution"]["type"] = json!("lease_reference");
+    assert!(policy.prepare_json(&offer(&changed), 125).is_err());
+    changed = request.clone();
+    changed["provider"]["resolution"]["ref"] = json!("fixture-b");
+    assert!(policy.prepare_json(&offer(&changed), 125).is_err());
+    changed = request.clone();
+    changed["provider"]["model"] = json!("fixture-other");
+    assert!(policy.prepare_json(&offer(&changed), 125).is_err());
+}
+
+#[test]
+fn text_probe_also_rejects_current_wire_grant_field() {
+    let policy = ProbePolicy {
+        profile: "fixture-a",
+        driver: "openai-compatible",
+        model: "fixture-model",
+    };
+    let req = json!({"mode":"api_inference",
+        "provider":{"driver":"openai-compatible","model":"fixture-model","resolution":{"type":"local_profile","ref":"fixture-a"}},
+        "input":"synthetic test", "limits":{"timeout_ms":15000,"max_steps":1,"max_output_tokens":50},
+        "tool_grant_refs": ["unavailable"],
+        "output":{"kind":"text"}});
+    assert!(
+        policy
+            .prepare(&json!({"request_json":req.to_string()}), 30)
+            .is_err()
+    );
+}

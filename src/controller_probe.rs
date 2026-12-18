@@ -1,5 +1,6 @@
-//! Bounded, explicitly operator-pinned API text probe. Not the production work loop.
+//! Bounded, explicitly operator-pinned API inference. No autonomous work loop.
 use crate::{
+    controller_jobs::parse_unique,
     execution::{Job, Provider},
     state::State,
 };
@@ -14,6 +15,11 @@ pub struct ProbePolicy<'a> {
     pub model: &'a str,
 }
 
+const JSON_INPUT_BYTES: usize = 64 * 1024;
+const JSON_INSTRUCTIONS_BYTES: usize = 8 * 1024;
+const JSON_SCHEMA_BYTES: usize = 16 * 1024;
+const JSON_VALUE_BYTES: usize = 64 * 1024;
+
 impl ProbePolicy<'_> {
     pub fn prepare(&self, offer: &Value, lease_seconds: u64) -> Result<Job> {
         State::validate_id(self.profile)?;
@@ -24,6 +30,7 @@ impl ProbePolicy<'_> {
                 && req["output"]["kind"] == "text"
                 && req.get("workspace").is_none()
                 && req.get("tool_grants").is_none()
+                && req.get("tool_grant_refs").is_none()
                 && req.get("input_artifacts").is_none(),
             "probe accepts only API text without tools or files"
         );
@@ -62,6 +69,78 @@ impl ProbePolicy<'_> {
         job.validate()?;
         Ok(job)
     }
+
+    /// Prepare one pinned inference for a JSON object candidate. The schema is
+    /// prompt guidance: the controller must validate the returned object before use.
+    pub fn prepare_json(&self, offer: &Value, lease_seconds: u64) -> Result<Job> {
+        State::validate_id(self.profile)?;
+        let encoded = offer["request_json"].as_str().context("missing request")?;
+        ensure!(
+            encoded.len() <= 128 * 1024,
+            "encoded JSON request is too large"
+        );
+        let request = parse_unique(encoded).map_err(|_| anyhow::anyhow!("invalid JSON request"))?;
+        let fields = request
+            .as_object()
+            .context("expected JSON request object")?;
+        ensure!(
+            fields.keys().all(|key| matches!(
+                key.as_str(),
+                "mode" | "provider" | "input" | "instructions" | "limits" | "output"
+            )) && request["mode"] == "api_inference"
+                && request["output"]["kind"] == "json",
+            "structured inference accepts only API JSON without tools or files"
+        );
+        let provider = &request["provider"];
+        ensure!(
+            provider["driver"] == self.driver
+                && provider["model"] == self.model
+                && provider["resolution"]["type"] == "local_profile"
+                && provider["resolution"]["ref"] == self.profile,
+            "structured inference does not change operator provider, profile or model"
+        );
+
+        let limits = &request["limits"];
+        let ms = limits["timeout_ms"].as_u64().context("missing timeout")?;
+        let tokens = limits["max_output_tokens"]
+            .as_u64()
+            .context("missing token bound")?;
+        let timeout = ms / 1000;
+        ensure!(
+            (1..=120).contains(&timeout)
+                && ms == timeout * 1000
+                && timeout.saturating_add(5) <= lease_seconds
+                && (1..=8192).contains(&tokens)
+                && limits["max_steps"] == 1,
+            "structured inference exceeds runtime, lease or output limits"
+        );
+        let input = request["input"].as_str().context("missing text input")?;
+        let instructions = match request.get("instructions") {
+            Some(value) => value.as_str().context("invalid instructions")?,
+            None => "",
+        };
+        ensure!(
+            input.len() <= JSON_INPUT_BYTES && instructions.len() <= JSON_INSTRUCTIONS_BYTES,
+            "structured inference prompt is too large"
+        );
+        let schema = &request["output"]["json_schema"];
+        ensure!(schema.is_object(), "missing JSON schema object");
+        let schema = serde_json::to_string(schema)?;
+        ensure!(
+            schema.len() <= JSON_SCHEMA_BYTES,
+            "JSON schema is too large"
+        );
+        let instructions = format!(
+            "{instructions}\n\nReturn exactly one JSON object, without markdown or extra text. \
+             Use this schema as the output description:\n{schema}"
+        );
+        let job: Job = serde_json::from_value(json!({
+            "provider":self.profile, "model":self.model, "input":input,
+            "instructions":instructions, "timeout":timeout, "max_steps":1, "max_tokens":tokens,
+        }))?;
+        job.validate()?;
+        Ok(job)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +150,14 @@ pub enum RestartState {
 }
 
 /// A persisted start is never assumed to mean a call was not made.
+pub(crate) fn has_probe_start(root: &Path, id: &str) -> Result<bool> {
+    uuid::Uuid::parse_str(id).context("invalid durable probe identity")?;
+    Ok(State::open(root)?
+        .root()
+        .join(format!("probe-{id}.json"))
+        .try_exists()?)
+}
+
 pub fn reserve_probe(root: &Path, id: &str) -> Result<RestartState> {
     let state = State::open(root)?;
     uuid::Uuid::parse_str(id).context("invalid durable probe identity")?;
@@ -151,42 +238,15 @@ pub(crate) async fn execute_once(root: &Path, id: &str, job: &Job, driver: &str)
 }
 
 pub(crate) fn from_execution(offer: &Value, driver: &str, model: &str, response: &Value) -> Value {
-    let mut receipt = envelope(offer);
     if response["outcome"] == "completed"
         && let Some(text) = response["text"].as_str()
         && !text.is_empty()
         && text.len() <= 2048
     {
+        let mut receipt = envelope(offer);
         receipt["outcome"] = json!("completed");
-        receipt["provider_driver"] = json!(driver);
-        receipt["model"] = json!(
-            response["meta"]["model"]
-                .as_str()
-                .filter(|m| !m.is_empty() && m.len() <= 256)
-                .unwrap_or(model)
-        );
         receipt["result"] = json!({"text":text});
-        if let Some(ms) = response["duration_ms"].as_u64() {
-            receipt["duration_ms"] = json!(ms.min(9_007_199_254_740_991));
-        }
-        let mut usage = json!({"scope":"attempt_total"});
-        for (source, field) in [
-            ("input_tokens", "input_tokens"),
-            ("output_tokens", "output_tokens"),
-            ("cache_read_input_tokens", "cached_input_tokens"),
-            ("cache_write_input_tokens", "cache_write_input_tokens"),
-            ("reasoning_tokens", "reasoning_tokens"),
-        ] {
-            if let Some(value) = response["usage"][source]
-                .as_u64()
-                .filter(|v| *v <= 9_007_199_254_740_991)
-            {
-                usage[field] = json!(value);
-            }
-        }
-        if usage.as_object().is_some_and(|m| m.len() > 1) {
-            receipt["usage"] = usage;
-        }
+        append_observation(&mut receipt, driver, model, response);
         return receipt;
     }
     if response["outcome"] == "failed" {
@@ -205,6 +265,72 @@ pub(crate) fn from_execution(offer: &Value, driver: &str, model: &str, response:
         "outcome_uncertain",
         "unknown",
     )
+}
+
+/// A completed result here only means there is a parseable object candidate.
+/// Schema acceptance and use of the candidate belong to the controller.
+pub(crate) fn from_json_execution(
+    offer: &Value,
+    driver: &str,
+    model: &str,
+    response: &Value,
+) -> Value {
+    if response["outcome"] != "completed" {
+        return from_execution(offer, driver, model, response);
+    }
+    let candidate = response["text"]
+        .as_str()
+        .filter(|text| text.len() <= JSON_VALUE_BYTES)
+        .and_then(|text| parse_unique(text).ok())
+        .filter(Value::is_object);
+    let mut receipt = if let Some(value) = candidate {
+        let mut receipt = envelope(offer);
+        receipt["outcome"] = json!("completed");
+        receipt["result"] = json!({"json_value":value});
+        receipt
+    } else {
+        error_receipt(
+            offer,
+            "failed",
+            "invalid_json_candidate",
+            "validation",
+            "operator_action",
+        )
+    };
+    // A response that cannot be used can still have metered provider work.
+    append_observation(&mut receipt, driver, model, response);
+    receipt
+}
+
+fn append_observation(receipt: &mut Value, driver: &str, model: &str, response: &Value) {
+    receipt["provider_driver"] = json!(driver);
+    receipt["model"] = json!(
+        response["meta"]["model"]
+            .as_str()
+            .filter(|m| !m.is_empty() && m.len() <= 256)
+            .unwrap_or(model)
+    );
+    if let Some(ms) = response["duration_ms"].as_u64() {
+        receipt["duration_ms"] = json!(ms.min(9_007_199_254_740_991));
+    }
+    let mut usage = json!({"scope":"attempt_total"});
+    for (source, field) in [
+        ("input_tokens", "input_tokens"),
+        ("output_tokens", "output_tokens"),
+        ("cache_read_input_tokens", "cached_input_tokens"),
+        ("cache_write_input_tokens", "cache_write_input_tokens"),
+        ("reasoning_tokens", "reasoning_tokens"),
+    ] {
+        if let Some(value) = response["usage"][source]
+            .as_u64()
+            .filter(|v| *v <= 9_007_199_254_740_991)
+        {
+            usage[field] = json!(value);
+        }
+    }
+    if usage.as_object().is_some_and(|m| m.len() > 1) {
+        receipt["usage"] = usage;
+    }
 }
 
 fn envelope(offer: &Value) -> Value {
@@ -289,5 +415,83 @@ impl ProbeOutbox {
         std::fs::remove_file(self.path(alias)?)?;
         std::fs::File::open(self.0.root())?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod structured_tests {
+    use super::*;
+
+    fn offer() -> Value {
+        json!({"job_key":"fixture-a","attempt_id":"fixture-b","request_sha256":"1".repeat(64)})
+    }
+
+    #[test]
+    fn strict_json_object_candidate_uses_json_value_not_text() {
+        let actual = from_json_execution(
+            &offer(),
+            "openai-compatible",
+            "fixture-model",
+            &json!({
+                "outcome":"completed",
+                "text":" {\"category\":\"A\",\"properties\":{\"count\":3}} \n",
+                "meta":{"model":"fixture-observed"},
+                "usage":{"input_tokens":14,"output_tokens":9},
+                "duration_ms":5
+            }),
+        );
+        assert_eq!(actual["outcome"], "completed");
+        assert_eq!(actual["model"], "fixture-observed");
+        assert_eq!(
+            actual["result"],
+            json!({"json_value":{"category":"A","properties":{"count":3}}})
+        );
+        assert_eq!(
+            actual["usage"],
+            json!({"scope":"attempt_total","input_tokens":14,"output_tokens":9})
+        );
+    }
+
+    #[test]
+    fn invalid_complete_response_never_becomes_a_promotion_candidate() {
+        let over = json!({"category": "a".repeat(65537)}).to_string();
+        for value in [
+            "null",
+            "[]",
+            "{}",
+            "{\"properties\":{\"count\":1,\"count\":2}}",
+            "json\n{\"category\":\"A\"}\n",
+            "{\"category\":\"A\"}{}",
+            &over,
+        ] {
+            let actual = from_json_execution(
+                &offer(),
+                "openai-compatible",
+                "fixture-model",
+                &json!({"outcome":"completed","text":value}),
+            );
+            if value == "{}" {
+                assert_eq!(
+                    actual["outcome"], "completed",
+                    "empty object validity is controller policy"
+                );
+            } else {
+                assert_eq!(actual["outcome"], "failed");
+                assert_eq!(actual["error"]["code"], "invalid_json_candidate");
+                assert!(actual.get("result").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_generation_does_not_publish_even_a_valid_looking_candidate() {
+        let body = json!({"outcome":"unknown","text":"{\"category\":\"B\"}"});
+        let result = from_json_execution(&offer(), "openai-compatible", "fixture-model", &body);
+        assert_eq!(result["outcome"], "unknown");
+        assert!(result.get("result").is_none());
+        let body = json!({"outcome":"failed","text":"{\"category\":\"B\"}"});
+        let result = from_json_execution(&offer(), "openai-compatible", "fixture-model", &body);
+        assert_eq!(result["outcome"], "failed");
+        assert!(result.get("result").is_none());
     }
 }

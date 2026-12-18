@@ -336,9 +336,30 @@ impl Client {
         alias: &str,
         policy: &crate::controller_probe::ProbePolicy<'_>,
     ) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, policy, false).await
+    }
+
+    /// Execute one bounded API JSON job. The controller owns business/schema acceptance.
+    pub async fn run_json_job(
+        &self,
+        store: &Store,
+        alias: &str,
+        policy: &crate::controller_probe::ProbePolicy<'_>,
+    ) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, policy, true).await
+    }
+
+    async fn run_bounded_api_job(
+        &self,
+        store: &Store,
+        alias: &str,
+        policy: &crate::controller_probe::ProbePolicy<'_>,
+        json_output: bool,
+    ) -> Result<bool> {
         use crate::controller_jobs::{ControllerScope, JobLedger};
         use crate::controller_probe::{
-            ProbeOutbox, RestartState, error_receipt, execute_once, from_execution, reserve_probe,
+            ProbeOutbox, RestartState, error_receipt, execute_once, from_execution,
+            from_json_execution, has_probe_start, reserve_probe,
         };
         use crate::controller_transport::{
             POLL_PATH, PollRequest, PollResponse, RECEIPT_PATH, ReceiptAck, ReceiptRequest,
@@ -366,7 +387,7 @@ impl Client {
                     base.join(POLL_PATH)?,
                     &poll,
                     Some(&session.access_token),
-                    16 * 1024,
+                    if json_output { 256 * 1024 } else { 16 * 1024 },
                 )
                 .await?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -390,42 +411,75 @@ impl Client {
         let durable = if record.receipt().is_some() {
             record
         } else {
-            let remaining = claim
-                .lease_expires_at
-                .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-            let receipt = match policy.prepare(&claim.offer, remaining) {
-                Ok(job) => match reserve_probe(store.state.root(), record.id())? {
-                    RestartState::Uncertain => error_receipt(
-                        &claim.offer,
-                        "unknown",
-                        "worker_outcome_uncertain",
-                        "outcome_uncertain",
-                        "unknown",
-                    ),
-                    RestartState::New => {
-                        match execute_once(store.state.root(), record.id(), &job, policy.driver)
-                            .await
-                        {
-                            Ok(response) => {
-                                from_execution(&claim.offer, policy.driver, policy.model, &response)
-                            }
-                            Err(_) => error_receipt(
-                                &claim.offer,
-                                "unknown",
-                                "worker_outcome_uncertain",
-                                "outcome_uncertain",
-                                "unknown",
-                            ),
-                        }
-                    }
-                },
-                Err(_) => error_receipt(
+            let request = crate::controller_jobs::parse_unique(
+                claim.offer["request_json"]
+                    .as_str()
+                    .context("missing durable request")?,
+            )?;
+            ensure!(
+                request["output"]["kind"] == if json_output { "json" } else { "text" },
+                "pending job requires a different controller command"
+            );
+            let receipt = if has_probe_start(store.state.root(), record.id())? {
+                error_receipt(
                     &claim.offer,
-                    "failed",
-                    "probe_policy_denied",
-                    "validation",
-                    "operator_action",
-                ),
+                    "unknown",
+                    "worker_outcome_uncertain",
+                    "outcome_uncertain",
+                    "unknown",
+                )
+            } else {
+                let remaining = claim
+                    .lease_expires_at
+                    .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+                let prepared = if json_output {
+                    policy.prepare_json(&claim.offer, remaining)
+                } else {
+                    policy.prepare(&claim.offer, remaining)
+                };
+                match prepared {
+                    Ok(job) => match reserve_probe(store.state.root(), record.id())? {
+                        RestartState::Uncertain => error_receipt(
+                            &claim.offer,
+                            "unknown",
+                            "worker_outcome_uncertain",
+                            "outcome_uncertain",
+                            "unknown",
+                        ),
+                        RestartState::New => {
+                            match execute_once(store.state.root(), record.id(), &job, policy.driver)
+                                .await
+                            {
+                                Ok(response) if json_output => from_json_execution(
+                                    &claim.offer,
+                                    policy.driver,
+                                    policy.model,
+                                    &response,
+                                ),
+                                Ok(response) => from_execution(
+                                    &claim.offer,
+                                    policy.driver,
+                                    policy.model,
+                                    &response,
+                                ),
+                                Err(_) => error_receipt(
+                                    &claim.offer,
+                                    "unknown",
+                                    "worker_outcome_uncertain",
+                                    "outcome_uncertain",
+                                    "unknown",
+                                ),
+                            }
+                        }
+                    },
+                    Err(_) => error_receipt(
+                        &claim.offer,
+                        "failed",
+                        "probe_policy_denied",
+                        "validation",
+                        "operator_action",
+                    ),
+                }
             };
             ledger.commit_receipt(&scope, &receipt)?
         };
