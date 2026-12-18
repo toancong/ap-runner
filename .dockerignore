@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!README.md
+!src/
+!src/**
+!deploy/
+!deploy/Dockerfile
