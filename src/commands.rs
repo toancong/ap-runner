@@ -21,6 +21,66 @@ async fn register(#[arg(long)] state: String, console: &mut Console) -> laravel:
     Ok(())
 }
 
+/// Enroll with one application controller. Reads the one-use enrollment token from stdin.
+#[command("controller-enroll")]
+async fn controller_enroll(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] url: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(laravel::Error::msg("Supply the one-time token on non-interactive stdin."));
+    }
+    let mut token = String::new();
+    stdin.take(4099).read_to_string(&mut token).map_err(|_| laravel::Error::msg("Invalid enrollment input."))?;
+    if token.len() > 4098 { return Err(laravel::Error::msg("Enrollment input is too long.")); }
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.enroll(&store, &alias, &url, token.trim_end_matches(['\n', '\r'])).await.map_err(failure)?;
+    console.line("Controller enrolled; heartbeat and execution readiness are not yet checked.");
+    Ok(())
+}
+
+/// Refresh one application controller session without printing credentials.
+#[command("controller-refresh")]
+async fn controller_refresh(
+    #[arg(long)] state: String, #[arg(long)] alias: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.refresh(&store, &alias).await.map_err(failure)?;
+    console.line("Controller session rotated.");
+    Ok(())
+}
+
+/// Verify one controller connection without advertising work or provider readiness.
+#[command("controller-heartbeat")]
+async fn controller_heartbeat(
+    #[arg(long)] state: String, #[arg(long)] alias: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
+    console.line("Controller heartbeat acknowledged; no work capacity or provider readiness advertised.");
+    Ok(())
+}
+
+/// Run one explicitly scoped API text probe; not a production worker.
+#[command("controller-probe")]
+async fn controller_probe(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
+    #[arg(long)] driver: String, #[arg(long)] model: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
+    let sent = client.run_text_probe(&store, &alias, &policy).await.map_err(failure)?;
+    if sent { console.line("One probe receipt acknowledged by controller; inspect its outcome there."); }
+    else { console.line("No probe job was available."); }
+    Ok(())
+}
+
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
 async fn discover(console: &mut Console) -> laravel::Result<()> {

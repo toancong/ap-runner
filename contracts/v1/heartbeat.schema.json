@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Runner v1 registration-only heartbeat",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "registration_id", "runner_version", "capacity", "active", "providers"],
+      "properties": {
+        "version": { "const": 1 },
+        "registration_id": { "$ref": "#/$defs/registration" },
+        "runner_version": { "type": "string", "pattern": "^[A-Za-z0-9.+-]{1,64}$" },
+        "capacity": { "const": 0 },
+        "active": { "const": 0 },
+        "providers": { "type": "array", "maxItems": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "registration_id", "poll_after_seconds"],
+      "properties": {
+        "version": { "const": 1 },
+        "registration_id": { "$ref": "#/$defs/registration" },
+        "poll_after_seconds": { "type": "integer", "minimum": 1, "maximum": 300 }
+      }
+    }
+  ],
+  "$defs": {
+    "registration": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" }
+  }
+}

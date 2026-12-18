@@ -1,0 +1,341 @@
+{
+  "valid": {
+    "api_lease": {
+      "version": 1,
+      "type": "job_offer",
+      "job_key": "job-184",
+      "attempt_id": "attempt-1",
+      "request_sha256": "5fcbde9b7af1be10f73b9e316bb01e6ef4ecb7f20bc37861d1ee8582424af71a",
+      "request_json": "{\"mode\":\"api_inference\",\"provider\":{\"driver\":\"openai-compatible\",\"model\":\"fixture-v1\",\"resolution\":{\"type\":\"lease_reference\",\"ref\":\"credential-ref-0\"}},\"input\":\"Tóm tắt dữ liệu: đã duyệt.\",\"limits\":{\"timeout_ms\":30000,\"max_steps\":1,\"max_output_tokens\":1000},\"output\":{\"kind\":\"json\",\"json_schema\":{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"]}}}"
+    },
+    "cli_inference": {
+      "version": 1,
+      "type": "job_offer",
+      "job_key": "job-185",
+      "attempt_id": "attempt-1",
+      "request_sha256": "3b7a42ae9840225b31d993ce9ffc861f6d61fa200c246c3f46d5a5614858c9da",
+      "request_json": "{\"mode\":\"cli_inference\",\"provider\":{\"driver\":\"anthropic\",\"model\":\"fixture-v1\",\"resolution\":{\"type\":\"local_profile\",\"ref\":\"claude-personal\"}},\"input\":\"Give two suggestions.\",\"limits\":{\"timeout_ms\":30000,\"max_steps\":1,\"max_output_tokens\":1000},\"output\":{\"kind\":\"text\"}}"
+    },
+    "cli_agent": {
+      "version": 1,
+      "type": "job_offer",
+      "job_key": "job-186",
+      "attempt_id": "attempt-1",
+      "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+      "request_json": "{\"mode\":\"cli_agent\",\"provider\":{\"driver\":\"openai\",\"model\":\"fixture-v1\",\"resolution\":{\"type\":\"local_profile\",\"ref\":\"codex-personal\"}},\"input\":\"Create source files described by the brief.\",\"limits\":{\"timeout_ms\":40000,\"max_steps\":10},\"workspace\":{\"ref\":\"workspace-3\",\"access\":\"read_write\"},\"tool_grant_refs\":[\"grant-render-preflight\"],\"input_artifacts\":[{\"path\":\"brief/ý-tưởng.json\",\"sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"bytes\":482}],\"output\":{\"kind\":\"artifacts\",\"artifact_paths\":[\"scene/intro.html\",\"direction.json\"]}}"
+    },
+    "renew": {
+      "version": 1,
+      "job_key": "job-186",
+      "attempt_id": "attempt-1",
+      "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+      "type": "job_control",
+      "revision": 3,
+      "action": "continue",
+      "lease_expires_at": 1810000300
+    },
+    "cancel": {
+      "version": 1,
+      "job_key": "job-186",
+      "attempt_id": "attempt-1",
+      "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+      "type": "job_control",
+      "revision": 4,
+      "action": "cancel"
+    },
+    "completed": {
+      "version": 1,
+      "job_key": "job-186",
+      "attempt_id": "attempt-1",
+      "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+      "type": "job_receipt",
+      "receipt_id": "receipt-5",
+      "outcome": "completed",
+      "provider_driver": "openai",
+      "model": "fixture-v1",
+      "duration_ms": 3800,
+      "usage": {
+        "scope": "attempt_total",
+        "input_tokens": 101,
+        "cached_input_tokens": 40,
+        "uncached_input_tokens": 61,
+        "output_tokens": 22
+      },
+      "result": {
+        "artifacts": [
+          {
+            "path": "scene/intro.html",
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+            "bytes": 261
+          },
+          {
+            "path": "direction.json",
+            "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+            "bytes": 157
+          }
+        ]
+      }
+    },
+    "failed_quota": {
+      "version": 1,
+      "job_key": "job-184",
+      "attempt_id": "attempt-1",
+      "request_sha256": "5fcbde9b7af1be10f73b9e316bb01e6ef4ecb7f20bc37861d1ee8582424af71a",
+      "type": "job_receipt",
+      "receipt_id": "receipt-3",
+      "outcome": "failed",
+      "error": {
+        "code": "quota_exhausted",
+        "category": "quota_exhausted",
+        "recovery": "after_reset",
+        "retry_at": 1810000300,
+        "http_status": 429,
+        "model_step": 1
+      }
+    },
+    "approval_required": {
+      "version": 1,
+      "job_key": "job-185",
+      "attempt_id": "attempt-1",
+      "request_sha256": "3b7a42ae9840225b31d993ce9ffc861f6d61fa200c246c3f46d5a5614858c9da",
+      "type": "job_receipt",
+      "receipt_id": "receipt-4",
+      "outcome": "approval_required",
+      "approval_ref": "approval-7"
+    },
+    "unknown": {
+      "version": 1,
+      "job_key": "job-186",
+      "attempt_id": "attempt-1",
+      "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+      "type": "job_receipt",
+      "receipt_id": "receipt-unknown",
+      "outcome": "unknown",
+      "error": {
+        "code": "worker_outcome_uncertain",
+        "category": "outcome_uncertain",
+        "recovery": "unknown"
+      }
+    }
+  },
+  "invalid": [
+    {
+      "name": "unsupported_version",
+      "base": "api_lease",
+      "set": {
+        "version": 2
+      }
+    },
+    {
+      "name": "numeric_identifier",
+      "base": "api_lease",
+      "set": {
+        "job_key": 184
+      }
+    },
+    {
+      "name": "raw_bearer_not_wire_field",
+      "base": "api_lease",
+      "set": {
+        "access_token": "test-token"
+      }
+    },
+    {
+      "name": "digest_mismatch",
+      "base": "api_lease",
+      "set": {
+        "request_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "name": "bad_job_mode",
+      "base": "api_lease",
+      "request_set": {
+        "mode": "agent"
+      }
+    },
+    {
+      "name": "api_extra_credential_field",
+      "base": "api_lease",
+      "request_set": {
+        "provider": {
+          "driver": "openai",
+          "model": "fixture-v1",
+          "api_key": "test-api-key",
+          "resolution": {
+            "type": "lease_reference",
+            "ref": "resolved"
+          }
+        }
+      }
+    },
+    {
+      "name": "cli_api_fallback_forbidden",
+      "base": "cli_inference",
+      "request_set": {
+        "provider": {
+          "driver": "openai-compatible",
+          "model": "fixture-v1",
+          "resolution": {
+            "type": "lease_reference",
+            "ref": "credential-ref-0"
+          }
+        }
+      }
+    },
+    {
+      "name": "inference_cannot_mount_workspace",
+      "base": "cli_inference",
+      "request_set": {
+        "workspace": {
+          "ref": "shared",
+          "access": "read_write"
+        }
+      }
+    },
+    {
+      "name": "root_path_rejected",
+      "base": "cli_agent",
+      "request_set": {
+        "output": {
+          "kind": "artifacts",
+          "artifact_paths": [
+            "/scene.html"
+          ]
+        }
+      }
+    },
+    {
+      "name": "parent_path_rejected",
+      "base": "cli_agent",
+      "request_set": {
+        "output": {
+          "kind": "artifacts",
+          "artifact_paths": [
+            "scene/../outside.html"
+          ]
+        }
+      }
+    },
+    {
+      "name": "windows_drive_rejected",
+      "base": "cli_agent",
+      "request_set": {
+        "output": {
+          "kind": "artifacts",
+          "artifact_paths": [
+            "C:/scene.html"
+          ]
+        }
+      }
+    },
+    {
+      "name": "backslash_rejected",
+      "base": "cli_agent",
+      "request_set": {
+        "output": {
+          "kind": "artifacts",
+          "artifact_paths": [
+            "scene\\bad.html"
+          ]
+        }
+      }
+    },
+    {
+      "name": "continue_requires_lease_expiry",
+      "base": "renew",
+      "remove": [
+        "lease_expires_at"
+      ]
+    },
+    {
+      "name": "cancel_cannot_extend_lease",
+      "base": "cancel",
+      "set": {
+        "lease_expires_at": 1810000300
+      }
+    },
+    {
+      "name": "completed_requires_output",
+      "base": "completed",
+      "remove": [
+        "result"
+      ]
+    },
+    {
+      "name": "approval_is_not_success",
+      "base": "approval_required",
+      "set": {
+        "result": {
+          "text": "ok"
+        }
+      }
+    },
+    {
+      "name": "unknown_may_not_promote_artifacts",
+      "base": "unknown",
+      "set": {
+        "result": {
+          "artifacts": [
+            {
+              "path": "scene/intro.html",
+              "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+              "bytes": 261
+            },
+            {
+              "path": "direction.json",
+              "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+              "bytes": 157
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "unknown_cannot_be_auto_retried",
+      "base": "unknown",
+      "set": {
+        "error": {
+          "code": "worker_outcome_uncertain",
+          "category": "outcome_uncertain",
+          "recovery": "retry_safe"
+        }
+      }
+    },
+    {
+      "name": "negative_usage_rejected",
+      "base": "completed",
+      "set": {
+        "usage": {
+          "scope": "attempt_total",
+          "input_tokens": -1
+        }
+      }
+    },
+    {
+      "name": "step_usage_is_not_terminal_total",
+      "base": "completed",
+      "set": {
+        "usage": {
+          "scope": "step_incremental",
+          "input_tokens": 100
+        }
+      }
+    },
+    {
+      "name": "workspace_escape_in_receipt",
+      "base": "completed",
+      "set": {
+        "result": {
+          "artifacts": [
+            {
+              "path": "../scene.html",
+              "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bytes": 10
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

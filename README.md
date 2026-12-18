@@ -65,6 +65,35 @@ Results are stored in the private state directory. Interrupted claims are not au
 
 A trusted local controller can invoke the execute-job command with a private job and result file. Provider configuration is supplied through RUNNER_PROVIDER_CONFIG. Optional RUNNER_CONTROLLER_SOCKET points at a private Unix socket. Requests and responses use a four-byte big-endian length followed by UTF-8 JSON (maximum 16 MiB). Supported requests are before_step, after_step, tool and infer. The controller must reply with an object containing ok: true and result. A lost or invalid response fences subsequent execution; requests are never automatically replayed. The socket and job files must be owned by the trusted operator, not exposed to arbitrary users.
 
+## Remote controller registration
+
+An opt-in [Runner-owned v1 contract](contracts/v1/registration.md) defines
+registration and credential rotation. Controller implementations must conform to the versioned protocol.
+
+    ap-runner controller-enroll --state ./storage --alias example --url https://controller.example/runner/v1/ < one-use-token
+    ap-runner controller-refresh --state ./storage --alias example
+
+Supply the one-use token via stdin, not an argument or environment variable.
+Use private storage and remove the token input file after it is consumed.
+Separate aliases keep independent controller sessions. The daemon still runs
+local jobs only; registration does not enable remote execution.
+
+### Disposable API probe
+
+For controlled testing only, an opt-in controller implementing
+[transport v1](contracts/v1/transport.md) can expose one text-only inference
+probe:
+
+    ap-runner controller-probe --state ./storage --alias example --profile fixture --driver openai-compatible --model fixture-model
+
+The explicit local profile, driver and model must match the offer. The probe
+uses no tools or artifacts, makes at most one provider step, and is bounded by
+15 seconds plus the lease. It persists a terminal receipt before sending it.
+A repeat after a broken delivery uses that saved receipt when the controller
+still holds the claim; a persisted start with no receipt remains unknown.
+The ordinary daemon still does not consume remote jobs. This probe does not
+verify workspace execution, production providers, or an application workflow.
+
 ## Status
 
-The local controller interface supports dynamic tool grants, native provider tools and external inference. A remote controller, authenticated transport, CLI-specific adapters, workspace isolation, sandboxing and durable external tool receipts must be supplied separately. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+The local controller interface supports dynamic tool grants, native provider tools and external inference. Production remote dispatch and renewal, CLI-specific adapters, workspace isolation, sandboxing and durable external tool receipts are not yet implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.

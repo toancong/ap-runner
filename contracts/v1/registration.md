@@ -1,0 +1,16 @@
+# Runner v1 registration and rotation
+
+The Runner owns this interface. Each application implements a controller adapter under a configurable HTTPS base ending in /runner/v1/. Local aliases are not authorization claims.
+
+| Request | Body fields | Success |
+| --- | --- | --- |
+| POST enroll | version, enrollment_token | session.schema.json |
+| POST session | version, registration_id, request_id, refresh_token | session.schema.json |
+
+Requests and responses use JSON. The controller binds credentials to the issuing registration. Tokens never belong in logs, query strings, execution envelopes, prompts, artifacts or process arguments. Later authenticated endpoints use the access token as a Bearer credential. Expiries are Unix seconds; refresh expiry must not precede access expiry.
+
+The controller consumes a one-use, expiring enrollment token atomically. An initially lost enrollment response is not recovered by this first slice: revoke the orphan registration and issue a new token. Normal daemon restart must not need a new enrollment token.
+
+Before refreshing, the Runner persists the request ID. The controller rotates credentials atomically; an exact retransmission may return the same successor only while that successor is still current and valid. The Runner saves the successor before exposing the access token. One binding's revocation must not invalidate another binding. APIs do not authorize work by alias or by untrusted payload IDs.
+
+This slice does not implement remote heartbeat, leasing, or execution. Enrollment is not evidence of provider readiness or a completed run. See [the execution contract](execution.md) for separate envelope and artifact rules.

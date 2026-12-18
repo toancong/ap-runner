@@ -1,0 +1,188 @@
+use ap_runner::controller_jobs::{ControllerScope, JobLedger};
+use ring::digest::{SHA256, digest};
+use serde_json::{Value, json};
+
+fn fixtures() -> Value {
+    serde_json::from_str(include_str!("../contracts/v1/execution-fixtures.json")).unwrap()
+}
+
+fn scope(alias: &str, registration_id: &str) -> ControllerScope {
+    ControllerScope::new(alias, registration_id).unwrap()
+}
+
+fn offer_with_request(offer: &Value, request: &str) -> Value {
+    let mut offer = offer.clone();
+    offer["request_json"] = json!(request);
+    let hex = digest(&SHA256, request.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    offer["request_sha256"] = json!(hex);
+    offer
+}
+
+#[test]
+fn lost_ack_reopens_to_same_durable_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private");
+    let binding = scope("alpha", "registration-alpha");
+    let fixture = fixtures();
+    let offer = &fixture["valid"]["api_lease"];
+    let id = JobLedger::open(&root)
+        .unwrap()
+        .accept_offer(&binding, offer)
+        .unwrap()
+        .id()
+        .to_owned();
+    let ledger = JobLedger::open(&root).unwrap();
+    let repeated = ledger.accept_offer(&binding, offer).unwrap();
+    assert_eq!(repeated.id(), id);
+    assert!(repeated.receipt().is_none());
+}
+
+#[test]
+fn same_key_with_new_digest_or_attempt_is_not_a_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&temp.path().join("private")).unwrap();
+    let binding = scope("alpha", "registration-alpha");
+    let fixture = fixtures();
+    let offer = &fixture["valid"]["api_lease"];
+    let id = ledger
+        .accept_offer(&binding, offer)
+        .unwrap()
+        .id()
+        .to_owned();
+
+    let mut different_digest = offer["request_json"].as_str().unwrap().to_owned();
+    different_digest.push('\n');
+    assert!(
+        ledger
+            .accept_offer(&binding, &offer_with_request(offer, &different_digest))
+            .is_err()
+    );
+
+    let mut other_attempt = offer.clone();
+    other_attempt["attempt_id"] = json!("attempt-2");
+    assert!(ledger.accept_offer(&binding, &other_attempt).is_err());
+
+    other_attempt["job_key"] = json!("job-184-retry");
+    assert_ne!(
+        ledger.accept_offer(&binding, &other_attempt).unwrap().id(),
+        id
+    );
+    assert_eq!(ledger.accept_offer(&binding, offer).unwrap().id(), id);
+}
+
+#[test]
+fn exact_hash_and_unambiguous_object_are_required_before_persisting() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&temp.path().join("private")).unwrap();
+    let binding = scope("alpha", "registration-alpha");
+    let fixture = fixtures();
+    let offer = &fixture["valid"]["api_lease"];
+
+    let mut bad_digest = offer.clone();
+    bad_digest["request_sha256"] = json!("a".repeat(64));
+    assert!(ledger.accept_offer(&binding, &bad_digest).is_err());
+    assert!(
+        ledger
+            .accept_offer(&binding, &offer_with_request(offer, "[]"))
+            .is_err()
+    );
+    let duplicate_key = format!(
+        "{},\"mode\":\"api_inference\"}}",
+        offer["request_json"]
+            .as_str()
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .accept_offer(&binding, &offer_with_request(offer, &duplicate_key))
+            .is_err()
+    );
+    assert!(ledger.get(&binding, "job-184").unwrap().is_none());
+
+    assert!(ledger.accept_offer(&binding, offer).is_ok());
+}
+
+#[test]
+fn receipts_are_scoped_fenced_and_immutable_across_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private");
+    let ledger = JobLedger::open(&root).unwrap();
+    let alpha = scope("both", "registration-alpha");
+    let beta = scope("both", "registration-beta");
+    let fixture = fixtures();
+    let offer = &fixture["valid"]["cli_agent"];
+    let complete = &fixture["valid"]["completed"];
+
+    let id = ledger.accept_offer(&alpha, offer).unwrap().id().to_owned();
+    assert!(ledger.get(&beta, "job-186").unwrap().is_none());
+    assert!(ledger.commit_receipt(&beta, complete).is_err());
+    let mut stale = complete.clone();
+    stale["attempt_id"] = json!("attempt-superseded");
+    assert!(ledger.commit_receipt(&alpha, &stale).is_err());
+    let applied = ledger.commit_receipt(&alpha, complete).unwrap();
+    assert_eq!(applied.id(), id);
+    assert_eq!(applied.receipt(), Some(complete));
+
+    let restarted = JobLedger::open(&root).unwrap();
+    let retried_offer = restarted.accept_offer(&alpha, offer).unwrap();
+    assert_eq!(retried_offer.receipt(), Some(complete));
+    assert_eq!(restarted.commit_receipt(&alpha, complete).unwrap().id(), id);
+    let mut changed = complete.clone();
+    changed["duration_ms"] = json!(9999);
+    assert!(restarted.commit_receipt(&alpha, &changed).is_err());
+    assert_eq!(
+        restarted.get(&alpha, "job-186").unwrap().unwrap().receipt(),
+        Some(complete)
+    );
+
+    let beta_job = restarted.accept_offer(&beta, offer).unwrap();
+    assert_ne!(beta_job.id(), id);
+    assert!(beta_job.receipt().is_none());
+}
+
+#[test]
+fn unknown_outcomes_cannot_promote_results_and_remain_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&temp.path().join("private")).unwrap();
+    let binding = scope("alpha", "registration-alpha");
+    let fixture = fixtures();
+    ledger
+        .accept_offer(&binding, &fixture["valid"]["cli_agent"])
+        .unwrap();
+    let unknown = &fixture["valid"]["unknown"];
+    let mut contradiction = unknown.clone();
+    contradiction["result"] = fixture["valid"]["completed"]["result"].clone();
+    assert!(ledger.commit_receipt(&binding, &contradiction).is_err());
+
+    assert_eq!(
+        ledger.commit_receipt(&binding, unknown).unwrap().receipt(),
+        Some(unknown)
+    );
+    assert!(
+        ledger
+            .commit_receipt(&binding, &fixture["valid"]["completed"])
+            .is_err()
+    );
+}
+
+#[test]
+fn raw_offer_rejects_duplicate_outer_fields_before_admission() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&temp.path().join("private")).unwrap();
+    let binding = scope("alpha", "registration-alpha");
+    let fixture = fixtures();
+    let offer = fixture["valid"]["api_lease"].to_string();
+    let duplicate = format!(r#"{{"version":1,{}"#, &offer[1..]);
+    assert!(
+        ledger
+            .accept_wire_offer(&binding, duplicate.as_bytes())
+            .is_err()
+    );
+    assert!(ledger.accept_wire_offer(&binding, offer.as_bytes()).is_ok());
+}
