@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, feat/shared-runner-v1]
   workflow_dispatch:
 
 permissions:
@@ -41,6 +41,8 @@ jobs:
           dc() { docker compose --profile manual -p "runner-check-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -f deploy/compose.example.yml "$@"; }
           trap 'dc down -v --remove-orphans' EXIT
           dc config --quiet
+          RUNNER_MODEL=fixture-model docker compose -f deploy/compose.managed.yml config --quiet
+          python3 -B -m unittest discover -s deploy -p test_managed_check.py
           dc build runner
           dc run -T --rm --no-deps runner register --state /var/lib/runner/state
           dc run -T --rm --no-deps runner summary --state /var/lib/runner/state

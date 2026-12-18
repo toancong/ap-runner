@@ -1,0 +1,46 @@
+# Opt-in deployment profile. Missing runsc must fail at container creation.
+services:
+  runner:
+    image: ${RUNNER_IMAGE:-runner:staging-managed}
+    pull_policy: never
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        RUST_IMAGE: ${RUNNER_RUST_IMAGE:-docker.io/library/rust:1.100.1-trixie}
+        RUNTIME_IMAGE: ${RUNNER_RUNTIME_IMAGE:-gcr.io/distroless/cc-debian13:nonroot}
+    runtime: runsc
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    pids_limit: 64
+    mem_limit: 256m
+    stop_grace_period: 180s
+    tmpfs:
+      - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=0700,uid=65532,gid=65532
+    volumes:
+      - runner-state:/var/lib/runner
+    environment:
+      INFERENCE_API_KEY: ${INFERENCE_API_KEY:-}
+    command:
+      - controller-json-loop
+      - --state
+      - /var/lib/runner/state
+      - --alias
+      - ${RUNNER_ALIAS:-staging}
+      - --profile
+      - ${RUNNER_PROFILE:-staging-provider}
+      - --driver
+      - ${RUNNER_DRIVER:-openai-compatible}
+      - --model
+      - ${RUNNER_MODEL:?Set the approved model}
+      - --max-jobs
+      - "8"
+      - --idle-polls
+      - "3"
+      - --interval-seconds
+      - "15"
+volumes:
+  runner-state:
