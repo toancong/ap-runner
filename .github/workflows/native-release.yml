@@ -1,0 +1,79 @@
+name: Native Runner package
+on:
+  pull_request:
+    branches: [main, feat/shared-runner-v1]
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify release tag points to reviewed main history
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Build once and smoke-test the shipped executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version | grep -E '^rustc 1\.100\.1 '
+          python3 -m unittest discover -s deploy -p test_native_update.py
+          cargo build --locked --release --bin ap-runner
+          install -D -m 0755 target/release/ap-runner dist/ap-runner-linux-x86_64
+          python3 deploy/check_native.py dist/ap-runner-linux-x86_64
+          (
+            cd dist
+            sha256sum ap-runner-linux-x86_64 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+      - name: Exercise the real systemd drain gate on the disposable CI VM
+        run: |
+          sudo /usr/bin/python3 deploy/check_systemd_drain.py
+          sudo /usr/bin/python3 deploy/check_native.py dist/ap-runner-linux-x86_64 --systemd
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: native-linux-x86_64
+          path: dist
+      - name: Confirm exact packaged bytes
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: dist/ap-runner-linux-x86_64
+      - name: Publish once without replacing release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes dist/ap-runner-linux-x86_64 dist/SHA256SUMS
