@@ -101,15 +101,18 @@ impl Profile {
 // Stop the entire owned process group if the timeout/lease guard drops the
 // future. This is cancellation, not OS-level confinement. Do not advertise
 // support for workspaces or for untrusted CLI installations/profiles.
-struct Process {
+pub(crate) struct Process {
     child: Child,
     group: i32,
 }
 impl Process {
-    fn start(command: &mut Command) -> Result<Self> {
+    pub(crate) fn start(command: &mut Command) -> Result<Self> {
         let child = command.spawn()?;
         let group = i32::try_from(child.id().context("missing CLI pid")?)?;
         Ok(Self { child, group })
+    }
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
     }
 }
 impl Drop for Process {

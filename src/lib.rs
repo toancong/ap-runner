@@ -6,6 +6,7 @@
 
 mod bridge;
 mod commands;
+mod cli_agent;
 mod cli_inference;
 pub mod controller;
 pub mod controller_jobs;

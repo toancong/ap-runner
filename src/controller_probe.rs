@@ -87,14 +87,21 @@ impl ProbePolicy<'_> {
         let fields = request
             .as_object()
             .context("expected JSON request object")?;
-        let mode = if self.cli_driver() { "cli_inference" } else { "api_inference" };
+        let agent = request["mode"] == "cli_agent";
+        let inference_mode = if self.cli_driver() { "cli_inference" } else { "api_inference" };
         ensure!(
             fields.keys().all(|key| matches!(
                 key.as_str(),
                 "mode" | "provider" | "input" | "instructions" | "limits" | "output"
-            )) && request["mode"] == mode
-                && request["output"]["kind"] == "json",
-            "structured inference requires a pinned mode and JSON without tools or files"
+            ) || (agent && key == "workspace"))
+                && request["output"]["kind"] == "json"
+                && if agent {
+                    self.driver == "codex"
+                        && request["workspace"] == json!({"ref":"job-scratch","access":"read_write"})
+                } else {
+                    request["mode"] == inference_mode
+                },
+            "operator execution mode or workspace policy denied"
         );
         let provider = &request["provider"];
         ensure!(
@@ -508,6 +515,29 @@ mod structured_tests {
 #[cfg(test)]
 mod cli_policy_tests {
     use super::*;
+
+    #[test]
+    fn workspace_agent_admission_is_distinct_and_fresh_only() {
+        let p = ProbePolicy { profile: "pilot", driver: "codex", model: "fixture-model" };
+        let mut req = json!({
+            "mode":"cli_agent",
+            "provider":{"driver":"codex","model":"fixture-model","resolution":{"type":"local_profile","ref":"pilot"}},
+            "input":"Make a draft.",
+            "workspace":{"ref":"job-scratch","access":"read_write"},
+            "limits":{"timeout_ms":90000,"max_output_tokens":512,"max_steps":1},
+            "output":{"kind":"json","json_schema":{"type":"object"}}
+        });
+        let prepare = |r: &Value| p.prepare_json(&json!({"request_json":r.to_string()}), 120);
+        assert!(prepare(&req).is_ok(), "a fresh, locally pinned workspace agent is admitted");
+        req["workspace"]["ref"] = json!("/tmp/shared");
+        assert!(prepare(&req).is_err());
+        req["workspace"]["ref"] = json!("job-scratch");
+        req["input_artifacts"] = json!([]);
+        assert!(prepare(&req).is_err());
+        req.as_object_mut().unwrap().remove("input_artifacts");
+        req["mode"] = json!("cli_inference");
+        assert!(prepare(&req).is_err());
+    }
 
     #[test]
     fn restricted_cli_admission_requires_local_profile_json_and_no_workspace() {
