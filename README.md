@@ -96,7 +96,7 @@ verify workspace execution, production providers, or an application workflow.
 
 ## Status
 
-The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote execution is limited to the attended pilot modes described below; general remote daemon dispatch and durable external tool receipts are not implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote provider execution requires a local NsJail profile and is limited to the attended pilot modes described below; general remote daemon dispatch and durable external tool receipts are not implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
 
 ## Bounded structured inference
 
@@ -121,3 +121,5 @@ for a multi-controller production service.
 See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
 
 See [Managed workspace-agent pilot](docs/managed-workspace-agent.md) for the separately provisioned Codex `cli_agent` mode. It is not enabled by registering an inference profile.
+
+See [Managed remote provider boundary](docs/managed-provider-boundary.md) for API and CLI jail policy prerequisites. A missing jail never falls back to direct execution.

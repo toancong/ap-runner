@@ -479,14 +479,14 @@ impl Client {
                         RestartState::New => {
                             let work = async {
                                 if request["mode"] == "cli_agent" {
-                                    crate::cli_agent::execute(&job, &request["output"]["json_schema"]).await
+                                    crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"]).await
                                 } else if policy.cli_driver() {
                                     crate::cli_inference::execute(
                                         store.state.root(), &job, policy.driver,
                                         &request["output"]["json_schema"],
                                     ).await
                                 } else {
-                                    execute_once(store.state.root(), record.id(), &job, policy.driver).await
+                                    execute_once(store.state.root(), &job, policy.driver).await
                                 }
                             };
                             let execution = if let Some((revision, remaining)) = active_lease {

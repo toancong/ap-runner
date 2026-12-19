@@ -1,12 +1,11 @@
-use super::{Job, Profile, capture, capture_command, completion, count, decode, optional_count};
+use super::{Invocation, Job, completion, count, decode, optional_count};
 use crate::state::State;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 pub(super) async fn claude(
-    p: &Profile,
-    cwd: &Path,
+    p: &Invocation<'_>,
     job: &Job,
     schema: &Value,
     prompt: &str,
@@ -35,12 +34,7 @@ pub(super) async fn claude(
         "--json-schema",
         &schema,
     ];
-    let mut command = p.command(cwd)?;
-    command.args(args).env(
-        "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-        job.max_tokens.unwrap_or(8192).to_string(),
-    );
-    let data = decode(&capture_command(&mut command, prompt.as_bytes()).await?)?;
+    let data = decode(&p.capture(&args, prompt.as_bytes()).await?)?;
     ensure!(
         data["type"] == "result"
             && data["subtype"] == "success"
@@ -70,14 +64,13 @@ pub(super) async fn claude(
 }
 
 pub(super) async fn agy(
-    p: &Profile,
-    cwd: &Path,
+    p: &Invocation<'_>,
     job: &Job,
     schema: &Value,
     prompt: &str,
 ) -> Result<Value> {
-    let settings_path = cwd.join("settings.json");
-    let schema_path = cwd.join("schema.json");
+    let settings_path = p.scratch.join("settings.json");
+    let schema_path = p.scratch.join("schema.json");
     State::write(
         &settings_path,
         &json!({"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{
@@ -102,7 +95,7 @@ pub(super) async fn agy(
         "settings.json",
     ];
     let input = format!("{}\n", json!({"event":"user","message":{"content":prompt}}));
-    let bytes = capture(p, cwd, &args, input.as_bytes()).await?;
+    let bytes = p.capture(&args, input.as_bytes()).await?;
     let mut id = None;
     let mut final_value = None;
     let parsed = (|| -> Result<Value> {
@@ -203,7 +196,7 @@ pub(super) async fn agy(
     })();
     if let Some(session) = id {
         let args = ["conversations", "clean", "--yes", &session];
-        let cleanup = capture(p, cwd, &args, b"");
+        let cleanup = p.capture(&args, b"");
         let _ = tokio::time::timeout(Duration::from_secs(3), cleanup).await;
     }
     parsed

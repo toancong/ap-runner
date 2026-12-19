@@ -129,19 +129,31 @@ green check.
 
 ## Native fallback and acceptance record
 
-Without a container engine, build the same release binary and verify the
-entrypoint and native protocol with a disposable controller and stub API
-endpoint:
+Without a container engine, the packaged binary can exercise the controller
+protocol with loopback, temporary TLS and dummy credentials:
 
 ~~~
 cargo build --release --locked --bin ap-runner
-python3 deploy/check_native.py target/release/ap-runner
+python3 deploy/check_native.py target/release/ap-runner --expect-no-policy
 ~~~
 
-The smoke uses only loopback, temporary certificates, dummy credentials,
-and a synthetic JSON result. It does not replace a real container build,
-the fresh-volume and restart/drain checks, network egress verification, or
-an authorized staging inference. Record pass/fail separately for each
-check and the exact source and image tested. No part of this example
-enables native CLI providers, workspace agents, or a long-running
-multi-controller worker.
+The native package workflow runs this **negative** smoke: it must get an
+acknowledged managed-policy refusal for the exact lease and make zero API
+requests. It does not provision a working NsJail or prove successful inference.
+The independent systemd drain fixture covers the unit operation separately,
+not a real inference under systemd.
+
+For positive testing, use an already provisioned disposable NsJail profile as
+the non-root Runner user. Bind the synthetic provider to an address reserved
+for this isolated test that the jail is explicitly allowed to reach; do not
+disable network isolation or expose the listener to public traffic:
+
+~~~
+python3 deploy/check_native.py target/release/ap-runner \
+  --managed-profile TEST_PROFILE --provider-bind TEST_FIXTURE_IPV4
+~~~
+
+That smoke requires one synthetic API call, one correlated result and bounded
+SIGTERM drain without another claim. It does not prove namespace boundaries,
+live provider authentication, CLI support, or a full deployment. Record those
+separately against the exact tested binary and jail policy.

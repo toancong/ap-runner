@@ -5,7 +5,7 @@ use serde_json::{Value, Map, json};
 use std::{path::Path, sync::{Arc, Mutex}};
 use crate::state::State;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub driver: String,
@@ -17,7 +17,24 @@ pub struct Provider {
 }
 
 pub fn load_provider(path: &Path) -> Result<ProviderConfig> {
-    let p: Provider = State::read(path)?;
+    config_for_provider(State::read(path)?)
+}
+
+pub(crate) const MAX_MANAGED_PROFILE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn managed_provider<R: std::io::Read>(reader: R) -> Result<ProviderConfig> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader.take((MAX_MANAGED_PROFILE_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_MANAGED_PROFILE_BYTES, "managed provider profile too large");
+    let value = crate::controller_jobs::parse_unique(std::str::from_utf8(&bytes)?)
+        .map_err(|_| anyhow::anyhow!("invalid managed provider profile"))?;
+    let p: Provider = serde_json::from_value(value)?;
+    ensure!(p.key_env.is_none(), "managed provider cannot inherit a credential");
+    config_for_provider(p)
+}
+
+fn config_for_provider(p: Provider) -> Result<ProviderConfig> {
     let mut cfg = ProviderConfig::new(p.driver);
     if let Some(url) = p.url { cfg = cfg.url(url); }
     ensure!(p.key.is_none() || p.key_env.is_none(), "multiple credential sources");
@@ -230,6 +247,14 @@ pub async fn execute(job: &Job) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_pipe_accepts_one_bounded_profile_but_no_inherited_secret_source() {
+        assert!(managed_provider(&br#"{"driver":"openai-compatible","key":"fixture"}"#[..]).is_ok());
+        assert!(managed_provider(&br#"{"driver":"openai-compatible","key_env":"FIXTURE_KEY"}"#[..]).is_err());
+        assert!(managed_provider(&br#"{"driver":"openai-compatible","key":"first","key":"second"}"#[..]).is_err());
+        assert!(managed_provider(&vec![b' '; MAX_MANAGED_PROFILE_BYTES + 1][..]).is_err());
+    }
+
     #[test]
     fn rejects_invalid_limits_and_unknown_fields() {
         let mut v = json!({"provider":"local","model":"test","instructions":"test","input":"hello"});
