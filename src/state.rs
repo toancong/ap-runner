@@ -21,7 +21,7 @@ impl State {
         ensure!(meta.permissions().mode() & 0o077 == 0, "state directory must be private");
         let root = root.canonicalize()?;
         let state = Self { root };
-        for name in ["queue", "running", "results", "providers"] {
+        for name in ["queue", "running", "results", "providers", "cli-providers"] {
             let path = state.root.join(name);
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
             let meta = fs::symlink_metadata(&path)?;
@@ -38,7 +38,7 @@ impl State {
     }
 
     pub fn path(&self, directory: &str, id: &str) -> Result<PathBuf> {
-        ensure!(matches!(directory, "queue" | "running" | "results" | "providers"), "invalid directory");
+        ensure!(matches!(directory, "queue" | "running" | "results" | "providers" | "cli-providers"), "invalid directory");
         Self::validate_id(id)?;
         Ok(self.root.join(directory).join(format!("{id}.json")))
     }

@@ -131,6 +131,7 @@ dependencies = [
  "fs2",
  "laravel-ai",
  "laravel-rust",
+ "libc",
  "reqwest",
  "ring",
  "rustls",

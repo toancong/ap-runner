@@ -477,8 +477,18 @@ impl Client {
                             "unknown",
                         ),
                         RestartState::New => {
-                            let work =
-                                execute_once(store.state.root(), record.id(), &job, policy.driver);
+                            let work = async {
+                                if request["mode"] == "cli_agent" {
+                                    crate::cli_agent::execute(&job, &request["output"]["json_schema"]).await
+                                } else if policy.cli_driver() {
+                                    crate::cli_inference::execute(
+                                        store.state.root(), &job, policy.driver,
+                                        &request["output"]["json_schema"],
+                                    ).await
+                                } else {
+                                    execute_once(store.state.root(), record.id(), &job, policy.driver).await
+                                }
+                            };
                             let execution = if let Some((revision, remaining)) = active_lease {
                                 match supervise(
                                     work,
@@ -518,6 +528,10 @@ impl Client {
                                 work.await
                             };
                             match execution {
+                                Ok(response) if response["agent_error"] == "managed_agent_unavailable" =>
+                                    error_receipt(&claim.offer, "failed", "managed_agent_unavailable", "runtime", "operator_action"),
+                                Ok(response) if response["agent_error"] == "invalid_workspace_result" =>
+                                    error_receipt(&claim.offer, "failed", "invalid_workspace_result", "validation", "operator_action"),
                                 Ok(response) if json_output => from_json_execution(
                                     &claim.offer,
                                     policy.driver,

@@ -96,7 +96,7 @@ verify workspace execution, production providers, or an application workflow.
 
 ## Status
 
-The local controller interface supports dynamic tool grants, native provider tools and external inference. Production remote dispatch and renewal, CLI-specific adapters, workspace isolation, sandboxing and durable external tool receipts are not yet implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote execution is limited to the attended pilot modes described below; general remote daemon dispatch and durable external tool receipts are not implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
 
 ## Bounded structured inference
 
@@ -107,7 +107,7 @@ It accepts one bounded API inference without tools or filesystem access and
 returns a strict JSON object candidate. The offered schema guides inference;
 the controller still owns authoritative schema and business validation.
 The local outbox can resend the same receipt after transport interruption.
-This command does not enable daemon scheduling, lease renewal or CLI execution.
+This command does not enable daemon scheduling.
 
 For a short attended polling session, use the same profile options with
 `controller-json-loop`. Set `--max-jobs`, `--idle-polls`, and
@@ -117,3 +117,7 @@ require an authenticated lease renewal before starting and renew during work;
 a fence stops the local execution and uncertain provider outcomes are never
 replayed automatically. This is a single-controller loop, not a replacement
 for a multi-controller production service.
+
+See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
+
+See [Managed workspace-agent pilot](docs/managed-workspace-agent.md) for the separately provisioned Codex `cli_agent` mode. It is not enabled by registering an inference profile.

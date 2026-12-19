@@ -21,12 +21,16 @@ const JSON_SCHEMA_BYTES: usize = 16 * 1024;
 const JSON_VALUE_BYTES: usize = 64 * 1024;
 
 impl ProbePolicy<'_> {
+    pub(crate) fn cli_driver(&self) -> bool {
+        crate::cli_inference::supports(self.driver)
+    }
+
     pub fn prepare(&self, offer: &Value, lease_seconds: u64) -> Result<Job> {
         State::validate_id(self.profile)?;
         let req: Value =
             serde_json::from_str(offer["request_json"].as_str().context("missing request")?)?;
         ensure!(
-            req["mode"] == "api_inference"
+            !self.cli_driver() && req["mode"] == "api_inference"
                 && req["output"]["kind"] == "text"
                 && req.get("workspace").is_none()
                 && req.get("tool_grants").is_none()
@@ -70,8 +74,8 @@ impl ProbePolicy<'_> {
         Ok(job)
     }
 
-    /// Prepare one pinned inference for a JSON object candidate. The schema is
-    /// prompt guidance: the controller must validate the returned object before use.
+    /// Prepare one pinned inference for a JSON object candidate.
+    /// The controller validates the result independently of provider enforcement.
     pub fn prepare_json(&self, offer: &Value, lease_seconds: u64) -> Result<Job> {
         State::validate_id(self.profile)?;
         let encoded = offer["request_json"].as_str().context("missing request")?;
@@ -83,13 +87,21 @@ impl ProbePolicy<'_> {
         let fields = request
             .as_object()
             .context("expected JSON request object")?;
+        let agent = request["mode"] == "cli_agent";
+        let inference_mode = if self.cli_driver() { "cli_inference" } else { "api_inference" };
         ensure!(
             fields.keys().all(|key| matches!(
                 key.as_str(),
                 "mode" | "provider" | "input" | "instructions" | "limits" | "output"
-            )) && request["mode"] == "api_inference"
-                && request["output"]["kind"] == "json",
-            "structured inference accepts only API JSON without tools or files"
+            ) || (agent && key == "workspace"))
+                && request["output"]["kind"] == "json"
+                && if agent {
+                    self.driver == "codex"
+                        && request["workspace"] == json!({"ref":"job-scratch","access":"read_write"})
+                } else {
+                    request["mode"] == inference_mode
+                },
+            "operator execution mode or workspace policy denied"
         );
         let provider = &request["provider"];
         ensure!(
@@ -130,10 +142,14 @@ impl ProbePolicy<'_> {
             schema.len() <= JSON_SCHEMA_BYTES,
             "JSON schema is too large"
         );
-        let instructions = format!(
-            "{instructions}\n\nReturn exactly one JSON object, without markdown or extra text. \
-             Use this schema as the output description:\n{schema}"
-        );
+        let instructions = if self.cli_driver() {
+            instructions.to_owned()
+        } else {
+            format!(
+                "{instructions}\n\nReturn exactly one JSON object, without markdown or extra text. \
+                 Use this schema as the output description:\n{schema}"
+            )
+        };
         let job: Job = serde_json::from_value(json!({
             "provider":self.profile, "model":self.model, "input":input,
             "instructions":instructions, "timeout":timeout, "max_steps":1, "max_tokens":tokens,
@@ -493,5 +509,55 @@ mod structured_tests {
         let result = from_json_execution(&offer(), "openai-compatible", "fixture-model", &body);
         assert_eq!(result["outcome"], "failed");
         assert!(result.get("result").is_none());
+    }
+}
+
+#[cfg(test)]
+mod cli_policy_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_agent_admission_is_distinct_and_fresh_only() {
+        let p = ProbePolicy { profile: "pilot", driver: "codex", model: "fixture-model" };
+        let mut req = json!({
+            "mode":"cli_agent",
+            "provider":{"driver":"codex","model":"fixture-model","resolution":{"type":"local_profile","ref":"pilot"}},
+            "input":"Make a draft.",
+            "workspace":{"ref":"job-scratch","access":"read_write"},
+            "limits":{"timeout_ms":90000,"max_output_tokens":512,"max_steps":1},
+            "output":{"kind":"json","json_schema":{"type":"object"}}
+        });
+        let prepare = |r: &Value| p.prepare_json(&json!({"request_json":r.to_string()}), 120);
+        assert!(prepare(&req).is_ok(), "a fresh, locally pinned workspace agent is admitted");
+        req["workspace"]["ref"] = json!("/tmp/shared");
+        assert!(prepare(&req).is_err());
+        req["workspace"]["ref"] = json!("job-scratch");
+        req["input_artifacts"] = json!([]);
+        assert!(prepare(&req).is_err());
+        req.as_object_mut().unwrap().remove("input_artifacts");
+        req["mode"] = json!("cli_inference");
+        assert!(prepare(&req).is_err());
+    }
+
+    #[test]
+    fn restricted_cli_admission_requires_local_profile_json_and_no_workspace() {
+        let p = ProbePolicy { profile: "pilot", driver: "claude", model: "fixture-model" };
+        let request = json!({
+            "mode": "cli_inference",
+            "provider": {"driver":"claude","model":"fixture-model",
+                "resolution":{"type":"local_profile","ref":"pilot"}},
+            "limits":{"timeout_ms":20000,"max_output_tokens":128,"max_steps":1},
+            "input":"summarize", "output":{"kind":"json","json_schema":{"type":"object"}}
+        });
+        let offer = |r: &Value| json!({"request_json":r.to_string()});
+        assert!(p.prepare_json(&offer(&request), 40).is_ok());
+        let mut bad = request.clone();
+        bad["mode"] = json!("cli_agent");
+        bad["workspace"] = json!({"ref":"foreign","access":"read_write"});
+        assert!(p.prepare_json(&offer(&bad), 40).is_err());
+        let mut bad = request.clone();
+        bad["mode"] = json!("api_inference");
+        assert!(p.prepare_json(&offer(&bad), 40).is_err());
+        assert!(p.prepare_json(&offer(&request), 24).is_err());
     }
 }
