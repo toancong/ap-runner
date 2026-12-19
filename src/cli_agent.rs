@@ -1,54 +1,21 @@
 //! Opt-in native workspace agent. The operator, not the controller, provisions
 //! the jail root, network policy, and the installed CLI/account.
-use crate::{controller_jobs::parse_unique, execution::Job, state::State};
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
-use std::{
-    fs::{self, OpenOptions},
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
+use crate::{
+    cli_inference::{self, Invocation},
+    controller_jobs::parse_unique,
+    execution::Job,
+    managed_jail,
+    state::State,
 };
-use tokio::process::Command;
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
 
-const JAIL: &str = "/usr/bin/nsjail";
-const PROFILES: &str = "/etc/ap-runner/cli-agents";
 const MAX_RESULT: usize = 64 * 1024;
 const PROMPT: &str = "Read /workspace/request.json with your workspace tools. Complete that task using the instructions and output schema in that file. Write exactly one JSON object to /workspace/result.json using your workspace file tools. Do not write credentials or logs to the result. A final chat message alone is not an output.";
 
-fn operator_file(path: &Path) -> Result<PathBuf> {
-    let canonical = path.canonicalize()?;
-    let meta = fs::metadata(&canonical)?;
-    ensure!(
-        meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
-        "file is not owned by the system administrator"
-    );
-    for ancestor in canonical.ancestors().skip(1) {
-        let meta = fs::metadata(ancestor)?;
-        ensure!(
-            meta.uid() == 0 && meta.mode() & 0o022 == 0,
-            "untrusted operator directory"
-        );
-    }
-    Ok(canonical)
-}
-
 fn read_result(path: &Path) -> Result<String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = f.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.len() <= MAX_RESULT as u64,
-        "not a bounded regular workspace result"
-    );
-    let mut bytes = Vec::new();
-    f.take(MAX_RESULT as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_RESULT, "agent result exceeds bound");
-    let text = String::from_utf8(bytes)?;
+    let text = managed_jail::read_result(path, MAX_RESULT)?;
     ensure!(
         parse_unique(&text).is_ok_and(|v| v.is_object()),
         "invalid workspace JSON"
@@ -56,17 +23,59 @@ fn read_result(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-pub(crate) async fn execute(job: &Job, schema: &Value) -> Result<Value> {
-    State::validate_id(&job.provider)?;
-    let profile = Path::new(PROFILES).join(format!("{}.cfg", job.provider));
-    let (Ok(jail), Ok(config)) = (operator_file(Path::new(JAIL)), operator_file(&profile)) else {
-        return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+pub(crate) fn supports(driver: &str) -> bool {
+    matches!(driver, "codex" | "claude")
+}
+
+fn claude_version_supports_required_sandbox(version: &str) -> bool {
+    let Some(version) = version.strip_suffix(" (Claude Code)") else {
+        return false;
     };
-    // Only the pinned local profile name selects a root-owned file. A profile
-    // link outside the named policy directory is not a supported deployment.
-    if config != profile || unsafe { libc::geteuid() } == 0 {
-        return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+    let Ok(parts) = version
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    matches!(parts.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (2, 1, 83))
+}
+
+fn claude_settings() -> Value {
+    // This is a tightening of the provider sandbox, not a replacement for it.
+    // Validate an installed version and retain its strict native failure policy.
+    json!({
+        "disableAllHooks":true,
+        "sandbox":{
+            "enabled":true, "failIfUnavailable":true,
+            "allowUnsandboxedCommands":false, "autoAllowBashIfSandboxed":true,
+            "excludedCommands":[],
+        },
+    })
+}
+
+fn codex_sandbox_probe_args(help: &str) -> Vec<&'static str> {
+    // Pinned Codex versions use either the platform-specific Linux subcommand
+    // or the host-aware sandbox command. Both require native execution.
+    let linux_subcommand = help.lines().any(|line| {
+        line.trim_start().split_ascii_whitespace().next() == Some("linux") && line.starts_with(' ')
+    });
+    if linux_subcommand {
+        vec!["sandbox", "linux", "--", "/usr/bin/true"]
+    } else {
+        vec!["sandbox", "--", "/usr/bin/true"]
     }
+}
+
+pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    ensure!(
+        supports(driver),
+        "provider native sandbox is not supported for workspace jobs"
+    );
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE)?
+    else {
+        return Ok(cli_inference::missing_managed());
+    };
     ensure!(
         job.model
             .as_bytes()
@@ -78,6 +87,8 @@ pub(crate) async fn execute(job: &Job, schema: &Value) -> Result<Value> {
                 .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b)),
         "invalid operator-pinned model"
     );
+    let state = State::open(root)?;
+    let profile = cli_inference::load_profile(&state, &job.provider, driver)?;
     let scratch = tempfile::Builder::new()
         .prefix("runner-agent-")
         .tempdir_in("/tmp")?;
@@ -87,60 +98,116 @@ pub(crate) async fn execute(job: &Job, schema: &Value) -> Result<Value> {
             "input":job.input, "instructions":job.instructions, "output_schema":schema
         }),
     )?;
-    let mount = format!("{}:/workspace", scratch.path().display());
-    let mut cmd = Command::new(jail);
-    cmd.env_clear()
-        .args([
-            "--config",
-            config.to_str().context("invalid config path")?,
-            "--mode",
-            "o",
-            "--cwd",
-            "/workspace",
-            "--bindmount",
-            &mount,
-            "--time_limit",
-            &job.timeout.to_string(),
-            "--",
-            "/usr/bin/codex",
-            "--ask-for-approval",
-            "never",
-            "exec",
-            "--sandbox",
-            "workspace-write",
-            "--skip-git-repo-check",
-            "--ephemeral",
-            "--model",
-            &job.model,
-            "-c",
-            "sandbox_workspace_write.network_access=false",
-            PROMPT,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true);
-    // The lease supervisor may drop this future. Kill the owned group in
-    // addition to the nsjail parent; the required jail PID namespace cleans
-    // up its descendants. Never start an unsandboxed substitute.
-    let mut process = crate::cli_inference::Process::start(&mut cmd)?;
-    let status = tokio::time::timeout(Duration::from_secs(job.timeout), process.wait()).await;
-    match status {
-        Ok(Ok(status)) if status.success() => {}
-        _ => anyhow::bail!("workspace agent outcome uncertain"),
-    }
-    drop(process);
-    match read_result(&scratch.path().join("result.json")) {
-        Ok(text) => Ok(json!({"outcome":"completed","text":text})),
-        Err(_) => Ok(json!({"outcome":"failed","agent_error":"invalid_workspace_result"})),
-    }
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
+    tokio::time::timeout(Duration::from_secs(job.timeout), async {
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                cli_inference::preflight(&invocation)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+        }
+        match driver {
+            "codex" => {
+                let native = async {
+                    cli_inference::codex::check_account(&invocation).await?;
+                    let help = invocation.capture(&["sandbox", "--help"], b"").await?;
+                    let args = codex_sandbox_probe_args(std::str::from_utf8(&help)?);
+                    invocation.capture(&args, b"").await?;
+                    Ok::<(), anyhow::Error>(())
+                };
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(15), native).await,
+                    Ok(Ok(()))
+                ) {
+                    return Ok(
+                        json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
+                    );
+                }
+                invocation
+                    .capture(
+                        &[
+                            "--ask-for-approval",
+                            "never",
+                            "exec",
+                            "--sandbox",
+                            "workspace-write",
+                            "--skip-git-repo-check",
+                            "--ephemeral",
+                            "--model",
+                            &job.model,
+                            "-c",
+                            "sandbox_workspace_write.network_access=false",
+                            PROMPT,
+                        ],
+                        b"",
+                    )
+                    .await?;
+            }
+            "claude" => {
+                if !claude_version_supports_required_sandbox(profile.version.trim()) {
+                    return Ok(
+                        json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
+                    );
+                }
+                let settings = claude_settings().to_string();
+                let bytes = invocation
+                    .capture(
+                        &[
+                            "--print",
+                            "--safe-mode",
+                            "--no-chrome",
+                            "--no-session-persistence",
+                            "--tools",
+                            "Read,Write,Edit,Glob,Grep,Bash",
+                            "--strict-mcp-config",
+                            "--disallowedTools",
+                            "mcp__*",
+                            "--mcp-config",
+                            r#"{"mcpServers":{}}"#,
+                            "--setting-sources",
+                            "",
+                            "--permission-mode",
+                            "acceptEdits",
+                            "--settings",
+                            &settings,
+                            "--model",
+                            &job.model,
+                            "--output-format",
+                            "json",
+                        ],
+                        PROMPT.as_bytes(),
+                    )
+                    .await?;
+                let response = parse_unique(std::str::from_utf8(&bytes)?)?;
+                ensure!(
+                    response["type"] == "result"
+                        && response["subtype"] == "success"
+                        && response["is_error"] == false
+                        && response["modelUsage"]
+                            .as_object()
+                            .is_some_and(|m| m.len() == 1 && m.contains_key(&job.model)),
+                    "workspace agent outcome uncertain"
+                );
+            }
+            _ => unreachable!("provider admission checked above"),
+        }
+        match read_result(&scratch.path().join("result.json")) {
+            Ok(text) => Ok(json!({"outcome":"completed","text":text})),
+            Err(_) => Ok(json!({"outcome":"failed","agent_error":"invalid_workspace_result"})),
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("workspace agent outcome uncertain"))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{fs, os::unix::fs::symlink};
 
     #[test]
     fn only_the_regular_bounded_workspace_result_is_returned() {
@@ -166,6 +233,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_capabilities_are_pinned_without_relaxing_inner_policy() {
+        assert!(supports("codex"));
+        assert!(supports("claude"));
+        assert!(!supports("agy"));
+        assert!(!claude_version_supports_required_sandbox(
+            "2.1.82 (Claude Code)"
+        ));
+        assert!(!claude_version_supports_required_sandbox(
+            "2.1.83-rc.1 (Claude Code)"
+        ));
+        assert!(claude_version_supports_required_sandbox(
+            "2.1.83 (Claude Code)"
+        ));
+        assert_eq!(claude_settings()["sandbox"]["failIfUnavailable"], true);
+        assert_eq!(
+            claude_settings()["sandbox"]["allowUnsandboxedCommands"],
+            false
+        );
+        assert_eq!(
+            codex_sandbox_probe_args(
+                "Commands:
+  linux   Run under Linux sandbox"
+            ),
+            ["sandbox", "linux", "--", "/usr/bin/true"]
+        );
+        assert_eq!(
+            codex_sandbox_probe_args("Usage: codex sandbox [COMMAND]..."),
+            ["sandbox", "--", "/usr/bin/true"]
+        );
+    }
+
     #[tokio::test]
     async fn missing_operator_policy_cannot_launch_or_fall_back() {
         let job: Job = serde_json::from_value(json!({
@@ -173,7 +272,10 @@ mod tests {
             "input":"Make a draft.","instructions":"","timeout":3,"max_steps":1
         }))
         .unwrap();
-        let actual = execute(&job, &json!({"type":"object"})).await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let actual = execute(root.path(), &job, "codex", &json!({"type":"object"}))
+            .await
+            .unwrap();
         assert_eq!(actual["agent_error"], "managed_agent_unavailable");
         assert!(actual.get("text").is_none());
     }

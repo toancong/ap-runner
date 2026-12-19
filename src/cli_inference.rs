@@ -1,13 +1,18 @@
 //! Single-step JSON inference using a trusted, operator-installed CLI and a
 //! dedicated local subscription profile. This is not workspace agent mode.
-use crate::{controller_jobs::parse_unique, execution::Job, state::State};
+use crate::{
+    controller_jobs::parse_unique,
+    execution::Job,
+    managed_jail::{self, ManagedJail},
+    state::State,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::PermissionsExt,
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -16,7 +21,7 @@ use tokio::{
     process::{Child, Command},
 };
 
-mod codex;
+pub(crate) mod codex;
 mod headless;
 
 const MAX_WIRE_BYTES: usize = 1024 * 1024;
@@ -29,75 +34,135 @@ pub(crate) fn supports(driver: &str) -> bool {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+pub(crate) struct Profile {
     driver: String,
     executable: PathBuf,
     home: PathBuf,
     // Exact output from the operator-approved executable's --version.
-    version: String,
+    pub(crate) version: String,
 }
 
 impl Profile {
-    fn validate(&self, root: &Path, driver: &str) -> Result<()> {
+    fn validate(&self, driver: &str) -> Result<()> {
         ensure!(
             supports(driver) && self.driver == driver,
             "CLI driver not configured"
         );
         ensure!(
-            self.version.len() <= 256 && !self.version.trim().is_empty(),
+            self.version.len() <= 256
+                && !self.version.trim().is_empty()
+                && !self.version.chars().any(char::is_control),
             "missing pinned CLI version"
         );
+        for path in [&self.executable, &self.home] {
+            ensure!(
+                path.is_absolute()
+                    && path.file_name().is_some()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+                    && path
+                        .to_str()
+                        .is_some_and(|s| !s.chars().any(char::is_control)),
+                "CLI executable and home must be absolute paths inside the managed jail"
+            );
+        }
         ensure!(
-            self.executable.is_absolute() && self.home.is_absolute(),
-            "CLI profile requires absolute paths"
-        );
-        let home = self.home.canonicalize()?;
-        ensure!(
-            self.home == home && !root.starts_with(&home) && !home.starts_with(root),
-            "CLI home must be dedicated and separate from runner state"
-        );
-        let meta = fs::symlink_metadata(&home)?;
-        // SAFETY: geteuid has no arguments or memory requirements.
-        ensure!(
-            meta.is_dir()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.permissions().mode() & 0o077 == 0,
-            "CLI home is not private"
-        );
-        let executable = fs::metadata(&self.executable)?;
-        ensure!(
-            executable.is_file()
-                && executable.permissions().mode() & 0o111 != 0
-                && executable.permissions().mode() & 0o022 == 0,
-            "CLI binary is not a trusted executable"
+            !self.home.starts_with("/workspace") && !self.home.starts_with("/tmp"),
+            "CLI home must be separate from the job workspace and temporary files"
         );
         Ok(())
     }
+}
 
-    fn command(&self, scratch: &Path) -> Result<Command> {
-        let mut cmd = Command::new(&self.executable);
-        let bin = self.executable.parent().context("CLI path has no parent")?;
-        let path = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")])?;
-        cmd.env_clear()
-            .env("PATH", path)
-            .env("HOME", &self.home)
-            .env("CODEX_HOME", self.home.join(".codex"))
-            .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("XDG_DATA_HOME", self.home.join(".local/share"))
-            .env("XDG_CACHE_HOME", self.home.join(".cache"))
-            .env("LANG", "C.UTF-8")
-            .env("TMPDIR", scratch)
-            .current_dir(scratch)
-            .process_group(0)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
+pub(crate) const WORKSPACE: &str = "/workspace";
+
+enum Transport {
+    Managed(ManagedJail),
+    // Protocol fixtures use an explicitly separate path which is not compiled
+    // into the executable. Never select this transport from runtime input.
+    #[cfg(test)]
+    Fixture,
+}
+
+pub(crate) struct Invocation<'a> {
+    profile: &'a Profile,
+    scratch: &'a Path,
+    transport: Transport,
+}
+
+impl<'a> Invocation<'a> {
+    pub(crate) fn with_jail(
+        mut jail: ManagedJail,
+        profile: &'a Profile,
+        scratch: &'a Path,
+        job: &Job,
+    ) -> Result<Self> {
+        jail.bind_rw(scratch, WORKSPACE)?;
+        let home = profile.home.to_str().context("invalid jail home")?;
+        jail.set_env("PATH", "/usr/bin:/bin")?;
+        jail.set_env("HOME", home)?;
+        for (key, suffix) in [
+            ("CODEX_HOME", ".codex"),
+            ("CLAUDE_CONFIG_DIR", ".claude"),
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_CACHE_HOME", ".cache"),
+        ] {
+            let p = profile.home.join(suffix);
+            jail.set_env(key, p.to_str().context("invalid jail config path")?)?;
+        }
+        jail.set_env("LANG", "C.UTF-8")?;
+        jail.set_env("TMPDIR", "/tmp")?;
+        if profile.driver == "claude" {
+            jail.set_env(
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+                &job.max_tokens.unwrap_or(8192).to_string(),
+            )?;
+            jail.set_env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1")?;
+        }
+        Ok(Self {
+            profile,
+            scratch,
+            transport: Transport::Managed(jail),
+        })
+    }
+
+    pub(crate) fn command(&self) -> Result<Command> {
+        let cmd = match &self.transport {
+            Transport::Managed(jail) => jail.command(&self.profile.executable),
+            #[cfg(test)]
+            Transport::Fixture => {
+                let mut cmd = Command::new(&self.profile.executable);
+                cmd.env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &self.profile.home)
+                    .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "128")
+                    .current_dir(self.scratch)
+                    .process_group(0)
+                    .kill_on_drop(true);
+                cmd
+            }
+        };
+        let mut cmd = cmd;
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         Ok(cmd)
     }
-}
 
+    fn cwd(&self) -> &Path {
+        match &self.transport {
+            Transport::Managed(_) => Path::new(WORKSPACE),
+            #[cfg(test)]
+            Transport::Fixture => self.scratch,
+        }
+    }
+
+    pub(crate) async fn capture(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+        capture_command(self.command()?.args(args), input).await
+    }
+}
 // Stop the entire owned process group if the timeout/lease guard drops the
 // future. This is cancellation, not OS-level confinement. Do not advertise
 // support for workspaces or for untrusted CLI installations/profiles.
@@ -111,6 +176,10 @@ impl Process {
         let group = i32::try_from(child.id().context("missing CLI pid")?)?;
         Ok(Self { child, group })
     }
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
     pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
     }
@@ -134,15 +203,10 @@ pub(crate) fn configure(root: &Path, name: &str, file: &Path) -> Result<()> {
     State::validate_id(name)?;
     let root = State::open(root)?;
     let p: Profile = State::read(file).map_err(|_| anyhow::anyhow!("invalid CLI profile"))?;
-    p.validate(root.root(), &p.driver)?;
+    p.validate(&p.driver)?;
     // Use the lock covering the atomic write only; jobs read a pinned snapshot.
     let _guard = root.lock("cli-profile-configure")?;
     State::write(&profile_path(&root, name)?, &p)
-}
-
-async fn capture(p: &Profile, cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-    let mut cmd = p.command(cwd)?;
-    capture_command(cmd.args(args), input).await
 }
 
 async fn capture_command(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
@@ -164,7 +228,7 @@ async fn capture_command(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
     };
     let (_, bytes) = tokio::try_join!(async { write.await.map_err(anyhow::Error::from) }, read)?;
     ensure!(
-        process.child.wait().await?.success(),
+        process.wait().await?.success(),
         "CLI returned nonzero status"
     );
     Ok(bytes)
@@ -174,19 +238,19 @@ fn decode(bytes: &[u8]) -> Result<Value> {
     parse_unique(std::str::from_utf8(bytes)?).map_err(|_| anyhow::anyhow!("invalid CLI JSON"))
 }
 
-async fn preflight(p: &Profile, cwd: &Path) -> Result<()> {
-    let version = capture(p, cwd, &["--version"], b"").await?;
+pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
+    let version = p.capture(&["--version"], b"").await?;
     ensure!(
-        std::str::from_utf8(&version)?.trim() == p.version.trim(),
+        std::str::from_utf8(&version)?.trim() == p.profile.version.trim(),
         "CLI version not approved"
     );
-    let ok = match p.driver.as_str() {
+    let ok = match p.profile.driver.as_str() {
         "claude" => {
-            let data = decode(&capture(p, cwd, &["auth", "status", "--json"], b"").await?)?;
+            let data = decode(&p.capture(&["auth", "status", "--json"], b"").await?)?;
             data["loggedIn"] == true && data["authMethod"] == "claude.ai"
         }
         "agy" => {
-            let data = decode(&capture(p, cwd, &["usage", "--json"], b"").await?)?;
+            let data = decode(&p.capture(&["usage", "--json"], b"").await?)?;
             data["status"] == "SUCCESS"
                 && data["command"]["name"] == "usage"
                 && data["command"]["data"]["groups"].is_array()
@@ -226,17 +290,44 @@ fn completion(candidate: &Value, usage: Value, model: &str) -> Result<Value> {
     Ok(json!({"outcome":"completed","text":text,"usage":usage,"meta":{"model":model}}))
 }
 
-pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
-    let start = Instant::now();
-    let state = State::open(root)?;
-    let path = profile_path(&state, &job.provider)?;
+pub(crate) fn load_profile(state: &State, name: &str, driver: &str) -> Result<Profile> {
+    let path = profile_path(state, name)?;
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(
         metadata.permissions().mode() & 0o077 == 0,
         "CLI profile must be private"
     );
     let profile: Profile = State::read(&path)?;
-    profile.validate(state.root(), driver)?;
+    profile.validate(driver)?;
+    Ok(profile)
+}
+
+pub(crate) fn missing_managed() -> Value {
+    json!({"outcome":"failed","agent_error":"managed_agent_unavailable"})
+}
+
+pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    let state = State::open(root)?;
+    // Missing policy is a preflight failure, never a direct execution path.
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE)? else {
+        return Ok(missing_managed());
+    };
+    let profile = load_profile(&state, &job.provider, driver)?;
+    let scratch = tempfile::Builder::new()
+        .prefix("runner-cli-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
+    execute_with(&invocation, job, driver, schema).await
+}
+
+async fn execute_with(
+    invocation: &Invocation<'_>,
+    job: &Job,
+    driver: &str,
+    schema: &Value,
+) -> Result<Value> {
+    let start = Instant::now();
     ensure!(
         job.model
             .as_bytes()
@@ -245,14 +336,9 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
             && !job.model.chars().any(char::is_control),
         "invalid CLI model"
     );
-    let scratch = tempfile::Builder::new()
-        .prefix("runner-cli-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(state.root())?;
     let mut result = tokio::time::timeout(Duration::from_secs(job.timeout), async {
         if !matches!(
-            tokio::time::timeout(Duration::from_secs(15), preflight(&profile, scratch.path()))
-                .await,
+            tokio::time::timeout(Duration::from_secs(15), preflight(invocation)).await,
             Ok(Ok(()))
         ) {
             return Ok(json!({"outcome":"failed","meta":{"model":job.model}}));
@@ -264,9 +350,9 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
             job.max_tokens.unwrap_or(8192)
         );
         match driver {
-            "claude" => headless::claude(&profile, scratch.path(), job, schema, &prompt).await,
-            "agy" => headless::agy(&profile, scratch.path(), job, schema, &prompt).await,
-            "codex" => codex::codex(&profile, scratch.path(), job, schema, &prompt).await,
+            "claude" => headless::claude(invocation, job, schema, &prompt).await,
+            "agy" => headless::agy(invocation, job, schema, &prompt).await,
+            "codex" => codex::codex(invocation, job, schema, &prompt).await,
             _ => anyhow::bail!("unsupported CLI"),
         }
     })

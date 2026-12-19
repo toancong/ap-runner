@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::process::Command;
+use tokio::io::AsyncWriteExt;
 
 pub struct ProbePolicy<'a> {
     pub profile: &'a str,
@@ -96,7 +96,7 @@ impl ProbePolicy<'_> {
             ) || (agent && key == "workspace"))
                 && request["output"]["kind"] == "json"
                 && if agent {
-                    self.driver == "codex"
+                    crate::cli_agent::supports(self.driver)
                         && request["workspace"] == json!({"ref":"job-scratch","access":"read_write"})
                 } else {
                     request["mode"] == inference_mode
@@ -186,71 +186,91 @@ pub fn reserve_probe(root: &Path, id: &str) -> Result<RestartState> {
     Ok(RestartState::New)
 }
 
-fn config_for(state: &State, job: &Job, driver: &str) -> Result<(std::path::PathBuf, Provider)> {
-    let path = state.path("providers", &job.provider)?;
-    let profile: Provider = State::read(&path)?;
-    ensure!(
-        profile.driver == driver,
-        "operator profile driver does not match probe"
-    );
-    Ok((path, profile))
+#[cfg(test)]
+mod api_jail_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_api_stops_before_provider_configuration_when_no_jail_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("private");
+        let job: Job = serde_json::from_value(json!({
+            "provider":format!("missing-{}", uuid::Uuid::new_v4()),
+            "model":"fixture-model",
+            "instructions":"",
+            "input":"Classify.",
+            "timeout":3,
+            "max_steps":1
+        })).unwrap();
+        let value = execute_once(&state, &job, "openai-compatible").await.unwrap();
+        assert_eq!(value["agent_error"], "managed_agent_unavailable");
+        assert!(!state.exists(), "absence of a managed profile must not stage or start a job");
+    }
 }
 
-pub(crate) async fn execute_once(root: &Path, id: &str, job: &Job, driver: &str) -> Result<Value> {
+fn config_for(state: &State, job: &Job, driver: &str) -> Result<Provider> {
+    let path = state.path("providers", &job.provider)?;
+    let profile: Provider = State::read(&path)?;
+    ensure!(profile.driver == driver, "operator profile driver does not match probe");
+    Ok(profile)
+}
+
+pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result<Value> {
+    let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output")? else {
+        return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+    };
     let state = State::open(root)?;
-    let (profile_path, profile) = config_for(&state, job, driver)?;
-    ensure!(
-        profile.key.is_none() || profile.key_env.is_none(),
-        "ambiguous operator profile"
-    );
-    let key = if let Some(name) = profile.key_env.as_deref() {
+    let mut profile = config_for(&state, job, driver)?;
+    ensure!(profile.key.is_none() || profile.key_env.is_none(), "ambiguous operator profile");
+    if let Some(name) = profile.key_env.take() {
         ensure!(
             name.len() <= 128
                 && !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                 && !name.starts_with("RUNNER_")
                 && !name.starts_with("LD_")
                 && !name.starts_with("DYLD_")
-                && !matches!(name, "PATH" | "HOME" | "LANG" | "BASH_ENV" | "ENV"),
+                && !matches!(name.as_str(), "PATH" | "HOME" | "LANG" | "BASH_ENV" | "ENV"),
             "invalid profile credential name"
         );
-        Some((
-            name,
-            std::env::var_os(name).context("profile credential unavailable")?,
-        ))
-    } else {
-        None
-    };
-    let source = state.root().join(format!("probe-input-{id}.json"));
-    let result = state.root().join(format!("probe-result-{id}.json"));
-    State::write(&source, job)?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .env_clear()
-        .env("RUNNER_PROVIDER_CONFIG", profile_path)
-        .arg("execute-job")
-        .arg("--job")
-        .arg(&source)
-        .arg("--result")
-        .arg(&result)
-        .current_dir(state.root())
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some((name, value)) = key {
-        command.env(name, value);
+        profile.key = Some(std::env::var(name).context("profile credential unavailable")?);
     }
-    let status = tokio::time::timeout(Duration::from_secs(job.timeout), command.status()).await;
-    let value = match status {
-        Ok(Ok(exit)) if exit.success() => State::read(&result),
-        _ => Err(anyhow::anyhow!("API execution outcome is uncertain")),
-    };
-    let _ = std::fs::remove_file(source);
-    let _ = std::fs::remove_file(result);
-    value
+
+    // Only these two private per-job directories cross the boundary. No
+    // controller binding, outbox, address book, state or inherited environment.
+    let scratch = tempfile::Builder::new().prefix("remote-api-").tempdir_in(state.root())?;
+    let input = scratch.path().join("input");
+    let output = scratch.path().join("output");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&input)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&output)?;
+    State::write(&input.join("job.json"), job)?;
+    let credential = serde_json::to_vec(&profile)?;
+    ensure!(credential.len() <= crate::execution::MAX_MANAGED_PROFILE_BYTES,
+            "managed provider configuration too large");
+    jail.bind_ro(&std::env::current_exe()?, "/runner-bin")?;
+    jail.bind_ro(&input, "/runner-input")?;
+    jail.bind_rw(&output, "/runner-output")?;
+    jail.set_env("RUNNER_PROVIDER_STDIN", "1")?;
+    let mut command = jail.command(Path::new("/runner-bin"));
+    command.stdin(Stdio::piped()).args(["execute-job", "--job", "/runner-input/job.json", "--result", "/runner-output/result.json"]);
+    let mut process = crate::cli_inference::Process::start(&mut command)?;
+    let mut stdin = process.take_stdin().context("isolated worker stdin unavailable")?;
+    let status = tokio::time::timeout(Duration::from_secs(job.timeout), async {
+        stdin.write_all(&credential).await?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        process.wait().await
+    }).await;
+    match status {
+        Ok(Ok(exit)) if exit.success() => {}
+        _ => anyhow::bail!("API execution outcome is uncertain"),
+    }
+    drop(process);
+    let result = crate::managed_jail::read_result(&output.join("result.json"), 1024 * 1024)?;
+    let value = parse_unique(&result).map_err(|_| anyhow::anyhow!("invalid jailed API result"))?;
+    ensure!(value.is_object(), "invalid jailed API result");
+    Ok(value)
 }
 
 pub(crate) fn from_execution(offer: &Value, driver: &str, model: &str, response: &Value) -> Value {
@@ -537,6 +557,22 @@ mod cli_policy_tests {
         req.as_object_mut().unwrap().remove("input_artifacts");
         req["mode"] = json!("cli_inference");
         assert!(prepare(&req).is_err());
+    }
+
+    #[test]
+    fn workspace_agent_enables_claude_but_denies_unverified_driver() {
+        for (driver, accepted) in [("claude", true), ("agy", false)] {
+            let p = ProbePolicy { profile:"pilot", driver, model:"fixture-model" };
+            let req = json!({
+                "mode":"cli_agent",
+                "provider":{"driver":driver,"model":"fixture-model","resolution":{"type":"local_profile","ref":"pilot"}},
+                "input":"Make a draft.",
+                "workspace":{"ref":"job-scratch","access":"read_write"},
+                "limits":{"timeout_ms":90000,"max_output_tokens":512,"max_steps":1},
+                "output":{"kind":"json","json_schema":{"type":"object"}}
+            });
+            assert_eq!(p.prepare_json(&json!({"request_json":req.to_string()}),120).is_ok(),accepted,"{driver}");
+        }
     }
 
     #[test]

@@ -1,7 +1,6 @@
-use super::{Job, MAX_WIRE_BYTES, Process, Profile, completion, count, decode, optional_count};
+use super::{Invocation, Job, MAX_WIRE_BYTES, Process, completion, count, decode, optional_count};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 struct Rpc {
@@ -13,8 +12,8 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn open(p: &Profile, cwd: &Path) -> Result<Self> {
-        let mut cmd = p.command(cwd)?;
+    fn open(p: &Invocation<'_>) -> Result<Self> {
+        let mut cmd = p.command()?;
         cmd.args(["app-server", "--listen", "stdio://"]);
         let mut process = Process::start(&mut cmd)?;
         let input = process.child.stdin.take().context("missing CLI stdin")?;
@@ -88,14 +87,8 @@ impl Rpc {
     }
 }
 
-pub(super) async fn codex(
-    p: &Profile,
-    cwd: &Path,
-    job: &Job,
-    schema: &Value,
-    prompt: &str,
-) -> Result<Value> {
-    let mut rpc = Rpc::open(p, cwd)?;
+async fn verified_rpc(p: &Invocation<'_>) -> Result<Rpc> {
+    let mut rpc = Rpc::open(p)?;
     rpc.call(
         "initialize",
         json!({"clientInfo":{"name":"runner","version":"0.1.0"},
@@ -110,6 +103,21 @@ pub(super) async fn codex(
         account["account"]["type"] == "chatgpt",
         "app-server does not have a ChatGPT session"
     );
+    Ok(rpc)
+}
+
+pub(crate) async fn check_account(p: &Invocation<'_>) -> Result<()> {
+    verified_rpc(p).await.map(|_| ())
+}
+
+pub(super) async fn codex(
+    p: &Invocation<'_>,
+    job: &Job,
+    schema: &Value,
+    prompt: &str,
+) -> Result<Value> {
+    let cwd = p.cwd();
+    let mut rpc = verified_rpc(p).await?;
     let effective = rpc
         .call("config/read", json!({"cwd":cwd,"includeLayers":false}))
         .await?;
@@ -169,7 +177,7 @@ pub(super) async fn codex(
         "runtimeWorkspaceRoots":[],"environments":[],"dynamicTools":[],
         "selectedCapabilityRoots":[],"config":config
     });
-    if p.version.trim() == "codex-cli 0.175.0" {
+    if p.profile.version.trim() == "codex-cli 0.175.0" {
         params["experimentalRawEvents"] = json!(true);
     }
     let start = rpc.call("thread/start", params).await?;

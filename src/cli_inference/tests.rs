@@ -1,6 +1,10 @@
 use super::*;
 
-async fn scenario(driver: &str, case: &str) -> (Result<Value>, tempfile::TempDir) {
+async fn scenario_with_transport(
+    driver: &str,
+    case: &str,
+    fixture: bool,
+) -> (Result<Value>, tempfile::TempDir) {
     let base = tempfile::tempdir().unwrap();
     let home = base.path().join("home");
     fs::create_dir(&home).unwrap();
@@ -13,19 +17,13 @@ async fn scenario(driver: &str, case: &str) -> (Result<Value>, tempfile::TempDir
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let profile_file = base.path().join("profile.json");
-    State::write(
-        &profile_file,
-        &Profile {
-            driver: driver.into(),
-            executable,
-            home,
-            version: "fixture 1".into(),
-        },
-    )
-    .unwrap();
+    let profile = Profile {
+        driver: driver.into(),
+        executable,
+        home,
+        version: "fixture 1".into(),
+    };
     let root = base.path().join("state");
-    configure(&root, "fixture", &profile_file).unwrap();
     let model = if driver == "agy" {
         "gemini-fixture"
     } else {
@@ -34,8 +32,37 @@ async fn scenario(driver: &str, case: &str) -> (Result<Value>, tempfile::TempDir
     let job: Job = serde_json::from_value(json!({"provider":"fixture","model":model,
         "input":"fixture prompt","instructions":"","timeout":15,"max_steps":1,"max_tokens":128}))
     .unwrap();
-    let value = execute(&root, &job, driver, &json!({"type":"object"})).await;
+    let schema = json!({"type":"object"});
+    let value = if fixture {
+        let scratch = base.path().join("work");
+        fs::create_dir(&scratch).unwrap();
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        let invocation = Invocation {
+            profile: &profile,
+            scratch: &scratch,
+            transport: Transport::Fixture,
+        };
+        execute_with(&invocation, &job, driver, &schema).await
+    } else {
+        let file = base.path().join("operator-profile.json");
+        State::write(
+            &file,
+            &Profile {
+                driver: driver.into(),
+                executable: PathBuf::from("/usr/bin/claude"),
+                home: PathBuf::from("/home/provider"),
+                version: "2.1.83 (Claude Code)".into(),
+            },
+        )
+        .unwrap();
+        configure(&root, "fixture", &file).unwrap();
+        execute(&root, &job, driver, &schema).await
+    };
     (value, base)
+}
+
+async fn scenario(driver: &str, case: &str) -> (Result<Value>, tempfile::TempDir) {
+    scenario_with_transport(driver, case, true).await
 }
 
 #[tokio::test]
@@ -70,4 +97,11 @@ async fn refuses_native_activity_even_if_json_candidate_follows() {
             assert!(tmp.path().join("home/cleaned").is_file());
         }
     }
+}
+
+#[tokio::test]
+async fn runtime_does_not_launch_cli_without_managed_profile() {
+    let (result, tmp) = scenario_with_transport("claude", "positive", false).await;
+    assert_eq!(result.unwrap()["agent_error"], "managed_agent_unavailable");
+    assert!(!tmp.path().join("home/called").exists());
 }
