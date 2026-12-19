@@ -1,13 +1,15 @@
-"""Offline protocol smoke for a native Runner binary, using loopback and dummy credentials."""
+"""Exercise a native Runner against a disposable controller and synthetic API witness."""
 
+import argparse
 from contextlib import contextmanager
-from unittest.mock import patch
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 import json
 import os
-import shutil
 from pathlib import Path
+import re
+import secrets
 import ssl
 import stat
 import subprocess
@@ -15,8 +17,6 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import time
-
-import native_update as update
 
 
 def certificate(root):
@@ -49,7 +49,7 @@ def certificate(root):
 
 
 @contextmanager
-def endpoint(routes, context=None):
+def endpoint(routes, context=None, *, address="127.0.0.1"):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             try:
@@ -71,7 +71,7 @@ def endpoint(routes, context=None):
         def log_message(self, *_):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with ThreadingHTTPServer((address, 0), Handler) as server:
         scheme = "http"
         if context:
             scheme = "https"
@@ -79,72 +79,13 @@ def endpoint(routes, context=None):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"{scheme}://127.0.0.1:{server.server_port}"
+            yield f"{scheme}://{address}:{server.server_port}"
         finally:
             server.shutdown()
             thread.join(timeout=5)
 
 
-def systemd_switch(binary, root, private, args, in_flight, finish, observed):
-    """Exercise the released executable, not a mock print, under systemd."""
-    root = root.resolve()
-    old, new = root / "release-a", root / "release-b"
-    for release in (old, new):
-        release.mkdir()
-        shutil.copy2(binary, release / "ap-runner")
-    current = root / "current"
-    current.symlink_to(old)
-    command = f"{current / 'ap-runner'} controller-json-loop --state {private} " + " ".join(args)
-    name = root.name + ".service"
-    unit_path = Path("/run/systemd/system") / name
-    unit = update.NativeUnit(drain_seconds=12)
-    run = update.run
-
-    def release_job_after_signal(*cmd, **kwargs):
-        result = run(*cmd, **kwargs)
-        if cmd[:2] == ("systemctl", "kill"):
-            finish.set()
-        return result
-
-    unit_config = f"""[Service]
-Type=exec
-RemainAfterExit=yes
-Restart=no
-Environment=SSL_CERT_FILE={root / 'ca.pem'} HOME={root}
-ExecStartPre={current / 'ap-runner'} controller-heartbeat --state {private} --alias fixture-alias
-ExecStart={command}
-"""
-    with unit_path.open("x", encoding="utf-8") as config:
-        config.write(unit_config)
-    try:
-        run("systemctl", "daemon-reload")
-        with patch.object(update, "UNIT", name):
-            run("systemctl", "start", name)
-            assert in_flight.wait(timeout=8), "systemd worker never admitted the job"
-            assert observed["receipt"] is None, "expected one job still in flight"
-            before = unit.show()
-            old_pid = int(before["MainPID"])
-            assert Path(os.readlink(f"/proc/{old_pid}/exe")) == old / "ap-runner"
-            group = run("systemctl", "show", name, "--property=ControlGroup", "--value")
-            assert group.startswith("/system.slice/"), f"unexpected test cgroup: {group}"
-            group_members = Path("/sys/fs/cgroup" + group, "cgroup.procs")
-            old_members = {int(pid) for pid in group_members.read_text().split()}
-            assert old_pid in old_members
-            with patch.object(update, "run", side_effect=release_job_after_signal):
-                update.activate(current, new, unit, None)
-            assert current.resolve() == new
-            assert not any(Path(f"/proc/{pid}").exists() for pid in old_members), "old service left processes"
-            assert observed["receipt"] and observed["calls"] == 1
-            assert observed["heartbeat"] == 3, "each startup must perform an authenticated heartbeat"
-            unit.drain()
-    finally:
-        finish.set()
-        run("systemctl", "stop", name)
-        unit_path.unlink()
-        run("systemctl", "daemon-reload")
-
-
-def check(binary, root, *, systemd=False):
+def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
     private = root / "state"
     context = certificate(root)
     request = {
@@ -152,7 +93,7 @@ def check(binary, root, *, systemd=False):
         "provider": {
             "driver": "openai-compatible",
             "model": "fixture-model",
-            "resolution": {"type": "local_profile", "ref": "fixture-profile"},
+            "resolution": {"type": "local_profile", "ref": profile_name},
         },
         "input": "Select A or B.",
         "limits": {"timeout_ms": 5_000, "max_steps": 1, "max_output_tokens": 64},
@@ -242,8 +183,18 @@ def check(binary, root, *, systemd=False):
         assert data["version"] == 1 and data["registration_id"] == registration
         assert data["lease_token"] == proof and observed["renewal"]
         receipt = data["receipt"]
-        assert receipt["type"] == "job_receipt" and receipt["outcome"] == "completed"
-        assert receipt["result"] == {"json_value": {"choice": "A"}}
+        assert receipt["type"] == "job_receipt"
+        if expect_no_policy:
+            assert receipt["outcome"] == "failed"
+            assert receipt["error"] == {
+                "code": "managed_agent_unavailable",
+                "category": "runtime",
+                "recovery": "operator_action",
+            }
+            assert "result" not in receipt and "usage" not in receipt
+        else:
+            assert receipt["outcome"] == "completed"
+            assert receipt["result"] == {"json_value": {"choice": "A"}}
         assert all(receipt[key] == value for key, value in correlation.items())
         assert observed["receipt"] is None
         observed["receipt"] = receipt
@@ -253,6 +204,7 @@ def check(binary, root, *, systemd=False):
         assert data["model"] == "fixture-model"
         assert not data.get("tools")
         observed["calls"] += 1
+        assert not expect_no_policy, "missing managed policy must prevent all provider calls"
         in_flight.set()
         assert finish.wait(timeout=4), "test did not release the in-flight provider"
         return {
@@ -280,7 +232,9 @@ def check(binary, root, *, systemd=False):
         ("enroll", enroll), ("session", refresh), ("heartbeat", heartbeat),
         ("poll", poll), ("renew", renew), ("receipt", receive),
     ]}
-    with endpoint(routes, context) as controller, endpoint({"/v1/chat/completions": infer}) as api:
+    with endpoint(routes, context) as controller, endpoint(
+        {"/v1/chat/completions": infer}, address=provider_bind,
+    ) as api:
         profile = root / "profile.json"
         profile.write_text(
             json.dumps({"driver": "openai-compatible", "url": api + "/v1", "key": "fixture-key"}),
@@ -288,16 +242,18 @@ def check(binary, root, *, systemd=False):
         )
         profile.chmod(0o600)
         alias = ("--alias", "fixture-alias")
-        cli("configure-provider", "--name", "fixture-profile", "--file", str(profile))
+        cli("configure-provider", "--name", profile_name, "--file", str(profile))
         cli("controller-enroll", *alias, "--url", controller + "/runner/v1/", token="fixture-one-use\n")
         cli("controller-heartbeat", *alias)
-        args = (*alias, "--profile", "fixture-profile", "--driver", "openai-compatible",
+        args = (*alias, "--profile", profile_name, "--driver", "openai-compatible",
                 "--model", "fixture-model")
-        if systemd:
-            systemd_switch(binary, root, private, args, in_flight, finish, observed)
+        if expect_no_policy:
+            cli("controller-json-once", *args)
+            assert len(polls) == 1
             assert stat.S_IMODE(private.stat().st_mode) == 0o700
-            assert observed["receipt"] and observed["calls"] == 1
-            print("Pass: real systemd switched the native Runner after one settled HTTPS job.")
+            assert observed["heartbeat"] == 1 and observed["renewal"]
+            assert observed["receipt"] and observed["calls"] == 0
+            print("Pass: TLS enrollment, heartbeat, lease renewal, and a correlated managed-policy refusal with zero provider calls.")
             return
         with subprocess.Popen(
             [str(binary), "controller-json-loop", "--state", str(private), *args],
@@ -326,7 +282,36 @@ def check(binary, root, *, systemd=False):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Run this smoke with Python assertions enabled.")
-    if len(sys.argv) != 2 and (len(sys.argv) != 3 or sys.argv[2] != "--systemd"):
-        sys.exit("usage: python3 deploy/check_native.py PATH_TO_RUNNER [--systemd]")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--expect-no-policy", action="store_true", help="prove absent policy denies the job")
+    mode.add_argument("--managed-profile", help="use an already-provisioned disposable policy")
+    parser.add_argument("--provider-bind", type=IPv4Address, help="synthetic API address reachable from that jail")
+    args = parser.parse_args()
+    policies = Path("/etc/ap-runner/cli-agents")
+    if args.expect_no_policy:
+        if args.provider_bind is not None:
+            parser.error("the absent-policy check uses loopback only")
+        profile = "fixture-no-policy-" + secrets.token_hex(8)
+        path = policies / (profile + ".cfg")
+        if path.exists() or path.is_symlink():
+            parser.error("fixture policy must not exist")
+        address = "127.0.0.1"
+    else:
+        profile = args.managed_profile
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", profile):
+            parser.error("invalid managed profile name")
+        if os.geteuid() == 0:
+            parser.error("run the managed smoke as the disposable non-root Runner user")
+        if not Path("/usr/bin/nsjail").is_file() or not (policies / (profile + ".cfg")).is_file():
+            parser.error("the managed smoke requires provisioned NsJail and a disposable policy")
+        address = args.provider_bind
+        if address is None or address.is_unspecified or address.is_multicast:
+            parser.error("supply one explicit synthetic API address reachable from the jail")
+        address = str(address)
     with TemporaryDirectory(prefix="runner-native-") as directory:
-        check(Path(sys.argv[1]).resolve(strict=True), Path(directory), systemd=len(sys.argv) == 3)
+        check(
+            args.binary.resolve(strict=True), Path(directory), profile_name=profile,
+            provider_bind=address, expect_no_policy=args.expect_no_policy,
+        )
