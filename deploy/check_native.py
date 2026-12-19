@@ -1,18 +1,22 @@
 """Offline protocol smoke for a native Runner binary, using loopback and dummy credentials."""
 
 from contextlib import contextmanager
+from unittest.mock import patch
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shutil
 from pathlib import Path
 import ssl
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from time import time
+
+import native_update as update
 
 
 def certificate(root):
@@ -81,7 +85,66 @@ def endpoint(routes, context=None):
             thread.join(timeout=5)
 
 
-def check(binary, root):
+def systemd_switch(binary, root, private, args, in_flight, finish, observed):
+    """Exercise the released executable, not a mock print, under systemd."""
+    root = root.resolve()
+    old, new = root / "release-a", root / "release-b"
+    for release in (old, new):
+        release.mkdir()
+        shutil.copy2(binary, release / "ap-runner")
+    current = root / "current"
+    current.symlink_to(old)
+    command = f"{current / 'ap-runner'} controller-json-loop --state {private} " + " ".join(args)
+    name = root.name + ".service"
+    unit_path = Path("/run/systemd/system") / name
+    unit = update.NativeUnit(drain_seconds=12)
+    run = update.run
+
+    def release_job_after_signal(*cmd, **kwargs):
+        result = run(*cmd, **kwargs)
+        if cmd[:2] == ("systemctl", "kill"):
+            finish.set()
+        return result
+
+    unit_config = f"""[Service]
+Type=exec
+RemainAfterExit=yes
+Restart=no
+Environment=SSL_CERT_FILE={root / 'ca.pem'} HOME={root}
+ExecStartPre={current / 'ap-runner'} controller-heartbeat --state {private} --alias fixture-alias
+ExecStart={command}
+"""
+    with unit_path.open("x", encoding="utf-8") as config:
+        config.write(unit_config)
+    try:
+        run("systemctl", "daemon-reload")
+        with patch.object(update, "UNIT", name):
+            run("systemctl", "start", name)
+            assert in_flight.wait(timeout=8), "systemd worker never admitted the job"
+            assert observed["receipt"] is None, "expected one job still in flight"
+            before = unit.show()
+            old_pid = int(before["MainPID"])
+            assert Path(os.readlink(f"/proc/{old_pid}/exe")) == old / "ap-runner"
+            group = run("systemctl", "show", name, "--property=ControlGroup", "--value")
+            assert group.startswith("/system.slice/"), f"unexpected test cgroup: {group}"
+            group_members = Path("/sys/fs/cgroup" + group, "cgroup.procs")
+            old_members = {int(pid) for pid in group_members.read_text().split()}
+            assert old_pid in old_members
+            with patch.object(update, "run", side_effect=release_job_after_signal):
+                update.activate(current, new, unit, None)
+            assert current.resolve() == new
+            assert not any(Path(f"/proc/{pid}").exists() for pid in old_members), "old service left processes"
+            assert observed["receipt"] and observed["calls"] == 1
+            assert observed["heartbeat"] == 3, "each startup must perform an authenticated heartbeat"
+            unit.drain()
+    finally:
+        finish.set()
+        run("systemctl", "stop", name)
+        unit_path.unlink()
+        run("systemctl", "daemon-reload")
+
+
+def check(binary, root, *, systemd=False):
     private = root / "state"
     context = certificate(root)
     request = {
@@ -111,6 +174,8 @@ def check(binary, root):
     }
     offer = {"version": 1, "type": "job_offer", "request_json": raw, **correlation}
     observed = {"heartbeat": 0, "calls": 0, "receipt": None, "renewal": None}
+    in_flight, finish = Event(), Event()
+    polls = []
     registration, proof = "fixture-registration", "fixture-proof"
     session = {"generation": 0}
 
@@ -149,6 +214,7 @@ def check(binary, root):
 
     def poll(data, auth):
         authorized(auth)
+        polls.append(data)
         assert data == {"version": 1, "registration_id": registration}
         claim = None if observed["receipt"] else {
             "offer": offer, "lease_token": proof, "lease_expires_at": int(time()) + 90,
@@ -187,6 +253,8 @@ def check(binary, root):
         assert data["model"] == "fixture-model"
         assert not data.get("tools")
         observed["calls"] += 1
+        in_flight.set()
+        assert finish.wait(timeout=4), "test did not release the in-flight provider"
         return {
             "id": "fixture-response", "object": "chat.completion", "created": int(time()),
             "model": "fixture-model",
@@ -225,18 +293,40 @@ def check(binary, root):
         cli("controller-heartbeat", *alias)
         args = (*alias, "--profile", "fixture-profile", "--driver", "openai-compatible",
                 "--model", "fixture-model")
-        cli("controller-json-once", *args)
+        if systemd:
+            systemd_switch(binary, root, private, args, in_flight, finish, observed)
+            assert stat.S_IMODE(private.stat().st_mode) == 0o700
+            assert observed["receipt"] and observed["calls"] == 1
+            print("Pass: real systemd switched the native Runner after one settled HTTPS job.")
+            return
+        with subprocess.Popen(
+            [str(binary), "controller-json-loop", "--state", str(private), *args],
+            cwd=root, env={"SSL_CERT_FILE": str(root / "ca.pem"), "HOME": str(root)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as worker:
+            try:
+                assert in_flight.wait(timeout=15), "provider call was never admitted"
+                worker.terminate()
+                finish.set()
+                stdout, stderr = worker.communicate(timeout=20)
+                assert worker.returncode == 0, stderr
+                assert "Acknowledged receipts: 1; drained: true." in stdout.splitlines(), stdout
+            finally:
+                finish.set()
+                if worker.poll() is None:
+                    worker.kill()
+        assert len(polls) == 1, "worker claimed again after drain"
         cli("controller-json-once", *args)
         assert stat.S_IMODE(private.stat().st_mode) == 0o700
         assert stat.S_IMODE((private / "binding-fixture-alias.json").stat().st_mode) == 0o600
         assert observed["heartbeat"] == 1 and observed["calls"] == 1 and observed["receipt"]
-        print("Pass: TLS enrollment, heartbeat, lease renewal, one JSON receipt and one synthetic API call.")
+        print("Pass: TLS enrollment, heartbeat, lease renewal, one JSON receipt, one synthetic API call, and SIGTERM drain with no new claim.")
 
 
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Run this smoke with Python assertions enabled.")
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 deploy/check_native.py PATH_TO_RUNNER")
+    if len(sys.argv) != 2 and (len(sys.argv) != 3 or sys.argv[2] != "--systemd"):
+        sys.exit("usage: python3 deploy/check_native.py PATH_TO_RUNNER [--systemd]")
     with TemporaryDirectory(prefix="runner-native-") as directory:
-        check(Path(sys.argv[1]).resolve(strict=True), Path(directory))
+        check(Path(sys.argv[1]).resolve(strict=True), Path(directory), systemd=len(sys.argv) == 3)
