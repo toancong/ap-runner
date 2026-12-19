@@ -124,6 +124,18 @@ async fn controller_json_loop(
     Ok(())
 }
 
+/// Pin an operator-installed CLI and dedicated existing subscription profile.
+#[command("configure-cli-provider")]
+async fn configure_cli_provider(
+    #[arg(long)] state: String, #[arg(long)] profile: String, #[arg(long)] file: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    crate::cli_inference::configure(PathBuf::from(state).as_path(), &profile, PathBuf::from(file).as_path())
+        .map_err(failure)?;
+    console.line("CLI profile saved; authentication and provider execution are not yet verified.");
+    Ok(())
+}
+
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
 async fn discover(console: &mut Console) -> laravel::Result<()> {

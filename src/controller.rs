@@ -477,8 +477,16 @@ impl Client {
                             "unknown",
                         ),
                         RestartState::New => {
-                            let work =
-                                execute_once(store.state.root(), record.id(), &job, policy.driver);
+                            let work = async {
+                                if policy.cli_driver() {
+                                    crate::cli_inference::execute(
+                                        store.state.root(), &job, policy.driver,
+                                        &request["output"]["json_schema"],
+                                    ).await
+                                } else {
+                                    execute_once(store.state.root(), record.id(), &job, policy.driver).await
+                                }
+                            };
                             let execution = if let Some((revision, remaining)) = active_lease {
                                 match supervise(
                                     work,

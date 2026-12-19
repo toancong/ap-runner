@@ -117,3 +117,5 @@ require an authenticated lease renewal before starting and renew during work;
 a fence stops the local execution and uncertain provider outcomes are never
 replayed automatically. This is a single-controller loop, not a replacement
 for a multi-controller production service.
+
+See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
