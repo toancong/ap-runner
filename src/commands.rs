@@ -21,6 +21,109 @@ async fn register(#[arg(long)] state: String, console: &mut Console) -> laravel:
     Ok(())
 }
 
+/// Enroll with one application controller. Reads the one-use enrollment token from stdin.
+#[command("controller-enroll")]
+async fn controller_enroll(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] url: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(laravel::Error::msg("Supply the one-time token on non-interactive stdin."));
+    }
+    let mut token = String::new();
+    stdin.take(4099).read_to_string(&mut token).map_err(|_| laravel::Error::msg("Invalid enrollment input."))?;
+    if token.len() > 4098 { return Err(laravel::Error::msg("Enrollment input is too long.")); }
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.enroll(&store, &alias, &url, token.trim_end_matches(['\n', '\r'])).await.map_err(failure)?;
+    console.line("Controller enrolled; heartbeat and execution readiness are not yet checked.");
+    Ok(())
+}
+
+/// Refresh one application controller session without printing credentials.
+#[command("controller-refresh")]
+async fn controller_refresh(
+    #[arg(long)] state: String, #[arg(long)] alias: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.refresh(&store, &alias).await.map_err(failure)?;
+    console.line("Controller session rotated.");
+    Ok(())
+}
+
+/// Verify one controller connection without advertising work or provider readiness.
+#[command("controller-heartbeat")]
+async fn controller_heartbeat(
+    #[arg(long)] state: String, #[arg(long)] alias: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
+    console.line("Controller heartbeat acknowledged; no work capacity or provider readiness advertised.");
+    Ok(())
+}
+
+/// Run one explicitly scoped API text probe; not a production worker.
+#[command("controller-probe")]
+async fn controller_probe(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
+    #[arg(long)] driver: String, #[arg(long)] model: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
+    let sent = client.run_text_probe(&store, &alias, &policy).await.map_err(failure)?;
+    if sent { console.line("One probe receipt acknowledged by controller; inspect its outcome there."); }
+    else { console.line("No probe job was available."); }
+    Ok(())
+}
+
+/// Execute one scoped API job returning a JSON object for controller validation.
+#[command("controller-json-once")]
+async fn controller_json_once(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
+    #[arg(long)] driver: String, #[arg(long)] model: String, console: &mut Console,
+) -> laravel::Result<()> {
+    let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
+    let sent = client.run_json_job(&store, &alias, &policy).await.map_err(failure)?;
+    if sent { console.line("One JSON-job receipt acknowledged; inspect its outcome at the controller."); }
+    else { console.line("No job was available."); }
+    Ok(())
+}
+
+/// Poll one controller over a bounded number of JSON jobs with graceful drain.
+#[command("controller-json-loop")]
+async fn controller_json_loop(
+    #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
+    #[arg(long)] driver: String, #[arg(long)] model: String, #[arg(long)] max_jobs: Option<u16>,
+    #[arg(long)] idle_polls: Option<u16>, #[arg(long)] interval_seconds: Option<u64>, console: &mut Console,
+) -> laravel::Result<()> {
+    async fn run(
+        state: String, alias: &str, policy: &crate::controller_probe::ProbePolicy<'_>,
+        max_jobs: u16, idle_polls: u16, interval_seconds: u64,
+    ) -> Result<crate::controller_guard::LoopSummary> {
+        ensure!((1..=64).contains(&max_jobs) && (1..=20).contains(&idle_polls)
+            && (5..=120).contains(&interval_seconds), "invalid controller loop bounds");
+        let store = crate::controller::Store::open(PathBuf::from(state).as_path())?;
+        let client = crate::controller::Client::new()?;
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let shutdown = async { tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} } };
+        crate::controller_guard::bounded_work_loop(shutdown,max_jobs,idle_polls,
+            Duration::from_secs(interval_seconds), || client.run_json_job(&store,alias,policy)).await
+    }
+    let policy=crate::controller_probe::ProbePolicy{profile:&profile,driver:&driver,model:&model};
+    let summary=run(state,&alias,&policy,max_jobs.unwrap_or(8),idle_polls.unwrap_or(3),
+        interval_seconds.unwrap_or(15)).await.map_err(failure)?;
+    console.line(format!("Acknowledged receipts: {}; drained: {}.",summary.completed,summary.drained));
+    Ok(())
+}
+
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
 async fn discover(console: &mut Console) -> laravel::Result<()> {

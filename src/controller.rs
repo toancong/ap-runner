@@ -1,0 +1,684 @@
+//! Durable identity for one Runner process attached to independent application controllers.
+use crate::state::State;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fmt;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
+use uuid::Uuid;
+
+pub const VERSION: u8 = 1;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// A confidential session sent by the controller. Do not log or forward it to workers.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    pub version: u8,
+    pub registration_id: String,
+    pub credential_generation: u64,
+    pub token_type: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub access_expires_at: u64,
+    pub refresh_expires_at: u64,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
+}
+
+fn valid_secret(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~+/=-".contains(&b))
+}
+
+impl Session {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.version == VERSION, "unsupported controller version");
+        State::validate_id(&self.registration_id)?;
+        ensure!(
+            (1..=MAX_SAFE_INTEGER).contains(&self.credential_generation),
+            "invalid credential generation"
+        );
+        ensure!(
+            self.token_type == "Bearer"
+                && valid_secret(&self.access_token)
+                && valid_secret(&self.refresh_token),
+            "invalid bearer session"
+        );
+        ensure!(
+            (1..=MAX_SAFE_INTEGER).contains(&self.access_expires_at)
+                && (self.access_expires_at..=MAX_SAFE_INTEGER).contains(&self.refresh_expires_at),
+            "invalid credential expiry"
+        );
+        Ok(())
+    }
+}
+
+/// Sensitive body of a rotation request. Retransmit the same request after an uncertain response.
+#[derive(Serialize)]
+pub struct Refresh {
+    pub version: u8,
+    pub registration_id: String,
+    pub request_id: String,
+    pub refresh_token: String,
+    #[serde(skip)]
+    pub controller_url: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    controller_url: String,
+    registration_id: String,
+    credential_generation: u64,
+    refresh_token: String,
+    refresh_expires_at: u64,
+    pending: Option<String>,
+}
+
+pub struct Store {
+    state: State,
+}
+
+fn controller_url(value: &str) -> Result<Url> {
+    let url = Url::parse(value).map_err(|_| anyhow::anyhow!("invalid controller URL"))?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path().ends_with("/runner/v1/"),
+        "controller requires a credential-free HTTPS base ending /runner/v1/"
+    );
+    Ok(url)
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        Ok(Self {
+            state: State::open(root)?,
+        })
+    }
+
+    fn key(alias: &str) -> Result<String> {
+        State::validate_id(alias)?;
+        ensure!(alias.len() <= 64, "binding alias too long");
+        Ok(format!("binding-{alias}"))
+    }
+
+    fn locked(&self, alias: &str) -> Result<(File, PathBuf)> {
+        let key = Self::key(alias)?;
+        let lock = self.state.lock(&key)?;
+        Ok((lock, self.state.root().join(format!("{key}.json"))))
+    }
+
+    /// Install an initial, controller-issued session. Never replace an alias implicitly.
+    pub fn enroll(&self, alias: &str, base: &str, session: &Session) -> Result<()> {
+        let (_guard, path) = self.locked(alias)?;
+        let base = controller_url(base)?;
+        ensure!(!path.try_exists()?, "controller alias already enrolled");
+        Self::save_enrollment(&path, base, session)
+    }
+
+    fn save_enrollment(path: &Path, base: Url, session: &Session) -> Result<()> {
+        session.validate()?;
+        State::write(
+            path,
+            &Binding {
+                controller_url: base.into(),
+                registration_id: session.registration_id.clone(),
+                credential_generation: session.credential_generation,
+                refresh_token: session.refresh_token.clone(),
+                refresh_expires_at: session.refresh_expires_at,
+                pending: None,
+            },
+        )
+    }
+
+    /// Durably allocate a rotation request identity before the caller uses the network.
+    pub fn begin_refresh(&self, alias: &str) -> Result<Refresh> {
+        let (_guard, path) = self.locked(alias)?;
+        let mut binding: Binding = State::read(&path)?;
+        controller_url(&binding.controller_url)?;
+        if binding.pending.is_none() {
+            binding.pending = Some(Uuid::new_v4().to_string());
+            State::write(&path, &binding)?;
+        }
+        let request_id = binding
+            .pending
+            .ok_or_else(|| anyhow::anyhow!("missing refresh identity"))?;
+        Ok(Refresh {
+            version: VERSION,
+            registration_id: binding.registration_id,
+            refresh_token: binding.refresh_token,
+            request_id,
+            controller_url: binding.controller_url,
+        })
+    }
+
+    /// Commit a response before the caller publishes its access token to the daemon.
+    pub fn finish_refresh(&self, alias: &str, request: &Refresh, response: &Session) -> Result<()> {
+        let (_guard, path) = self.locked(alias)?;
+        let mut binding: Binding = State::read(&path)?;
+        response.validate()?;
+        ensure!(
+            binding.pending.as_deref() == Some(request.request_id.as_str())
+                && binding.controller_url == request.controller_url
+                && binding.registration_id == request.registration_id
+                && binding.registration_id == response.registration_id
+                && response.credential_generation > binding.credential_generation
+                && response.refresh_token != binding.refresh_token,
+            "stale or mismatched controller session"
+        );
+        binding.credential_generation = response.credential_generation;
+        binding.refresh_token.clone_from(&response.refresh_token);
+        binding.refresh_expires_at = response.refresh_expires_at;
+        binding.pending = None;
+        State::write(&path, &binding)
+    }
+
+    /// Forget local state only. The caller must handle controller-side revocation independently.
+    pub fn forget(&self, alias: &str) -> Result<()> {
+        let (_guard, path) = self.locked(alias)?;
+        fs::remove_file(&path)?;
+        File::open(self.state.root())?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Registration-only heartbeat used before a controller's work loop is enabled.
+#[derive(Serialize)]
+pub struct Heartbeat {
+    version: u8,
+    registration_id: String,
+    runner_version: String,
+    capacity: u16,
+    active: u16,
+    providers: Vec<String>,
+}
+
+impl Heartbeat {
+    pub fn registration_only(registration_id: &str, runner_version: &str) -> Result<Self> {
+        State::validate_id(registration_id)?;
+        ensure!(
+            !runner_version.is_empty()
+                && runner_version.len() <= 64
+                && runner_version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b)),
+            "invalid Runner version"
+        );
+        Ok(Self {
+            version: VERSION,
+            registration_id: registration_id.into(),
+            runner_version: runner_version.into(),
+            capacity: 0,
+            active: 0,
+            providers: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatAck {
+    version: u8,
+    registration_id: String,
+    pub poll_after_seconds: u16,
+}
+
+impl HeartbeatAck {
+    pub fn validate(&self, registration_id: &str) -> Result<()> {
+        ensure!(
+            self.version == VERSION
+                && self.registration_id == registration_id
+                && (1..=300).contains(&self.poll_after_seconds),
+            "invalid controller heartbeat acknowledgement"
+        );
+        Ok(())
+    }
+}
+
+/// Direct outbound HTTPS only: never forward credentials through a redirect or proxy.
+pub struct Client(reqwest::Client);
+
+impl Client {
+    pub fn new() -> Result<Self> {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            // Match the existing Laravel AI TLS backend.
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+        Ok(Self(
+            reqwest::Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|_| anyhow::anyhow!("controller TLS setup failed"))?,
+        ))
+    }
+
+    /// Enroll without keeping the one-use token on disk.
+    pub async fn enroll(
+        &self,
+        store: &Store,
+        alias: &str,
+        base: &str,
+        token: &str,
+    ) -> Result<Session> {
+        let url = controller_url(base)?;
+        ensure!(valid_secret(token), "invalid enrollment token");
+        let (_guard, path) = store.locked(alias)?;
+        ensure!(!path.try_exists()?, "controller alias already enrolled");
+        let session: Session = self
+            .post(
+                url.join("enroll")?,
+                &serde_json::json!({
+                    "version": VERSION, "enrollment_token": token,
+                }),
+                None,
+            )
+            .await?;
+        Self::verify_session(&session)?;
+        Store::save_enrollment(&path, url, &session)?;
+        Ok(session)
+    }
+
+    /// On transport failure, the next invocation sends the same pending request identity.
+    pub async fn refresh(&self, store: &Store, alias: &str) -> Result<Session> {
+        let request = store.begin_refresh(alias)?;
+        let url = controller_url(&request.controller_url)?.join("session")?;
+        let session: Session = self.post(url, &request, None).await?;
+        Self::verify_session(&session)?;
+        store.finish_refresh(alias, &request, &session)?;
+        Ok(session)
+    }
+
+    /// Send a zero-capacity heartbeat; never claims discovery or execution readiness.
+    pub async fn registration_heartbeat(&self, store: &Store, alias: &str) -> Result<HeartbeatAck> {
+        let session = self.refresh(store, alias).await?;
+        let (_guard, path) = store.locked(alias)?;
+        let binding: Binding = State::read(&path)?;
+        ensure!(
+            binding.registration_id == session.registration_id
+                && binding.credential_generation == session.credential_generation,
+            "controller binding changed before heartbeat"
+        );
+        let endpoint = controller_url(&binding.controller_url)?.join("heartbeat")?;
+        let body =
+            Heartbeat::registration_only(&session.registration_id, env!("CARGO_PKG_VERSION"))?;
+        let ack: HeartbeatAck = self
+            .post(endpoint, &body, Some(&session.access_token))
+            .await?;
+        ack.validate(&session.registration_id)?;
+        Ok(ack)
+    }
+
+    /// Claim and run one bounded, explicitly pinned API text canary.
+    /// Does not enable the daemon, arbitrary execution, tools, or artifact writes.
+    pub async fn run_text_probe(
+        &self,
+        store: &Store,
+        alias: &str,
+        policy: &crate::controller_probe::ProbePolicy<'_>,
+    ) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, policy, false).await
+    }
+
+    /// Execute one bounded API JSON job. The controller owns business/schema acceptance.
+    pub async fn run_json_job(
+        &self,
+        store: &Store,
+        alias: &str,
+        policy: &crate::controller_probe::ProbePolicy<'_>,
+    ) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, policy, true).await
+    }
+
+    async fn run_bounded_api_job(
+        &self,
+        store: &Store,
+        alias: &str,
+        policy: &crate::controller_probe::ProbePolicy<'_>,
+        json_output: bool,
+    ) -> Result<bool> {
+        use crate::controller_guard::{GuardState, LeaseUpdate, supervise};
+        use crate::controller_jobs::{ControllerScope, JobLedger};
+        use crate::controller_probe::{
+            ProbeOutbox, RestartState, error_receipt, execute_once, from_execution,
+            from_json_execution, has_probe_start, reserve_probe,
+        };
+        use crate::controller_transport::{
+            POLL_PATH, PollRequest, PollResponse, RECEIPT_PATH, ReceiptAck, ReceiptRequest,
+        };
+        Store::key(alias)?;
+        let _single = store.state.lock(&format!("probe-run-{alias}"))?;
+        let session = self.refresh(store, alias).await?;
+        let base = {
+            let (_guard, path) = store.locked(alias)?;
+            let binding: Binding = State::read(&path)?;
+            ensure!(
+                binding.registration_id == session.registration_id
+                    && binding.credential_generation == session.credential_generation,
+                "controller binding changed before poll"
+            );
+            controller_url(&binding.controller_url)?
+        };
+        let outbox = ProbeOutbox::open(store.state.root())?;
+        let claim = if let Some(pending) = outbox.load(alias, &session.registration_id)? {
+            pending
+        } else {
+            let poll = PollRequest::new(&session.registration_id)?;
+            let reply = self
+                .post_bytes(
+                    base.join(POLL_PATH)?,
+                    &poll,
+                    Some(&session.access_token),
+                    if json_output { 256 * 1024 } else { 16 * 1024 },
+                )
+                .await?;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let Some(claim) = PollResponse::decode(&reply, now)?.claim else {
+                return Ok(false);
+            };
+            outbox.save(
+                alias,
+                &session.registration_id,
+                &claim.offer,
+                &claim.lease_token,
+                claim.lease_expires_at,
+            )?;
+            outbox
+                .load(alias, &session.registration_id)?
+                .context("missing saved probe claim")?
+        };
+        let scope = ControllerScope::new(alias, &session.registration_id)?;
+        let ledger = JobLedger::open(store.state.root())?;
+        let record = ledger.accept_offer(&scope, &claim.offer)?;
+        let durable = if record.receipt().is_some() {
+            record
+        } else {
+            let request = crate::controller_jobs::parse_unique(
+                claim.offer["request_json"]
+                    .as_str()
+                    .context("missing durable request")?,
+            )?;
+            ensure!(
+                request["output"]["kind"] == if json_output { "json" } else { "text" },
+                "pending job requires a different controller command"
+            );
+            let receipt = if has_probe_start(store.state.root(), record.id())? {
+                error_receipt(
+                    &claim.offer,
+                    "unknown",
+                    "worker_outcome_uncertain",
+                    "outcome_uncertain",
+                    "unknown",
+                )
+            } else {
+                let original_remaining = claim
+                    .lease_expires_at
+                    .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+                let active_lease = if json_output {
+                    let renewal = tokio::time::timeout(
+                        Duration::from_secs(original_remaining),
+                        self.renew_execution_lease(
+                            &base,
+                            &session,
+                            &claim.offer,
+                            &claim.lease_token,
+                            0,
+                        ),
+                    )
+                    .await
+                    .unwrap_or(LeaseUpdate::Unavailable);
+                    match renewal {
+                        LeaseUpdate::Continue {
+                            revision,
+                            remaining,
+                        } => Some((revision, remaining)),
+                        LeaseUpdate::Stop => {
+                            outbox.clear(alias)?;
+                            anyhow::bail!("controller fenced the claim before execution")
+                        }
+                        LeaseUpdate::Unavailable => {
+                            anyhow::bail!("no authenticated lease before execution")
+                        }
+                    }
+                } else {
+                    None
+                };
+                let prepared = if let Some((_, remaining)) = active_lease {
+                    policy.prepare_json(&claim.offer, remaining.as_secs())
+                } else {
+                    policy.prepare(&claim.offer, original_remaining)
+                };
+                match prepared {
+                    Ok(job) => match reserve_probe(store.state.root(), record.id())? {
+                        RestartState::Uncertain => error_receipt(
+                            &claim.offer,
+                            "unknown",
+                            "worker_outcome_uncertain",
+                            "outcome_uncertain",
+                            "unknown",
+                        ),
+                        RestartState::New => {
+                            let work =
+                                execute_once(store.state.root(), record.id(), &job, policy.driver);
+                            let execution = if let Some((revision, remaining)) = active_lease {
+                                match supervise(
+                                    work,
+                                    revision,
+                                    remaining,
+                                    Duration::from_secs(10),
+                                    |last| {
+                                        self.renew_execution_lease(
+                                            &base,
+                                            &session,
+                                            &claim.offer,
+                                            &claim.lease_token,
+                                            last,
+                                        )
+                                    },
+                                )
+                                .await
+                                {
+                                    GuardState::Finished(result) => result,
+                                    GuardState::Uncertain => {
+                                        Err(anyhow::anyhow!("lease or provider outcome uncertain"))
+                                    }
+                                    GuardState::Stopped => {
+                                        let fenced = error_receipt(
+                                            &claim.offer,
+                                            "unknown",
+                                            "controller_fenced",
+                                            "outcome_uncertain",
+                                            "unknown",
+                                        );
+                                        ledger.commit_receipt(&scope, &fenced)?;
+                                        outbox.clear(alias)?;
+                                        anyhow::bail!("controller fenced the running claim");
+                                    }
+                                }
+                            } else {
+                                work.await
+                            };
+                            match execution {
+                                Ok(response) if json_output => from_json_execution(
+                                    &claim.offer,
+                                    policy.driver,
+                                    policy.model,
+                                    &response,
+                                ),
+                                Ok(response) => from_execution(
+                                    &claim.offer,
+                                    policy.driver,
+                                    policy.model,
+                                    &response,
+                                ),
+                                Err(_) => error_receipt(
+                                    &claim.offer,
+                                    "unknown",
+                                    "worker_outcome_uncertain",
+                                    "outcome_uncertain",
+                                    "unknown",
+                                ),
+                            }
+                        }
+                    },
+                    Err(_) => error_receipt(
+                        &claim.offer,
+                        "failed",
+                        "probe_policy_denied",
+                        "validation",
+                        "operator_action",
+                    ),
+                }
+            };
+            ledger.commit_receipt(&scope, &receipt)?
+        };
+        let receipt = durable
+            .receipt()
+            .context("missing durable probe receipt")?
+            .clone();
+        let body = ReceiptRequest::new(&session.registration_id, &claim.lease_token, receipt)?;
+        let ack = self
+            .post_bytes(
+                base.join(RECEIPT_PATH)?,
+                &body,
+                Some(&session.access_token),
+                4096,
+            )
+            .await?;
+        ReceiptAck::decode(&ack)?;
+        outbox.clear(alias)?;
+        Ok(true)
+    }
+
+    async fn renew_execution_lease(
+        &self,
+        base: &Url,
+        session: &Session,
+        offer: &serde_json::Value,
+        proof: &str,
+        previous: u64,
+    ) -> crate::controller_guard::LeaseUpdate {
+        use crate::controller_guard::LeaseUpdate;
+        use crate::controller_transport::{LeaseAction, LeaseControl, RENEW_PATH, RenewRequest};
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+        };
+        let Ok(path) = base.join(RENEW_PATH) else {
+            return LeaseUpdate::Unavailable;
+        };
+        let Ok(body) = RenewRequest::new(&session.registration_id, proof, offer, previous) else {
+            return LeaseUpdate::Unavailable;
+        };
+        // If the response was lost, retry the exact presented revision once.
+        for _ in 0..2 {
+            let Ok(bytes) = self
+                .post_bytes(path.clone(), &body, Some(&session.access_token), 4096)
+                .await
+            else {
+                continue;
+            };
+            let Ok(at) = now() else {
+                return LeaseUpdate::Unavailable;
+            };
+            let Ok(response) = LeaseControl::decode(&bytes, offer, previous, at) else {
+                return LeaseUpdate::Unavailable;
+            };
+            return match response.action {
+                LeaseAction::Continue => LeaseUpdate::Continue {
+                    revision: response.revision,
+                    remaining: Duration::from_secs(
+                        response.lease_expires_at.unwrap_or(at).saturating_sub(at),
+                    ),
+                },
+                LeaseAction::Cancel | LeaseAction::Fence => LeaseUpdate::Stop,
+            };
+        }
+        LeaseUpdate::Unavailable
+    }
+
+    async fn post<T: Serialize, R: DeserializeOwned>(
+        &self,
+        endpoint: Url,
+        body: &T,
+        access: Option<&str>,
+    ) -> Result<R> {
+        let data = self.post_bytes(endpoint, body, access, 16 * 1024).await?;
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid controller response"))
+    }
+
+    async fn post_bytes<T: Serialize>(
+        &self,
+        endpoint: Url,
+        body: &T,
+        access: Option<&str>,
+        max_body: usize,
+    ) -> Result<Vec<u8>> {
+        let mut request = self
+            .0
+            .post(endpoint)
+            .header("Accept", "application/json")
+            .json(body);
+        if let Some(access) = access {
+            request = request.bearer_auth(access);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("controller response unavailable"))?;
+        ensure!(
+            response.status().is_success(),
+            "controller rejected request (HTTP {})",
+            response.status().as_u16()
+        );
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|length| length <= max_body as u64),
+            "controller response too large"
+        );
+        let mut data = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("controller response interrupted"))?
+        {
+            ensure!(
+                data.len().saturating_add(chunk.len()) <= max_body,
+                "controller response too large"
+            );
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
+    }
+
+    fn verify_session(session: &Session) -> Result<()> {
+        session.validate()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        ensure!(
+            session.access_expires_at > now,
+            "controller access credential already expired"
+        );
+        Ok(())
+    }
+}

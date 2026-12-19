@@ -1,0 +1,172 @@
+{
+  "valid": {
+    "poll_request": {
+      "version": 1,
+      "registration_id": "test-registration-a"
+    },
+    "no_claim": {
+      "version": 1,
+      "claim": null
+    },
+    "claimed": {
+      "version": 1,
+      "claim": {
+        "offer": {
+          "version": 1,
+          "type": "job_offer",
+          "job_key": "job-186",
+          "attempt_id": "attempt-1",
+          "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+          "request_json": "{\"mode\":\"cli_agent\",\"provider\":{\"driver\":\"openai\",\"model\":\"fixture-v1\",\"resolution\":{\"type\":\"local_profile\",\"ref\":\"codex-personal\"}},\"input\":\"Create source files described by the brief.\",\"limits\":{\"timeout_ms\":40000,\"max_steps\":10},\"workspace\":{\"ref\":\"workspace-3\",\"access\":\"read_write\"},\"tool_grant_refs\":[\"grant-render-preflight\"],\"input_artifacts\":[{\"path\":\"brief/ý-tưởng.json\",\"sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"bytes\":482}],\"output\":{\"kind\":\"artifacts\",\"artifact_paths\":[\"scene/intro.html\",\"direction.json\"]}}"
+        },
+        "lease_token": "fixture-lease-a",
+        "lease_expires_at": 1810000300
+      }
+    },
+    "receipt_request": {
+      "version": 1,
+      "registration_id": "test-registration-a",
+      "lease_token": "fixture-lease-a",
+      "receipt": {
+        "version": 1,
+        "job_key": "job-186",
+        "attempt_id": "attempt-1",
+        "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+        "type": "job_receipt",
+        "receipt_id": "receipt-5",
+        "outcome": "completed",
+        "provider_driver": "openai",
+        "model": "fixture-v1",
+        "duration_ms": 3800,
+        "usage": {
+          "scope": "attempt_total",
+          "input_tokens": 101,
+          "cached_input_tokens": 40,
+          "uncached_input_tokens": 61,
+          "output_tokens": 22
+        },
+        "result": {
+          "artifacts": [
+            {
+              "path": "scene/intro.html",
+              "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+              "bytes": 261
+            },
+            {
+              "path": "direction.json",
+              "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+              "bytes": 157
+            }
+          ]
+        }
+      }
+    },
+    "receipt_ack": {
+      "version": 1,
+      "accepted": true
+    }
+  },
+  "invalid": [
+    {
+      "name": "missing_claim",
+      "value": {
+        "version": 1
+      }
+    },
+    {
+      "name": "claim_missing_proof",
+      "value": {
+        "version": 1,
+        "claim": {
+          "offer": {
+            "version": 1,
+            "type": "job_offer",
+            "job_key": "job-186",
+            "attempt_id": "attempt-1",
+            "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+            "request_json": "{\"mode\":\"cli_agent\",\"provider\":{\"driver\":\"openai\",\"model\":\"fixture-v1\",\"resolution\":{\"type\":\"local_profile\",\"ref\":\"codex-personal\"}},\"input\":\"Create source files described by the brief.\",\"limits\":{\"timeout_ms\":40000,\"max_steps\":10},\"workspace\":{\"ref\":\"workspace-3\",\"access\":\"read_write\"},\"tool_grant_refs\":[\"grant-render-preflight\"],\"input_artifacts\":[{\"path\":\"brief/ý-tưởng.json\",\"sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"bytes\":482}],\"output\":{\"kind\":\"artifacts\",\"artifact_paths\":[\"scene/intro.html\",\"direction.json\"]}}"
+          },
+          "lease_expires_at": 1810000300
+        }
+      }
+    },
+    {
+      "name": "ack_is_not_success",
+      "value": {
+        "version": 1,
+        "accepted": false
+      }
+    },
+    {
+      "name": "registration_shape",
+      "value": {
+        "version": 1,
+        "registration_id": "not registered"
+      }
+    },
+    {
+      "name": "unknown_version",
+      "value": {
+        "version": 2,
+        "claim": null
+      }
+    },
+    {
+      "name": "receipt_type_wrong",
+      "value": {
+        "version": 1,
+        "registration_id": "test-registration-a",
+        "lease_token": "fixture-lease-a",
+        "receipt": {
+          "version": 1,
+          "type": "job_offer",
+          "job_key": "job-186",
+          "attempt_id": "attempt-1",
+          "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+          "request_json": "{\"mode\":\"cli_agent\",\"provider\":{\"driver\":\"openai\",\"model\":\"fixture-v1\",\"resolution\":{\"type\":\"local_profile\",\"ref\":\"codex-personal\"}},\"input\":\"Create source files described by the brief.\",\"limits\":{\"timeout_ms\":40000,\"max_steps\":10},\"workspace\":{\"ref\":\"workspace-3\",\"access\":\"read_write\"},\"tool_grant_refs\":[\"grant-render-preflight\"],\"input_artifacts\":[{\"path\":\"brief/ý-tưởng.json\",\"sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\",\"bytes\":482}],\"output\":{\"kind\":\"artifacts\",\"artifact_paths\":[\"scene/intro.html\",\"direction.json\"]}}"
+        }
+      }
+    },
+    {
+      "name": "lease_secret_unsafe_shape",
+      "value": {
+        "version": 1,
+        "registration_id": "test-registration-a",
+        "lease_token": "not a lease",
+        "receipt": {
+          "version": 1,
+          "job_key": "job-186",
+          "attempt_id": "attempt-1",
+          "request_sha256": "73074db1cecd47a5c61ebc37bc3a53ffe37d99ffc332756fa22808487249c9ec",
+          "type": "job_receipt",
+          "receipt_id": "receipt-5",
+          "outcome": "completed",
+          "provider_driver": "openai",
+          "model": "fixture-v1",
+          "duration_ms": 3800,
+          "usage": {
+            "scope": "attempt_total",
+            "input_tokens": 101,
+            "cached_input_tokens": 40,
+            "uncached_input_tokens": 61,
+            "output_tokens": 22
+          },
+          "result": {
+            "artifacts": [
+              {
+                "path": "scene/intro.html",
+                "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+                "bytes": 261
+              },
+              {
+                "path": "direction.json",
+                "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+                "bytes": 157
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Runner execution messages, v1",
+  "oneOf": [
+    {"$ref": "#/$defs/job_offer"},
+    {"$ref": "#/$defs/job_control"},
+    {"$ref": "#/$defs/job_receipt"}
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string", "minLength": 1, "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._~-]*(?![\\s\\S])"
+    },
+    "sha256": {
+      "type": "string", "minLength": 64, "maxLength": 64,
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "uint": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "epoch_s": {"allOf": [{"$ref": "#/$defs/uint"}, {"minimum": 1}]},
+    "relative_path": {
+      "type": "string", "minLength": 1, "maxLength": 1024,
+      "pattern": "^(?!.*(?:^|/)[.]{1,2}(?:/|$))[^/\\\\:\\u0000-\\u001f\\u007f]+(?:/[^/\\\\:\\u0000-\\u001f\\u007f]+)*(?![\\s\\S])"
+    },
+    "artifact": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "sha256", "bytes"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relative_path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "bytes": {"$ref": "#/$defs/uint"}
+      }
+    },
+    "artifacts": {
+      "type": "array", "maxItems": 256, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/artifact"}
+    },
+    "provider": {
+      "type": "object", "additionalProperties": false,
+      "required": ["driver", "model", "resolution"],
+      "properties": {
+        "driver": {"$ref": "#/$defs/identifier"},
+        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "resolution": {
+          "type": "object", "additionalProperties": false,
+          "required": ["type", "ref"],
+          "properties": {
+            "type": {"enum": ["local_profile", "lease_reference"]},
+            "ref": {"$ref": "#/$defs/identifier"}
+          }
+        }
+      }
+    },
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "required": ["timeout_ms"],
+      "properties": {
+        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 21600000},
+        "max_steps": {"type": "integer", "minimum": 1, "maximum": 100},
+        "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 10000000}
+      }
+    },
+    "workspace": {
+      "type": "object", "additionalProperties": false,
+      "required": ["ref", "access"],
+      "properties": {
+        "ref": {"$ref": "#/$defs/identifier"},
+        "access": {"enum": ["read_only", "read_write"]}
+      }
+    },
+    "output_contract": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["text", "json", "artifacts"]},
+        "json_schema": {"type": "object"},
+        "artifact_paths": {
+          "type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/relative_path"}
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "json"}}},
+          "then": {"required": ["json_schema"]},
+          "else": {"not": {"required": ["json_schema"]}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "artifacts"}}},
+          "then": {"required": ["artifact_paths"]},
+          "else": {"not": {"required": ["artifact_paths"]}}
+        }
+      ]
+    },
+    "request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "provider", "input", "limits", "output"],
+      "properties": {
+        "mode": {"enum": ["api_inference", "cli_inference", "cli_agent"]},
+        "provider": {"$ref": "#/$defs/provider"},
+        "instructions": {"type": "string", "maxLength": 1000000},
+        "input": {"type": "string", "maxLength": 1000000},
+        "input_artifacts": {"$ref": "#/$defs/artifacts"},
+        "limits": {"$ref": "#/$defs/limits"},
+        "output": {"$ref": "#/$defs/output_contract"},
+        "workspace": {"$ref": "#/$defs/workspace"},
+        "tool_grant_refs": {
+          "type": "array", "maxItems": 256, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/identifier"}
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"mode": {"const": "cli_agent"}}},
+          "then": {"required": ["workspace"]},
+          "else": {"not": {"required": ["workspace"]}}
+        },
+        {
+          "if": {"properties": {"mode": {"enum": ["cli_inference", "cli_agent"]}}},
+          "then": {
+            "properties": {
+              "provider": {"properties": {
+                "resolution": {"properties": {"type": {"const": "local_profile"}}}
+              }}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"mode": {"const": "cli_inference"}}},
+          "then": {
+            "properties": {
+              "output": {"properties": {"kind": {"enum": ["text", "json"]}}}
+            }
+          }
+        }
+      ]
+    },
+    "job_offer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "type", "job_key", "attempt_id", "request_sha256", "request_json"],
+      "properties": {
+        "version": {"const": 1},
+        "type": {"const": "job_offer"},
+        "job_key": {"$ref": "#/$defs/identifier"},
+        "attempt_id": {"$ref": "#/$defs/identifier"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "request_json": {
+          "type": "string", "minLength": 2, "maxLength": 4000000,
+          "contentMediaType": "application/json", "contentSchema": {"$ref": "#/$defs/request"}
+        }
+      }
+    },
+    "job_control": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "type", "job_key", "attempt_id", "request_sha256", "revision", "action"],
+      "properties": {
+        "version": {"const": 1},
+        "type": {"const": "job_control"},
+        "job_key": {"$ref": "#/$defs/identifier"},
+        "attempt_id": {"$ref": "#/$defs/identifier"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "revision": {"allOf": [{"$ref": "#/$defs/uint"}, {"minimum": 1}]},
+        "action": {"enum": ["continue", "cancel", "fence"]},
+        "lease_expires_at": {"$ref": "#/$defs/epoch_s"}
+      },
+      "if": {"properties": {"action": {"const": "continue"}}},
+      "then": {"required": ["lease_expires_at"]},
+      "else": {"not": {"required": ["lease_expires_at"]}}
+    },
+    "usage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["scope"],
+      "properties": {
+        "scope": {"enum": ["step_incremental", "attempt_total"]},
+        "input_tokens": {"$ref": "#/$defs/uint"},
+        "cached_input_tokens": {"$ref": "#/$defs/uint"},
+        "cache_write_input_tokens": {"$ref": "#/$defs/uint"},
+        "uncached_input_tokens": {"$ref": "#/$defs/uint"},
+        "output_tokens": {"$ref": "#/$defs/uint"},
+        "reasoning_tokens": {"$ref": "#/$defs/uint"}
+      }
+    },
+    "execution_error": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "category", "recovery"],
+      "properties": {
+        "code": {"$ref": "#/$defs/identifier"},
+        "category": {"enum": [
+          "quota_exhausted", "rate_limited", "auth", "validation", "permission",
+          "timeout", "provider", "runtime", "transport", "outcome_uncertain"
+        ]},
+        "recovery": {"enum": ["never", "operator_action", "after_reset", "retry_safe", "unknown"]},
+        "retry_at": {"$ref": "#/$defs/epoch_s"},
+        "http_status": {"type": "integer", "minimum": 100, "maximum": 599},
+        "model_step": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
+    },
+    "result": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "text": {"type": "string", "maxLength": 4000000},
+        "json_value": {},
+        "artifacts": {"$ref": "#/$defs/artifacts"}
+      },
+      "anyOf": [{"required": ["text"]}, {"required": ["json_value"]}, {"required": ["artifacts"]}]
+    },
+    "job_receipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "type", "job_key", "attempt_id", "request_sha256", "receipt_id", "outcome"],
+      "properties": {
+        "version": {"const": 1},
+        "type": {"const": "job_receipt"},
+        "job_key": {"$ref": "#/$defs/identifier"},
+        "attempt_id": {"$ref": "#/$defs/identifier"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "receipt_id": {"$ref": "#/$defs/identifier"},
+        "outcome": {"enum": ["completed", "failed", "cancelled", "approval_required", "unknown"]},
+        "provider_driver": {"$ref": "#/$defs/identifier"},
+        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "duration_ms": {"$ref": "#/$defs/uint"},
+        "usage": {
+          "allOf": [
+            {"$ref": "#/$defs/usage"},
+            {"properties": {"scope": {"const": "attempt_total"}}}
+          ]
+        },
+        "result": {"$ref": "#/$defs/result"},
+        "error": {"$ref": "#/$defs/execution_error"},
+        "approval_ref": {"$ref": "#/$defs/identifier"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"outcome": {"const": "completed"}}},
+          "then": {"required": ["result", "provider_driver", "model"], "not": {"required": ["error"]}},
+          "else": {"not": {"required": ["result"]}}
+        },
+        {
+          "if": {"properties": {"outcome": {"enum": ["unknown", "failed"]}}},
+          "then": {"required": ["error"]},
+          "else": {"not": {"required": ["error"]}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "unknown"}}},
+          "then": {"properties": {"error": {"properties": {
+            "category": {"const": "outcome_uncertain"}, "recovery": {"enum": ["unknown", "operator_action"]}
+          }}}},
+          "else": {"properties": {"error": {"properties": {
+            "category": {"not": {"const": "outcome_uncertain"}}
+          }}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "approval_required"}}},
+          "then": {"required": ["approval_ref"]},
+          "else": {"not": {"required": ["approval_ref"]}}
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Runner v1 controller session",
+  "description": "Sensitive response to enrollment or credential rotation. Not an execution receipt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version", "registration_id", "credential_generation", "token_type",
+    "access_token", "refresh_token", "access_expires_at", "refresh_expires_at"
+  ],
+  "properties": {
+    "version": { "const": 1 },
+    "registration_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$" },
+    "credential_generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "token_type": { "const": "Bearer" },
+    "access_token": { "$ref": "#/$defs/secret" },
+    "refresh_token": { "$ref": "#/$defs/secret" },
+    "access_expires_at": { "$ref": "#/$defs/unixSeconds" },
+    "refresh_expires_at": { "$ref": "#/$defs/unixSeconds" }
+  },
+  "$defs": {
+    "secret": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[A-Za-z0-9._~+/=-]+$" },
+    "unixSeconds": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+  }
+}

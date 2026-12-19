@@ -1,0 +1,26 @@
+services:
+  runner:
+    profiles: ["manual"]
+    image: ${RUNNER_IMAGE:-runner:staging}
+    pull_policy: never
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        RUST_IMAGE: ${RUNNER_RUST_IMAGE:-docker.io/library/rust:1.100.1-trixie}
+        RUNTIME_IMAGE: ${RUNNER_RUNTIME_IMAGE:-gcr.io/distroless/cc-debian13:nonroot}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    pids_limit: 64
+    mem_limit: 256m
+    stop_grace_period: 180s
+    tmpfs:
+      - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=0700,uid=65532,gid=65532
+    volumes:
+      - runner-state:/var/lib/runner
+
+volumes:
+  runner-state:

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "registration_id": "test-registration-a",
+  "credential_generation": 2,
+  "token_type": "Bearer",
+  "access_token": "fixture-access-a",
+  "refresh_token": "fixture-refresh-a",
+  "access_expires_at": 1810000100,
+  "refresh_expires_at": 1810010000
+}

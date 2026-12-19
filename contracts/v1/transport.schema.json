@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ap-runner.invalid/v1/transport.schema.json",
+  "title": "Runner v1 poll, lease renewal and receipt transport",
+  "oneOf": [
+    {"$ref": "#/$defs/poll_request"},
+    {"$ref": "#/$defs/poll_response"},
+    {"$ref": "#/$defs/renew_request"},
+    {"$ref": "execution.schema.json#/$defs/job_control"},
+    {"$ref": "#/$defs/receipt_request"},
+    {"$ref": "#/$defs/receipt_ack"}
+  ],
+  "$defs": {
+    "registration": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}(?![\\s\\S])"},
+    "lease_proof": {"type": "string", "pattern": "^[A-Za-z0-9._~+/=-]{1,4096}(?![\\s\\S])"},
+    "epoch_seconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "poll_request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "registration_id"],
+      "properties": {
+        "version": {"const": 1},
+        "registration_id": {"$ref": "#/$defs/registration"}
+      }
+    },
+    "poll_response": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "claim"],
+      "properties": {
+        "version": {"const": 1},
+        "claim": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/claim"}]}
+      }
+    },
+    "claim": {
+      "type": "object", "additionalProperties": false,
+      "required": ["offer", "lease_token", "lease_expires_at"],
+      "properties": {
+        "offer": {"$ref": "execution.schema.json#/$defs/job_offer"},
+        "lease_token": {"$ref": "#/$defs/lease_proof"},
+        "lease_expires_at": {"$ref": "#/$defs/epoch_seconds"}
+      }
+    },
+    "renew_request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "registration_id", "lease_token", "job_key", "attempt_id", "request_sha256", "revision"],
+      "properties": {
+        "version": {"const": 1},
+        "registration_id": {"$ref": "#/$defs/registration"},
+        "lease_token": {"$ref": "#/$defs/lease_proof"},
+        "job_key": {"$ref": "execution.schema.json#/$defs/identifier"},
+        "attempt_id": {"$ref": "execution.schema.json#/$defs/identifier"},
+        "request_sha256": {"$ref": "execution.schema.json#/$defs/sha256"},
+        "revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740990}
+      }
+    },
+    "receipt_request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "registration_id", "lease_token", "receipt"],
+      "properties": {
+        "version": {"const": 1},
+        "registration_id": {"$ref": "#/$defs/registration"},
+        "lease_token": {"$ref": "#/$defs/lease_proof"},
+        "receipt": {"$ref": "execution.schema.json#/$defs/job_receipt"}
+      }
+    },
+    "receipt_ack": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "accepted"],
+      "properties": {
+        "version": {"const": 1},
+        "accepted": {"const": true}
+      }
+    }
+  }
+}
