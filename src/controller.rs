@@ -89,18 +89,59 @@ pub struct Store {
     state: State,
 }
 
+/// Only these fixed, non-user-controlled reasons may be shown by the CLI.
+#[derive(Debug)]
+pub(crate) enum ControllerError {
+    InvalidUrl,
+    InsecureUrl,
+    Unavailable,
+    Rejected(u16),
+    InvalidResponse,
+    Interrupted,
+}
+
+impl fmt::Display for ControllerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl => f.write_str("Controller URL must be a credential-free base ending /runner/v1/ (no query or fragment)."),
+            Self::InsecureUrl => f.write_str("Controller requires HTTPS; HTTP is allowed only for localhost, 127.0.0.1 or [::1]."),
+            Self::Unavailable => f.write_str("Controller response unavailable; check the address, service and TLS certificate."),
+            Self::Rejected(status) => write!(f, "Controller rejected request (HTTP {status}); check registration and server configuration."),
+            Self::InvalidResponse => f.write_str("Invalid controller response; check the controller protocol version."),
+            Self::Interrupted => f.write_str("Controller response interrupted; check the connection."),
+        }
+    }
+}
+
+impl std::error::Error for ControllerError {}
+
+fn validate_transport_url(url: &Url) -> Result<()> {
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
+        return Err(ControllerError::InsecureUrl.into());
+    }
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ControllerError::InvalidUrl.into());
+    }
+    Ok(())
+}
+
 fn controller_url(value: &str) -> Result<Url> {
-    let url = Url::parse(value).map_err(|_| anyhow::anyhow!("invalid controller URL"))?;
-    ensure!(
-        url.scheme() == "https"
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.path().ends_with("/runner/v1/"),
-        "controller requires a credential-free HTTPS base ending /runner/v1/"
-    );
+    let url = Url::parse(value).map_err(|_| ControllerError::InvalidUrl)?;
+    validate_transport_url(&url)?;
+    if !url.path().ends_with("/runner/v1/") {
+        return Err(ControllerError::InvalidUrl.into());
+    }
     Ok(url)
 }
 
@@ -250,7 +291,7 @@ impl HeartbeatAck {
     }
 }
 
-/// Direct outbound HTTPS only: never forward credentials through a redirect or proxy.
+/// Direct outbound HTTPS or development loopback HTTP; never forward credentials through redirects or proxies.
 pub struct Client(reqwest::Client);
 
 impl Client {
@@ -262,7 +303,11 @@ impl Client {
         }
         Ok(Self(
             reqwest::Client::builder()
-                .https_only(true)
+                // Pin localhost to loopback instead of trusting host DNS resolution.
+                .resolve_to_addrs("localhost", &[
+                    std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+                ])
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
@@ -638,7 +683,7 @@ impl Client {
         access: Option<&str>,
     ) -> Result<R> {
         let data = self.post_bytes(endpoint, body, access, 16 * 1024).await?;
-        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid controller response"))
+        serde_json::from_slice(&data).map_err(|_| ControllerError::InvalidResponse.into())
     }
 
     async fn post_bytes<T: Serialize>(
@@ -648,6 +693,8 @@ impl Client {
         access: Option<&str>,
         max_body: usize,
     ) -> Result<Vec<u8>> {
+        // Recheck every final endpoint before attaching credentials.
+        validate_transport_url(&endpoint)?;
         let mut request = self
             .0
             .post(endpoint)
@@ -659,12 +706,10 @@ impl Client {
         let mut response = request
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("controller response unavailable"))?;
-        ensure!(
-            response.status().is_success(),
-            "controller rejected request (HTTP {})",
-            response.status().as_u16()
-        );
+            .map_err(|_| ControllerError::Unavailable)?;
+        if !response.status().is_success() {
+            return Err(ControllerError::Rejected(response.status().as_u16()).into());
+        }
         ensure!(
             response
                 .content_length()
@@ -675,7 +720,7 @@ impl Client {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| anyhow::anyhow!("controller response interrupted"))?
+            .map_err(|_| ControllerError::Interrupted)?
         {
             ensure!(
                 data.len().saturating_add(chunk.len()) <= max_body,
@@ -694,5 +739,74 @@ impl Client {
             "controller access credential already expired"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn http_is_only_allowed_on_loopback() {
+        for base in [
+            "http://localhost:27010/runner/v1/",
+            "http://127.0.0.1:27010/runner/v1/",
+            "http://[::1]:27010/runner/v1/",
+            "https://controller.example/runner/v1/",
+        ] {
+            assert!(controller_url(base).is_ok(), "{base}");
+        }
+        for base in [
+            "http://controller.example/runner/v1/",
+            "http://192.168.1.2/runner/v1/",
+            "http://localhost.example/runner/v1/",
+            "http://0.0.0.0/runner/v1/",
+            "http://[::ffff:192.168.1.1]/runner/v1/",
+            "http://user:secret@localhost/runner/v1/",
+            "http://localhost/runner/v1/?token=secret",
+            "http://localhost/runner/v1/#secret",
+            "http://localhost/runner/v1",
+            "ftp://localhost/runner/v1/",
+        ] {
+            assert!(controller_url(base).is_err(), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_transport_and_redirect_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/runner/v1/enroll\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 8192);
+                }
+                // Read the two-byte JSON body before closing.
+                let mut body = [0u8; 2];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"{}");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::new().unwrap();
+        let base = controller_url(&format!("http://localhost:{port}/runner/v1/")).unwrap();
+        let endpoint = base.join("enroll").unwrap();
+        let body = serde_json::json!({});
+        assert_eq!(client.post_bytes(endpoint.clone(), &body, None, 16).await.unwrap().as_slice(), b"{}");
+        let error = client.post_bytes(endpoint, &body, None, 16).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::Rejected(302))));
+        server.await.unwrap();
+        let external = Url::parse("http://example.invalid/runner/v1/enroll").unwrap();
+        let error = client.post_bytes(external, &body, None, 16).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::InsecureUrl)));
     }
 }
