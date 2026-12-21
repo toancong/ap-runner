@@ -1,6 +1,6 @@
 # Runner v1 registration and rotation
 
-The Runner owns this interface. Each application implements a controller adapter under a configurable HTTPS base ending in /runner/v1/. Local aliases are not authorization claims.
+The Runner owns this interface. Each application implements a controller adapter under a configurable HTTPS base ending in /runner/v1/. For same-host development only, HTTP is also accepted for localhost, 127.0.0.1 and [::1]. The Runner pins localhost to loopback addresses and refuses proxies, redirects, and other HTTP hosts. Bind development controllers to loopback; use HTTPS for staging and production. Local aliases are not authorization claims.
 
 | Request | Body fields | Success |
 | --- | --- | --- |
