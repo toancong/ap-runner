@@ -151,6 +151,24 @@ impl<'a> Invocation<'a> {
         Ok(cmd)
     }
 
+    fn is_managed(&self) -> bool {
+        matches!(&self.transport, Transport::Managed(_))
+    }
+
+    async fn outer_can_read_canary(&self) -> Result<()> {
+        let jail = match &self.transport {
+            Transport::Managed(jail) => jail,
+            #[cfg(test)]
+            Transport::Fixture => anyhow::bail!("not a managed invocation"),
+        };
+        let mut cmd = jail.command(Path::new("/usr/bin/test"));
+        cmd.args(["-r", codex::CREDENTIAL_CANARY])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        capture_command(&mut cmd, b"").await?;
+        Ok(())
+    }
+
     fn cwd(&self) -> &Path {
         match &self.transport {
             Transport::Managed(_) => Path::new(WORKSPACE),
@@ -256,6 +274,9 @@ pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
                 && data["command"]["data"]["groups"].is_array()
         }
         "codex" => {
+            if p.is_managed() {
+                codex::prove_credential_boundary(p).await?;
+            }
             // app-server's account/read is checked after initialization.
             true
         }
@@ -313,12 +334,23 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
 }
 
 async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    // Other subscription drivers and native workspace routes remain closed:
+    // their model-driven file/tool paths have not passed credential isolation.
+    if driver != "codex" {
+        return Ok(missing_managed());
+    }
     let state = State::open(root)?;
-    // Missing policy is a preflight failure, never a direct execution path.
-    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE).await? else {
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE,
+        crate::managed_network::Route::CodexInference).await? else {
         return Ok(missing_managed());
     };
     let profile = load_profile(&state, &job.provider, driver)?;
+    if !codex::approved_credential_profile(&profile) {
+        return Ok(missing_managed());
+    }
+    // Serialize subscription access in this service state; Codex owns login
+    // persistence and refresh. Never copy or extract its authentication file.
+    let _subscription = state.lock("cli-subscription")?;
     let scratch = tempfile::Builder::new()
         .prefix("runner-cli-")
         .permissions(fs::Permissions::from_mode(0o700))

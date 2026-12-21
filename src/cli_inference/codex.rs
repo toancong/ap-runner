@@ -1,7 +1,51 @@
-use super::{Invocation, Job, MAX_WIRE_BYTES, Process, completion, count, decode, optional_count};
+use super::{Invocation, Job, MAX_WIRE_BYTES, Process, Profile, completion, count, decode, optional_count};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+// Deliberately pinned to the deployed CLI and its named permission profile
+// interface. Never downgrade to the legacy read-only sandbox (which can read
+// the credential home). A runtime canary is required even for this version.
+const ISOLATION_PROFILE: &str = "runner-inference";
+pub(super) const CREDENTIAL_CANARY: &str = "/home/provider/.codex/runner-isolation-sentinel";
+const ISOLATION_ARGS: &[&str] = &[
+    "-c", "default_permissions=\"runner-inference\"",
+    "-c", r#"permissions.runner-inference.filesystem={":minimal"="read","/workspace"="read","/home/provider"="deny","/proc"="deny"}"#,
+    "-c", "permissions.runner-inference.network.enabled=false",
+    "-c", "shell_environment_policy.inherit=\"none\"",
+    "-c", "cli_auth_credentials_store=\"file\"",
+    "-c", "history.persistence=\"none\"",
+    "-c", "features.hooks=false",
+    "-c", "features.plugins=false",
+];
+
+pub(super) fn approved_credential_profile(profile: &Profile) -> bool {
+    profile.driver == "codex"
+        && profile.version == "codex-cli 0.179.0"
+        && profile.home == std::path::Path::new("/home/provider")
+        && matches!(profile.executable.to_str(), Some("/usr/local/bin/codex" | "/usr/bin/codex"))
+}
+
+// Run the actual provider sandbox with the exact permission profile used by
+// app-server. First prove the outer process sees the synthetic credential
+// marker; then prove the sandbox can read the workspace but NOT that marker.
+// No actual auth file is read, copied, logged or placed in the workspace.
+pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> {
+    ensure!(approved_credential_profile(p.profile), "unapproved credential profile");
+    p.outer_can_read_canary().await?;
+    std::fs::write(p.scratch.join(".runner-isolation-marker"), b"workspace")?;
+    let mut args = ISOLATION_ARGS.to_vec();
+    args.extend([
+        "sandbox", "--permission-profile", ISOLATION_PROFILE, "--", "/bin/sh", "-c",
+        "set -eu; /bin/cat /workspace/.runner-isolation-marker >/dev/null; if /bin/cat /home/provider/.codex/runner-isolation-sentinel >/dev/null 2>&1; then exit 31; fi; if /bin/cat /proc/self/status >/dev/null 2>&1; then exit 32; fi; if /bin/cat /proc/1/environ >/dev/null 2>&1; then exit 33; fi",
+    ]);
+    p.capture(&args, b"").await?;
+    Ok(())
+}
+
+fn verified_thread_profile(start: &Value, managed: bool) -> bool {
+    !managed || start["activePermissionProfile"]["id"] == ISOLATION_PROFILE
+}
 
 struct Rpc {
     _process: Process,
@@ -14,6 +58,9 @@ struct Rpc {
 impl Rpc {
     fn open(p: &Invocation<'_>) -> Result<Self> {
         let mut cmd = p.command()?;
+        if p.is_managed() {
+            cmd.args(ISOLATION_ARGS);
+        }
         cmd.args(["app-server", "--listen", "stdio://"]);
         let mut process = Process::start(&mut cmd)?;
         let input = process.child.stdin.take().context("missing CLI stdin")?;
@@ -177,6 +224,11 @@ pub(super) async fn codex(
         "runtimeWorkspaceRoots":[],"environments":[],"dynamicTools":[],
         "selectedCapabilityRoots":[],"config":config
     });
+    if p.is_managed() {
+        // Named profiles and legacy sandbox fields are mutually exclusive.
+        params.as_object_mut().context("invalid thread parameters")?.remove("sandbox");
+        params["permissions"] = json!(ISOLATION_PROFILE);
+    }
     if p.profile.version.trim() == "codex-cli 0.175.0" {
         params["experimentalRawEvents"] = json!(true);
     }
@@ -186,7 +238,8 @@ pub(super) async fn codex(
         .filter(|s| !s.is_empty())
         .context("missing CLI thread")?;
     ensure!(
-        start["model"] == job.model
+        verified_thread_profile(&start, p.is_managed())
+            && start["model"] == job.model
             && start["modelProvider"] == "openai"
             && start["approvalPolicy"] == "never"
             && start["sandbox"]["type"] == "readOnly"
@@ -330,4 +383,54 @@ pub(super) async fn codex(
         "cache_read_input_tokens":cached,"reasoning_tokens":thinking}),
         &job.model,
     )
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn effective_profile_must_be_confirmed_and_no_legacy_fallback() {
+        assert!(!verified_thread_profile(&json!({"sandbox":{"type":"readOnly"}}), true));
+        assert!(!verified_thread_profile(&json!({"activePermissionProfile":{"id":":workspace"}}), true));
+        assert!(verified_thread_profile(&json!({"activePermissionProfile":{"id":ISOLATION_PROFILE}}), true));
+        assert!(ISOLATION_ARGS.iter().any(|arg| arg.contains(r#""/home/provider"="deny""#)));
+        assert!(ISOLATION_ARGS.iter().any(|arg| arg.contains(r#""/proc"="deny""#)));
+    }
+
+    #[test]
+    fn version_home_and_binary_are_pinned() {
+        let mut profile = Profile {
+            driver: "codex".into(),
+            executable: "/usr/local/bin/codex".into(),
+            home: "/home/provider".into(),
+            version: "codex-cli 0.179.0".into(),
+        };
+        assert!(approved_credential_profile(&profile));
+        profile.home = "/workspace".into();
+        assert!(!approved_credential_profile(&profile));
+        profile.home = "/home/provider".into();
+        profile.version = "codex-cli 0.175.0".into();
+        assert!(!approved_credential_profile(&profile));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated non-root user and operator's offline codex jail with synthetic marker"]
+    async fn real_codex_credential_boundary() {
+        let job: Job = serde_json::from_value(json!({
+            "provider":"codex","model":"fixture-model","input":"unused",
+            "instructions":"","timeout":30,"max_steps":1
+        })).unwrap();
+        let jail = crate::managed_jail::prepare("codex", 30, super::super::WORKSPACE,
+            crate::managed_network::Route::CodexInference).await.unwrap().expect("managed jail unavailable");
+        let profile = Profile {
+            driver: "codex".into(),
+            executable: "/usr/local/bin/codex".into(),
+            home: "/home/provider".into(),
+            version: "codex-cli 0.179.0".into(),
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job).unwrap();
+        super::super::preflight(&invocation).await.unwrap();
+    }
 }

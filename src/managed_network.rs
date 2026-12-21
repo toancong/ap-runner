@@ -23,6 +23,7 @@ const PROFILES: &str = "/etc/ap-runner/network-profiles";
 enum Policy {
     Offline {},
     ProviderProxy { address: Ipv4Addr, port: u16 },
+    CodexInferenceProxy { address: Ipv4Addr, port: u16 },
 }
 
 impl Policy {
@@ -44,7 +45,7 @@ impl Policy {
     }
 
     fn validate(&self) -> Result<()> {
-        if let Self::ProviderProxy { address, port } = self {
+        if let Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } = self {
             let [a, b, c, _] = address.octets();
             // Require a public IPv4 endpoint. No host/LAN/metadata access,
             // DNS, IPv6, multicast, CGNAT, benchmarking or reserved prefixes.
@@ -63,10 +64,17 @@ impl Policy {
         Ok(())
     }
 
+    fn permits(&self, route: Route) -> bool {
+        matches!((self, route),
+            (Self::Offline {}, Route::Api | Route::CodexInference)
+            | (Self::ProviderProxy { .. }, Route::Api)
+            | (Self::CodexInferenceProxy { .. }, Route::CodexInference))
+    }
+
     fn firewall(&self) -> String {
         let allowed = match self {
             Self::Offline {} => String::new(),
-            Self::ProviderProxy { address, port } => {
+            Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } => {
                 format!("ip daddr {address} tcp dport {port} ct state new,established accept;")
             }
         };
@@ -78,7 +86,7 @@ impl Policy {
     fn proxy(&self) -> Option<String> {
         match self {
             Self::Offline {} => None,
-            Self::ProviderProxy { address, port } => Some(format!("http://{address}:{port}")),
+            Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } => Some(format!("http://{address}:{port}")),
         }
     }
 }
@@ -131,6 +139,14 @@ fn fd_path(file: &File) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
 }
 
+/// A local execution capability, never deserialized from a controller offer.
+#[derive(Clone, Copy)]
+pub(crate) enum Route {
+    Api,
+    CodexInference,
+    NativeCli,
+}
+
 pub(crate) struct NetworkSession {
     user: File,
     net: File,
@@ -141,11 +157,9 @@ pub(crate) struct NetworkSession {
 }
 
 impl NetworkSession {
-    pub(crate) async fn start(profile: &str, api_worker: bool, timeout: u64) -> Result<Self> {
+    pub(crate) async fn start(profile: &str, route: Route, timeout: u64) -> Result<Self> {
         let policy = Policy::load(profile)?;
-        // CLI native tools must never share a networked credential home until
-        // a separate credential-isolation adapter has passed acceptance.
-        ensure!(api_worker || policy == (Policy::Offline {}), "networked CLI credential isolation unavailable");
+        ensure!(policy.permits(route), "network policy does not authorize execution route");
         tokio::time::timeout(Duration::from_secs(timeout.min(5)), Self::create(policy))
             .await
             .context("network setup deadline")?
@@ -232,6 +246,20 @@ mod tests {
         assert!(serde_json::from_str::<Policy>(r#"{"mode":"provider_proxy","address":"::1","port":80}"#).is_err());
         assert!(Policy::Offline {}.proxy().is_none());
         assert!(!Policy::Offline {}.firewall().contains("daddr"));
+    }
+
+    #[test]
+    fn policy_cannot_promote_a_native_cli_or_cross_execution_route() {
+        let address = "1.1.1.1".parse().unwrap();
+        let api = Policy::ProviderProxy { address, port: 3128 };
+        let codex = Policy::CodexInferenceProxy { address, port: 3128 };
+        assert!(api.permits(Route::Api));
+        assert!(!api.permits(Route::CodexInference));
+        assert!(codex.permits(Route::CodexInference));
+        assert!(!codex.permits(Route::Api));
+        for policy in [api, codex, Policy::Offline {}] {
+            assert!(!policy.permits(Route::NativeCli));
+        }
     }
 
     #[test]

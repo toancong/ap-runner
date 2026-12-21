@@ -1,6 +1,6 @@
 //! A root-provisioned, per-profile NsJail boundary for remote execution.
 //! A controller can never choose an executable, host mount, or jail flags.
-use crate::state::State;
+use crate::{managed_network::Route, state::State};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
@@ -41,7 +41,7 @@ pub(crate) fn operator_file(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str) -> Result<Option<ManagedJail>> {
+pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str, route: Route) -> Result<Option<ManagedJail>> {
     State::validate_id(profile)?;
     ensure!(
         matches!(cwd, "/runner-output" | "/workspace"),
@@ -57,7 +57,7 @@ pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str) -> Result<Op
     if config != profile || unsafe { libc::geteuid() } == 0 {
         return Ok(None);
     }
-    let Ok(network) = crate::managed_network::NetworkSession::start(network_profile, cwd == "/runner-output", timeout).await else {
+    let Ok(network) = crate::managed_network::NetworkSession::start(network_profile, route, timeout).await else {
         return Ok(None);
     };
     Ok(Some(ManagedJail {

@@ -78,7 +78,7 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
         supports(driver),
         "provider native sandbox is not supported for workspace jobs"
     );
-    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE).await?
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE, crate::managed_network::Route::NativeCli).await?
     else {
         return Ok(cli_inference::missing_managed());
     };

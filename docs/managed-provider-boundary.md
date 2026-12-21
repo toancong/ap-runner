@@ -100,12 +100,62 @@ Do not enable the profile until this policy and TLS verification have been
 validated. The runner enforces the proxy endpoint, not the remote domain
 allowlist. Never put a shared unrestricted proxy here.
 
-Network-enabled subscription CLI profiles (including workspace agents)
-are rejected before provider execution. A persistent login home available
-to native tools is not a credential-isolation mechanism. A separate
-provider-specific auth adapter and proof that native tools cannot read
-credentials are prerequisites for enabling that route. The existing API
-credential pipe remains the only API credential transport.
+### Experimental Codex subscription inference
+
+Only Codex single-step JSON inference has an experimental credential
+boundary. Native workspace agents, Claude and Antigravity remote
+subscription execution remain closed, even offline. Offline alone does
+not protect secrets from a result returned to a controller. API jobs
+cannot use the Codex egress policy and vice versa.
+
+Pin `codex-cli 0.179.0`, `/usr/local/bin/codex` (or
+`/usr/bin/codex`) and `/home/provider` in the local CLI profile.
+The dedicated CLI login home is provisioned by the administrator inside
+the managed jail; use only a dedicated subscription login, never the
+operator's personal home. For a live run, the operator provisions a
+private writable dedicated Codex home at `/home/provider/.codex`
+so Codex can own login and refresh. Do not share that directory between
+independent runner service identities. Within a single service state
+the runner serializes subscription attempts. No token is extracted,
+copied to a workspace, forwarded in argv/env or passed to a controller.
+No unsupported internal auth-token RPC is used.
+
+The approved named permission profile restricts native sandbox reads to
+a minimal runtime and the workspace, explicitly denies the provider
+home and /proc, disables sandbox networking, clears the subprocess
+environment inheritance and disables hooks/plugins. An outer-jail
+readable, synthetic `/home/provider/.codex/runner-isolation-sentinel`
+must be installed by the operator (never put secrets in it).
+Every attempt verifies both positive workspace reads and denial of
+the synthetic credential marker and proc reads using the actual
+Codex sandbox before sending inference input. The app-server must
+confirm the same active named permission profile; a legacy read-only
+sandbox or absent profile is rejected. The original inference-only
+tool disabling and strict RPC native-activity rejection remain.
+This is not a proof for unrestricted native tool use or a substitute
+for reviewing the administrator-owned jail and provider settings.
+
+For online inference, only the explicitly different local policy
+`{"mode":"codex_inference_proxy","address":"PUBLIC_IPV4_OF_OPERATOR_PROXY","port":3128}`
+can be used. The same fixed endpoint firewall applies. The proxy must
+restrict destinations to the exact Codex service/auth endpoints required
+for the dedicated account and preserve TLS checks. No arbitrary token
+export or host-network fallback. This feature is still experimental
+until real acceptance passes; the default offline policy is sufficient
+for the credential canary without login or network.
+
+Run the real offline canary as the dedicated non-root account after
+provisioning a non-secret marker at the above location and an offline
+`codex.json` network policy:
+`cargo test --locked --lib real_codex_credential_boundary -- --ignored`.
+A missing marker, unsupported permission-profile syntax or sandbox
+failure must fail the test. Do not weaken filesystem or network policy
+to make it pass. After the offline canary, test effective RPC profile,
+native tool denial and proxy enforcement using a synthetic account
+fixture; only then enroll a dedicated subscription account for a
+live JSON inference. Never report readiness just from unit tests.
+
+The existing API credential pipe remains the only API credential transport.
 
 ### Validation gates (before production use)
 
@@ -126,8 +176,8 @@ credential pipe remains the only API credential transport.
   failure and service SIGKILL/restart, including no surviving job processes
   or helper network access. Check partial startup cleanup.
 - Credential canary: API secret not present in argv, environment, files,
-  logs or result. CLI credential isolation and actual provider readiness
-  require independent acceptance. A successful heartbeat or namespace
+  logs or result. Codex credential canary, effective profile and actual provider readiness
+  require independent acceptance; native workspace and other drivers remain blocked. A successful heartbeat or namespace
   fixture is not provider readiness.
 
 Migration: existing managed jail profiles now default to offline. Previous

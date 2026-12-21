@@ -222,7 +222,7 @@ pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result
 }
 
 async fn execute_once_attempt(root: &Path, job: &Job, driver: &str) -> Result<Value> {
-    let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output").await? else {
+    let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output", crate::managed_network::Route::Api).await? else {
         return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
     };
     let state = State::open(root)?;
