@@ -72,5 +72,40 @@ class ManagedSetupTest(unittest.TestCase):
         self.assertIn('debian-archive-keyring', calls[1][0])
 
 
+    def test_source_build_verifies_bytes_before_extraction(self):
+        data = b'fixture bytes'
+        with patch.object(setup, 'open_upstream', return_value=data) as get:
+            self.assertEqual(setup.checked_source('nsjail', 'abc', setup.hashlib.sha256(data).hexdigest()), data)
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                setup.checked_source('nsjail', 'abc', '0' * 64)
+            get.assert_called_with('https://codeload.github.com/google/nsjail/tar.gz/abc')
+
+    def test_build_runs_offline_under_dedicated_nonroot_identity(self):
+        from types import SimpleNamespace
+        build = SimpleNamespace(pw_uid=977, pw_gid=978)
+        command = setup.build_command(build, ('/usr/bin/make', '-j2'))
+        self.assertEqual(command[:4], ('/usr/bin/unshare', '--net', '--', '/usr/bin/setpriv'))
+        for arg in ('--reuid=977', '--regid=978', '--clear-groups', '--inh-caps=-all',
+                    '--ambient-caps=-all', '--bounding-set=-all', '--no-new-privs'):
+            self.assertIn(arg, command)
+        self.assertEqual(command[-2:], ('/usr/bin/make', '-j2'))
+        with self.assertRaisesRegex(ValueError, 'non-root builder'):
+            setup.build_command(SimpleNamespace(pw_uid=0, pw_gid=0), ('/usr/bin/make',))
+
+    def test_installed_binary_skips_source_build_and_build_dependencies(self):
+        distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
+        with patch.object(setup.os.path, 'lexists', return_value=True), patch.object(setup, 'trusted_file') as verify, \
+             patch.object(setup, 'ensure_packages') as deps, patch.object(setup, 'compile_nsjail') as compile:
+            setup.ensure_nsjail(distro, None, None, True)
+        verify.assert_called_once_with(setup.NSJAIL, executable=True)
+        deps.assert_called_once_with(distro, needs_build=False)
+        compile.assert_not_called()
+
+    def test_build_and_binary_inputs_are_mutually_exclusive(self):
+        with patch.object(setup, 'apply') as apply, patch('sys.stderr'):
+            self.assertEqual(setup.main(['apply', '--build-nsjail', '--nsjail-binary', '/tmp/fixture']), 1)
+        apply.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

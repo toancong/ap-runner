@@ -3,7 +3,7 @@ use std::process::Command;
 #[test]
 fn binary_registers_execution_commands() {
     let dir = tempfile::tempdir().unwrap();
-    for command in ["register", "doctor", "discover", "summary", "daemon", "worker", "execute-job", "controller-enroll", "controller-refresh", "controller-heartbeat", "controller-probe", "controller-json-once", "controller-json-loop"] {
+    for command in ["register", "doctor", "codex-auth", "discover", "summary", "daemon", "worker", "execute-job", "controller-enroll", "controller-refresh", "controller-heartbeat", "controller-probe", "controller-json-once", "controller-json-loop"] {
         let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
             .env_clear()
             .current_dir(dir.path())
@@ -42,4 +42,36 @@ fn doctor_cannot_enable_workspace_agents() {
     assert!(!output.status.success());
     let diagnostics = [output.stdout, output.stderr].concat();
     assert!(String::from_utf8_lossy(&diagnostics).contains("no provider was started"));
+}
+
+#[test]
+fn codex_auth_login_refuses_noninteractive_invocation_before_opening_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("uncreated-state");
+    let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear()
+        .args(["codex-auth", "--profile", "codex", "--action", "login", "--state"])
+        .arg(&state)
+        .output()
+        .expect("start codex-auth");
+    assert!(!output.status.success());
+    let diagnostics = [output.stdout, output.stderr].concat();
+    assert!(String::from_utf8_lossy(&diagnostics).contains("requires a private interactive terminal"));
+    assert!(!state.exists());
+}
+
+#[test]
+fn codex_auth_rejects_unknown_actions_without_opening_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("uncreated-state");
+    let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear()
+        .args(["codex-auth", "--profile", "codex", "--action", "exec", "--state"])
+        .arg(&state)
+        .output()
+        .expect("start codex-auth");
+    assert!(!output.status.success());
+    let diagnostics = [output.stdout, output.stderr].concat();
+    assert!(String::from_utf8_lossy(&diagnostics).contains("Choose login, logout, or status."));
+    assert!(!state.exists());
 }

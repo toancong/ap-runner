@@ -142,6 +142,18 @@ async fn configure_cli_provider(
     Ok(())
 }
 
+/// Manage the dedicated Codex login inside its existing managed jail.
+#[command("codex-auth")]
+async fn codex_auth(
+    #[arg(long)] state: String, #[arg(long)] profile: String, #[arg(long)] action: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    crate::cli_inference::codex_auth(PathBuf::from(state).as_path(), &profile, &action).await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    console.line("Codex auth action completed inside the managed jail; inference was not tested.");
+    Ok(())
+}
+
 /// Check a managed sandbox profile without authenticating or contacting any provider.
 #[command("doctor")]
 async fn doctor(

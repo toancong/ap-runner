@@ -10,12 +10,14 @@ import os
 import platform
 import pwd
 import re
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import NamedTuple
+from urllib import request
 
 CONFIG = Path('/etc/ap-runner')
 RUNTIME = Path('/opt/ap-runner/managed-runtime')
@@ -23,6 +25,17 @@ NSJAIL = Path('/usr/bin/nsjail')
 OFFLINE = b'{"mode":"offline"}\n'
 USERS = ('ap-runner', 'ap-runner-cli')
 PREREQUISITES = ('ca-certificates', 'curl', 'debootstrap', 'nodejs', 'npm', 'nftables', 'slirp4netns', 'util-linux')
+BUILD_USER = 'ap-runner-build'
+BUILD_PACKAGES = ('bison', 'flex', 'g++', 'libnl-route-3-dev', 'libprotobuf-dev',
+                  'make', 'pkg-config', 'protobuf-compiler', 'tar')
+# NsJail tag 3.6 and its exact Kafel gitlink. Neither archive is executed as root.
+UPSTREAM_SOURCE = (
+    ('nsjail', 'f78475530b46d0186111a9096b30725f816b55fe',
+     'c1e2dc57ff16254d7145935bee4a9148eb47a6b7da1b9e75336cec891be7ab10'),
+    ('kafel', '76d0f41bf3eb5c4008713d64b9767b461a9129a3',
+     'b9a99b91af7abc84664803709072ee7f6a787dd3f39686484503154d93ef8f33'),
+)
+SOURCE_LIMIT = 4 * 1024 * 1024
 HELPERS = (Path('/usr/bin/unshare'), Path('/usr/bin/nsenter'),
            Path('/usr/bin/slirp4netns'), Path('/usr/sbin/nft'))
 
@@ -77,9 +90,10 @@ def installed(package):
     return result.returncode == 0 and result.stdout == 'installed'
 
 
-def ensure_packages(distribution):
+def ensure_packages(distribution, *, needs_build=False):
     keyring_package = 'ubuntu-keyring' if distribution.keyring.startswith('ubuntu-') else distribution.keyring
-    missing = [p for p in (*PREREQUISITES, keyring_package) if not installed(p)]
+    packages = (*PREREQUISITES, keyring_package, *(BUILD_PACKAGES if needs_build else ()))
+    missing = [p for p in packages if not installed(p)]
     if missing:
         run(('/usr/bin/apt-get', 'update'))
         run(('/usr/bin/apt-get', 'install', '-y', '--no-install-recommends', *missing))
@@ -270,7 +284,91 @@ def require_tun():
         raise ValueError('load/provision the distribution TUN device for online profiles')
 
 
-def apply(profile, source, digest):
+
+class RefuseRedirects(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError('upstream NsJail source unexpectedly redirected')
+
+
+def open_upstream(url):
+    tls = ssl.create_default_context(cafile='/etc/ssl/certs/ca-certificates.crt')
+    opener = request.build_opener(request.ProxyHandler({}), RefuseRedirects(), request.HTTPSHandler(context=tls))
+    with opener.open(url, timeout=20) as response:
+        return response.read(SOURCE_LIMIT + 1)
+
+
+def checked_source(project, revision, expected):
+    data = open_upstream(f'https://codeload.github.com/google/{project}/tar.gz/{revision}')
+    if len(data) > SOURCE_LIMIT or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f'{project} source digest mismatch')
+    return data
+
+
+def build_command(builder, argv):
+    if not builder.pw_uid or not builder.pw_gid:
+        raise ValueError('NsJail source build requires a dedicated non-root builder')
+    return ('/usr/bin/unshare', '--net', '--', '/usr/bin/setpriv',
+            f'--reuid={builder.pw_uid}', f'--regid={builder.pw_gid}', '--clear-groups',
+            '--inh-caps=-all', '--ambient-caps=-all', '--bounding-set=-all',
+            '--no-new-privs', '--', *argv)
+
+
+def compile_nsjail():
+    archives = [(project, checked_source(project, revision, sha))
+                for project, revision, sha in UPSTREAM_SOURCE]
+    builder = account(BUILD_USER, create=True)
+    with tempfile.TemporaryDirectory(prefix='nsjail-build-', dir=RUNTIME) as tmp:
+        stage = Path(tmp)
+        stage.chmod(0o755)
+        work = stage / 'work'
+        work.mkdir(mode=0o700)
+        os.chown(work, builder.pw_uid, builder.pw_gid)
+        # Keep the archives root-owned and inaccessible for writes by the builder.
+        for name, data in archives:
+            install_new(stage / f'{name}.tar.gz', data, 0o644)
+        child_env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
+                     'HOME': str(work), 'TMPDIR': str(work)}
+        for name, _ in archives:
+            target = work if name == 'nsjail' else work / 'kafel'
+            subprocess.run(build_command(builder, ('/usr/bin/tar', '-xzf', str(stage / f'{name}.tar.gz'),
+                                                    '--strip-components=1', '--no-same-owner',
+                                                    '--no-same-permissions', '-C', str(target))),
+                           env=child_env, cwd=work, stdin=subprocess.DEVNULL, check=True, timeout=60)
+        subprocess.run(build_command(builder, ('/usr/bin/make', '-j2')),
+                       env=child_env, cwd=work, stdin=subprocess.DEVNULL, check=True, timeout=1200)
+        # Do not execute the result here as root. Read a regular, builder-owned file once.
+        output = work / 'nsjail'
+        with os.fdopen(os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+            info = os.fstat(src.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != builder.pw_uid:
+                raise ValueError('NsJail build did not produce a regular file owned by the builder')
+            data = src.read(64 * 1024 * 1024 + 1)
+            if not data.startswith(b'\x7fELF') or len(data) > 64 * 1024 * 1024:
+                raise ValueError('NsJail build did not produce a bounded ELF executable')
+            return data
+
+
+def ensure_nsjail(distribution, candidate, digest, build):
+    present = os.path.lexists(NSJAIL)
+    if present:
+        trusted_file(NSJAIL, executable=True)
+        if candidate is not None and hashlib.sha256(NSJAIL.read_bytes()).hexdigest() != digest:
+            raise ValueError('existing NsJail differs; managed setup does not overwrite host executables')
+    elif candidate is None and not build:
+        raise ValueError('trusted /usr/bin/nsjail is missing; use --build-nsjail or supply a pinned binary')
+    needs_build = not present and candidate is None
+    ensure_packages(distribution, needs_build=needs_build)
+    if present:
+        return
+    if needs_build:
+        candidate = compile_nsjail()
+        digest = hashlib.sha256(candidate).hexdigest()
+    install_new(NSJAIL, candidate, 0o755)
+    if hashlib.sha256(NSJAIL.read_bytes()).hexdigest() != digest:
+        raise ValueError('installed NsJail does not match the expected digest')
+
+
+def apply(profile, source, digest, build=False):
     if os.geteuid() != 0:
         raise ValueError('apply must run as root; use plan or check without root')
     distribution = distro(Path('/etc/os-release').read_text(), platform.machine())
@@ -279,25 +377,17 @@ def apply(profile, source, digest):
         candidate = jail_artifact(source, digest)
     else:
         candidate = None
-    if os.path.lexists(NSJAIL):
-        trusted_file(NSJAIL, executable=True)
-        if candidate is not None and hashlib.sha256(NSJAIL.read_bytes()).hexdigest() != digest:
-            raise ValueError('existing NsJail differs; managed setup does not overwrite host executables')
-    elif candidate is None:
-        raise ValueError('trusted /usr/bin/nsjail is missing; supply --nsjail-binary and --nsjail-sha256')
+    if not build and candidate is None and not os.path.lexists(NSJAIL):
+        raise ValueError('trusted /usr/bin/nsjail is missing; use --build-nsjail or supply a pinned binary')
     os.umask(0o022)
     trusted_dir(CONFIG, create=True)
     lock = CONFIG / '.managed-setup.lock'
     install_new(lock, b'', 0o600)
     with lock.open('rb') as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
-        ensure_packages(distribution)
-        if candidate is not None:
-            install_new(NSJAIL, candidate, 0o755)
-            if hashlib.sha256(NSJAIL.read_bytes()).hexdigest() != digest:
-                raise ValueError('installed NsJail does not match the expected digest')
         for directory in (RUNTIME, jail.parent, network.parent):
             trusted_dir(directory, create=True)
+        ensure_nsjail(distribution, candidate, digest, build)
         user, _ = (account(name, create=True) for name in USERS)
         rootfs(distribution, create=True)
         # A second invocation must not reset an approved online policy or jail.
@@ -312,19 +402,25 @@ def main(argv=None):
     parser.add_argument('--profile', default='default')
     parser.add_argument('--nsjail-binary', type=Path)
     parser.add_argument('--nsjail-sha256')
+    parser.add_argument('--build-nsjail', action='store_true', help='build pinned official NsJail sources if the binary is absent')
     args = parser.parse_args(argv)
     try:
+        if args.build_nsjail and (args.nsjail_binary is not None or args.nsjail_sha256 is not None):
+            raise ValueError('choose --build-nsjail or the pinned binary options, not both')
+        if args.build_nsjail and args.action != 'apply':
+            raise ValueError('--build-nsjail only applies to apply')
         jail, network = paths(args.profile)
         if args.action == 'plan':
             print(f'Provision distro packages, dedicated accounts ({", ".join(USERS)}), '
                   f'NsJail at {NSJAIL}, and a signed distro runtime in {RUNTIME}.')
+            print('If NsJail is absent: add --build-nsjail or supply an administrator-pinned binary.')
             print(f'Create {jail} and an offline {network} only when absent.')
             print('Does not enable the Runner service, log in accounts, change kernel restrictions, or allow job Internet access.')
             return 0
         if args.action == 'check':
             return inspect(args.profile)
-        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256, args.build_nsjail)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'managed setup: {error}', file=sys.stderr)
         return 1
 

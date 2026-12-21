@@ -8,7 +8,7 @@ use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, proce
 // interface. Never downgrade to the legacy read-only sandbox (which can read
 // the credential home). A runtime canary is required even for this version.
 const ISOLATION_PROFILE: &str = "runner-inference";
-const ISOLATION_ARGS: &[&str] = &[
+pub(super) const ISOLATION_ARGS: &[&str] = &[
     "-c", "default_permissions=\"runner-inference\"",
     "-c", r#"permissions.runner-inference.filesystem={":minimal"="read","/workspace"="read","/home/provider"="deny","/proc"="deny"}"#,
     "-c", "permissions.runner-inference.network.enabled=false",

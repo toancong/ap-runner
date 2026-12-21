@@ -14,14 +14,18 @@ sudo python3 -I deploy/managed_setup.py apply
 sudo python3 -I deploy/managed_setup.py check
 ```
 
-If the host has no trusted `/usr/bin/nsjail`, supply a vetted, host-compatible
-NsJail ELF and its independently approved digest:
+If the host has no trusted `/usr/bin/nsjail`, the setup can build pinned
+official NsJail 3.6 and its pinned Kafel dependency. The installer verifies
+both archive digests and builds under a separate non-root identity with
+network disabled. Run only on a supported, administrator-controlled host:
 
 ```sh
-sudo python3 -I deploy/managed_setup.py apply \
-  --nsjail-binary /path/to/reviewed/nsjail \
-  --nsjail-sha256 APPROVED_SHA256
+sudo python3 -I deploy/managed_setup.py apply --build-nsjail
 ```
+
+Alternatively supply a vetted, host-compatible ELF without building on the
+host: `apply --nsjail-binary /path/to/reviewed/nsjail --nsjail-sha256 APPROVED_SHA256`.
+The setup reuses an existing trusted binary rather than replacing it.
 
 The host helper does not build unchecked source as root, overwrite an
 existing executable or policy, or weaken kernel or AppArmor restrictions.
@@ -74,6 +78,26 @@ account, not the job sandbox. They keep local provider directories separate
 from controller state; they do not bind or copy account credentials into a
 jail. The three local provider directories are not a security boundary
 against other software running as that same lifecycle account.
+
+### Sign in to the managed Codex account
+
+The operator lifecycle home above is deliberately not mounted into a managed
+job. To authenticate the separate managed Codex profile, provision the
+[dedicated Codex jail](managed-provider-boundary.md#experimental-codex-subscription-inference)
+and its approved proxy, then run as the same dedicated Runner service user:
+
+```sh
+sudo -u ap-runner -- ap-runner codex-auth --state /var/lib/ap-runner --profile codex --action login
+sudo -u ap-runner -- ap-runner codex-auth --state /var/lib/ap-runner --profile codex --action status
+```
+
+The login opens Codex's official device authorization flow in the current
+private terminal. Complete it in the browser; do not send the device code to
+anyone. Use `--action logout` for the same managed account. All three actions
+share the inference account lock, use the same pinned version and file-backed
+credential location inside the jail, and do not accept an API key or export
+tokens. The command never invokes a remote job. Status is not a successful
+inference or a native tool capability check.
 
 ## What is supported
 

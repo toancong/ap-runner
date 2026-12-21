@@ -91,6 +91,25 @@ pub(crate) struct Invocation<'a> {
     transport: Transport,
 }
 
+fn configure_jail_env(jail: &mut ManagedJail, profile: &Profile) -> Result<()> {
+    let home = profile.home.to_str().context("invalid jail home")?;
+    jail.set_env("PATH", "/usr/bin:/bin")?;
+    jail.set_env("HOME", home)?;
+    for (key, suffix) in [
+        ("CODEX_HOME", ".codex"),
+        ("CLAUDE_CONFIG_DIR", ".claude"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        let p = profile.home.join(suffix);
+        jail.set_env(key, p.to_str().context("invalid jail config path")?)?;
+    }
+    jail.set_env("LANG", "C.UTF-8")?;
+    jail.set_env("TMPDIR", "/tmp")?;
+    Ok(())
+}
+
 impl<'a> Invocation<'a> {
     pub(crate) fn with_jail(
         mut jail: ManagedJail,
@@ -99,21 +118,7 @@ impl<'a> Invocation<'a> {
         job: &Job,
     ) -> Result<Self> {
         jail.bind_rw(scratch, WORKSPACE)?;
-        let home = profile.home.to_str().context("invalid jail home")?;
-        jail.set_env("PATH", "/usr/bin:/bin")?;
-        jail.set_env("HOME", home)?;
-        for (key, suffix) in [
-            ("CODEX_HOME", ".codex"),
-            ("CLAUDE_CONFIG_DIR", ".claude"),
-            ("XDG_CONFIG_HOME", ".config"),
-            ("XDG_DATA_HOME", ".local/share"),
-            ("XDG_CACHE_HOME", ".cache"),
-        ] {
-            let p = profile.home.join(suffix);
-            jail.set_env(key, p.to_str().context("invalid jail config path")?)?;
-        }
-        jail.set_env("LANG", "C.UTF-8")?;
-        jail.set_env("TMPDIR", "/tmp")?;
+        configure_jail_env(&mut jail, profile)?;
         if profile.driver == "claude" {
             jail.set_env(
                 "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
@@ -311,6 +316,54 @@ pub(crate) fn load_profile(state: &State, name: &str, driver: &str) -> Result<Pr
 
 pub(crate) fn missing_managed() -> Value {
     json!({"outcome":"failed","agent_error":"managed_agent_unavailable"})
+}
+
+/// Operator-only actions. No controller mode, token input, or host fallback.
+pub(crate) async fn codex_auth(root: &Path, name: &str, action: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    let args: &[&str] = match action {
+        "login" => {
+            ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                "Codex login requires a private interactive terminal.");
+            &["login", "--device-auth"]
+        }
+        "logout" => &["logout"],
+        "status" => &["login", "status"],
+        _ => anyhow::bail!("Choose login, logout, or status."),
+    };
+    const TIMEOUT: u64 = 120;
+    let state = State::open(root)
+        .map_err(|_| anyhow::anyhow!("Configure the dedicated Runner state before using codex-auth."))?;
+    let _subscription = state.lock("cli-subscription")
+        .map_err(|_| anyhow::anyhow!("The Codex account is in use or the Runner state is not writable."))?;
+    let profile = load_profile(&state, name, "codex")
+        .map_err(|_| anyhow::anyhow!("Configure an approved local Codex profile first."))?;
+    ensure!(codex::approved_credential_profile(&profile), "Codex profile is not approved for managed authentication.");
+    let scratch = tempfile::Builder::new().prefix("runner-cli-auth-").tempdir_in("/tmp")
+        .map_err(|_| anyhow::anyhow!("Private scratch space is unavailable."))?;
+    let mut jail = managed_jail::prepare(name, TIMEOUT, WORKSPACE,
+        crate::managed_network::Route::CodexInference).await
+        .map_err(|_| anyhow::anyhow!("Invalid Codex jail profile."))?
+        .context("Codex jail unavailable; run doctor with the same profile and cli_inference mode.")?;
+    jail.bind_rw(scratch.path(), WORKSPACE)
+        .and_then(|()| configure_jail_env(&mut jail, &profile))
+        .map_err(|_| anyhow::anyhow!("Cannot prepare the managed Codex environment."))?;
+    let invocation = Invocation { profile: &profile, scratch: scratch.path(), transport: Transport::Managed(jail) };
+    let version = tokio::time::timeout(Duration::from_secs(10), invocation.capture(&["--version"], b"")).await;
+    ensure!(matches!(version, Ok(Ok(ref output))
+        if std::str::from_utf8(output).is_ok_and(|text| text.trim() == profile.version.trim())),
+        "Installed Codex version does not match the approved profile.");
+
+    let mut command = invocation.command()
+        .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
+    command.args(codex::ISOLATION_ARGS).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let mut process = Process::start(&mut command)
+        .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
+    let outcome = tokio::time::timeout(Duration::from_secs(TIMEOUT), process.wait()).await;
+    ensure!(matches!(outcome, Ok(Ok(status)) if status.success()),
+        "Codex authentication did not complete in the managed jail.");
+    Ok(())
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
