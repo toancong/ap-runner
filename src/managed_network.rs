@@ -75,12 +75,24 @@ impl Policy {
         let allowed = match self {
             Self::Offline {} => String::new(),
             Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } => {
-                format!("ip daddr {address} tcp dport {port} ct state new,established accept;")
+                format!("    ip daddr {address} tcp dport {port} ct state new,established accept;\n")
             }
         };
-        format!(
-            "table inet runner_filter {{ chain output {{ type filter hook output priority 0; policy drop; {allowed} }} chain input {{ type filter hook input priority 0; policy drop; ct state established accept; }} chain forward {{ type filter hook forward priority 0; policy drop; }} }}"
-        )
+        format!(concat!(
+            "table inet runner_filter {{\n",
+            "  chain output {{\n",
+            "    type filter hook output priority 0; policy drop;\n",
+            "{allowed}",
+            "  }}\n",
+            "  chain input {{\n",
+            "    type filter hook input priority 0; policy drop;\n",
+            "    ct state established accept;\n",
+            "  }}\n",
+            "  chain forward {{\n",
+            "    type filter hook forward priority 0; policy drop;\n",
+            "  }}\n",
+            "}}\n",
+        ), allowed = allowed)
     }
 
     fn proxy(&self) -> Option<String> {
@@ -88,6 +100,21 @@ impl Policy {
             Self::Offline {} => None,
             Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } => Some(format!("http://{address}:{port}")),
         }
+    }
+}
+
+// Map helper stderr to a fixed vocabulary. No raw diagnostic text is
+// returned to a controller or interpolated into logs.
+fn firewall_diagnostic(stderr: &[u8]) -> &'static str {
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if message.contains("syntax error") {
+        "invalid nftables syntax"
+    } else if message.contains("operation not permitted") || message.contains("permission denied") {
+        "nftables permission denied"
+    } else if message.contains("operation not supported") {
+        "nftables operation unsupported"
+    } else {
+        "nftables command rejected"
     }
 }
 
@@ -193,17 +220,7 @@ impl NetworkSession {
         if session.policy != (Policy::Offline {}) {
             // Install a default-deny firewall BEFORE attaching external
             // connectivity. The jail must use a nested user namespace.
-            let mut cmd = session.firewall_command();
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            cmd.arg(operator_file(Path::new("/usr/sbin/nft"))?)
-                .args(["-f", "-"])
-                .stdin(Stdio::piped());
-            let mut child = cmd.spawn()?;
-            let mut stdin = child.stdin.take().context("missing firewall pipe")?;
-            stdin.write_all(session.policy.firewall().as_bytes()).await?;
-            stdin.shutdown().await?;
-            drop(stdin);
-            ensure!(child.wait().await?.success(), "network firewall setup failed");
+            session.install_firewall().await?;
 
             let mut slirp = Helper(
                 trusted_command("/bin/sh")?
@@ -234,6 +251,39 @@ impl NetworkSession {
             session._slirp = Some(slirp);
         }
         Ok(session)
+    }
+
+    async fn install_firewall(&self) -> Result<()> {
+        self.policy.validate()?;
+        let mut cmd = self.firewall_command();
+        cmd.arg(operator_file(Path::new("/usr/sbin/nft"))?)
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("network firewall launch failed")?;
+        let mut stdin = child.stdin.take().context("missing firewall pipe")?;
+        let rules = self.policy.firewall();
+        // Keep both the write result and child exit status: an early parser
+        // failure may close stdin before the write completes.
+        let written = async {
+            stdin.write_all(rules.as_bytes()).await?;
+            stdin.shutdown().await
+        }.await;
+        drop(stdin);
+
+        // Drain a bounded diagnostic only; never expose raw stderr, which
+        // can contain rule text, proxy endpoints or process paths. Dropping
+        // the pipe after the bound also prevents unbounded buffering.
+        let stderr = child.stderr.take().context("missing firewall diagnostic pipe")?;
+        let mut diagnostic = Vec::new();
+        stderr.take(4096).read_to_end(&mut diagnostic).await
+            .context("network firewall diagnostic read failed")?;
+        let status = child.wait().await.context("network firewall wait failed")?;
+        ensure!(status.success(), "network firewall setup failed: {} ({status})",
+            firewall_diagnostic(&diagnostic));
+        written.context("network firewall input failed")?;
+        Ok(())
     }
 
     // No controller input or job executable may be appended through this
@@ -275,6 +325,79 @@ impl NetworkSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn firewall_rules_have_distinct_chain_boundaries() {
+        let policy = Policy::ProviderProxy {
+            address: "1.1.1.1".parse().unwrap(), port: 3128,
+        };
+        assert_eq!(policy.firewall(), concat!(
+            "table inet runner_filter {\n",
+            "  chain output {\n",
+            "    type filter hook output priority 0; policy drop;\n",
+            "    ip daddr 1.1.1.1 tcp dport 3128 ct state new,established accept;\n",
+            "  }\n",
+            "  chain input {\n",
+            "    type filter hook input priority 0; policy drop;\n",
+            "    ct state established accept;\n",
+            "  }\n",
+            "  chain forward {\n",
+            "    type filter hook forward priority 0; policy drop;\n",
+            "  }\n",
+            "}\n",
+        ));
+    }
+
+    #[test]
+    fn firewall_diagnostic_does_not_forward_stderr() {
+        assert_eq!(firewall_diagnostic(b"Error: syntax error near secret-proxy"), "invalid nftables syntax");
+        assert_eq!(firewall_diagnostic(b"Error: Operation not permitted"), "nftables permission denied");
+        assert_eq!(firewall_diagnostic(b"Error: Permission denied"), "nftables permission denied");
+        assert_eq!(firewall_diagnostic(b"Error: Operation not supported"), "nftables operation unsupported");
+        assert_eq!(firewall_diagnostic(b"arbitrary secret or terminal escape \x1b[31m"), "nftables command rejected");
+        assert_eq!(firewall_diagnostic(b""), "nftables command rejected");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires non-root Linux, unprivileged user namespaces and nftables; no slirp needed"]
+    async fn real_nftables_generated_ruleset() {
+        let address = "1.1.1.1".parse().unwrap();
+        for policy in [
+            Policy::Offline {},
+            Policy::ProviderProxy { address, port: 3128 },
+            Policy::CodexInferenceProxy { address, port: 3128 },
+        ] {
+            // Allocate an offline namespace first, so the parser regression
+            // exercises actual installation without starting slirp or traffic.
+            let mut session = NetworkSession::create(Policy::Offline {}).await.unwrap();
+            session.policy = policy;
+            tokio::time::timeout(Duration::from_secs(5), session.install_firewall())
+                .await.expect("nftables setup timed out").expect("nftables rules rejected");
+            let rules = session.firewall_command().arg(operator_file(Path::new("/usr/sbin/nft")).unwrap())
+                .args(["-j", "list", "table", "inet", "runner_filter"]).output().await.unwrap();
+            assert!(rules.status.success(), "installed table not found");
+            let json: serde_json::Value = serde_json::from_slice(&rules.stdout).unwrap();
+            let entries = json["nftables"].as_array().unwrap();
+            for name in ["output", "input", "forward"] {
+                let chain = entries.iter().filter_map(|e| e.get("chain"))
+                    .find(|c| c["name"] == name).expect("missing base chain");
+                assert_eq!(chain["policy"], "drop");
+                assert_eq!(chain["hook"], name);
+                let count = entries.iter().filter_map(|e| e.get("rule"))
+                    .filter(|r| r["chain"] == name).count();
+                let expected = match name {
+                    "input" => 1,
+                    "output" if session.policy != (Policy::Offline {}) => 1,
+                    _ => 0,
+                };
+                assert_eq!(count, expected);
+            }
+            let pid = session._keeper.0.id().unwrap();
+            drop(session);
+            assert_reaped([pid, pid]).await;
+        }
+    }
 
     #[test]
     fn policy_is_strict_and_offline_has_no_proxy() {
