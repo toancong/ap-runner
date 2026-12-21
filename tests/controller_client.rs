@@ -9,7 +9,7 @@ async fn unsupported_controller_never_persists_a_registration() {
         .enroll(
             &store,
             "alpha",
-            "http://127.0.0.1:1/runner/v1/",
+            "http://192.0.2.1:1/runner/v1/",
             "safe-fixture-token",
         )
         .await
