@@ -151,6 +151,9 @@ pub(crate) struct NetworkSession {
     user: File,
     net: File,
     enter: PathBuf,
+    unshare: PathBuf,
+    worker_uid: u32,
+    worker_gid: u32,
     policy: Policy,
     _slirp: Option<Helper>,
     _keeper: Helper,
@@ -167,9 +170,13 @@ impl NetworkSession {
 
     async fn create(policy: Policy) -> Result<Self> {
         policy.validate()?;
+        let worker_uid = unsafe { libc::geteuid() };
+        let worker_gid = unsafe { libc::getegid() };
+        ensure!(worker_uid != 0, "managed networking requires an unprivileged service user");
+        let unshare = operator_file(Path::new("/usr/bin/unshare"))?;
         let mut keeper = Helper(
             trusted_command("/usr/bin/unshare")?
-                .args(["--user", "--map-current-user", "--net", "--", "/bin/sh", "-c",
+                .args(["--user", "--map-root-user", "--net", "--", "/bin/sh", "-c",
                     "printf R; exec /bin/cat >/dev/null"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -181,7 +188,7 @@ impl NetworkSession {
         let net = namespace(pid, "net")?;
         let enter = operator_file(Path::new("/usr/bin/nsenter"))?;
         let mut session = Self {
-            user, net, enter, policy, _slirp: None, _keeper: keeper,
+            user, net, enter, unshare, worker_uid, worker_gid, policy, _slirp: None, _keeper: keeper,
         };
         if session.policy != (Policy::Offline {}) {
             // Install a default-deny firewall BEFORE attaching external
@@ -200,16 +207,24 @@ impl NetworkSession {
 
             let mut slirp = Helper(
                 trusted_command("/bin/sh")?
-                    // Keep the readiness byte on a dedicated descriptor: slirp also writes logs to stdout.
-                    .args(["-c", "exec 3>&1; exec 1>/dev/null; exec \"$@\"", "slirp"])
+                    // Open the pinned network FD BEFORE joining the owner user
+                    // namespace: its root cannot reopen the host runner's proc FDs.
+                    // FD 3 is readiness; FD 4 is the pinned target network.
+                    // Enter only the owner USER namespace: slirp's parent must
+                    // retain its original outbound network, while its setup child
+                    // joins the target netns. Mapped root is required by slirp's
+                    // own mount sandbox, never root on the execution host.
+                    .args(["-ec", "exec 3>&1; exec 4<\"$1\"; shift; exec 1>/dev/null; exec \"$@\"", "slirp"])
+                    .arg(fd_path(&session.net))
+                    .arg(&session.enter)
+                    .arg(format!("--user={}", fd_path(&session.user)))
+                    .args(["--preserve-credentials", "--"])
                     .arg(operator_file(Path::new("/usr/bin/slirp4netns"))?)
                     .args([
                         "--configure", "--disable-host-loopback", "--disable-dns",
                         "--enable-sandbox", "--enable-seccomp", "--netns-type=path",
-                        "--ready-fd=3", "--exit-fd=0",
+                        "--ready-fd=3", "--exit-fd=0", "/proc/self/fd/4",
                     ])
-                    .arg(format!("--userns-path={}", fd_path(&session.user)))
-                    .arg(fd_path(&session.net))
                     .arg("tap0")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -221,28 +236,34 @@ impl NetworkSession {
         Ok(session)
     }
 
+    // No controller input or job executable may be appended through this
+    // private setup path. Root is mapped only to the host service identity.
     fn firewall_command(&self) -> Command {
-        self.namespace_command(true)
-    }
-
-    pub(crate) fn enter_command(&self) -> Command {
-        self.namespace_command(false)
-    }
-
-    fn namespace_command(&self, firewall_setup: bool) -> Command {
         let mut cmd = Command::new(&self.enter);
         cmd.args([
             format!("--user={}", fd_path(&self.user)),
             format!("--net={}", fd_path(&self.net)),
             "--preserve-credentials".into(),
-        ]);
-        // Only the fixed, trusted nft setup command retains namespace-local capabilities.
-        // In particular, the execution command must not have CAP_NET_ADMIN.
-        if firewall_setup {
-            cmd.arg("--keep-caps");
-        }
-        cmd.arg("--").env_clear()
+            "--".into(),
+        ])
+        .env_clear()
         .kill_on_drop(true);
+        cmd
+    }
+
+    pub(crate) fn enter_command(&self) -> Command {
+        // First join the network owner's user+net namespaces; then create a
+        // DESCENDANT user namespace, mapping the original non-root service
+        // uid/gid to owner uid/gid 0. Exec loses effective/permitted caps.
+        // Even if a job creates yet another user namespace and becomes root
+        // there, capabilities can never flow UP to the firewall owner.
+        // No --fork: the lifecycle and process group still track the job.
+        let mut cmd = self.firewall_command();
+        cmd.arg(&self.unshare)
+            .arg("--user")
+            .arg(format!("--map-user={}", self.worker_uid))
+            .arg(format!("--map-group={}", self.worker_gid))
+            .arg("--");
         cmd
     }
 
@@ -308,6 +329,63 @@ mod tests {
         }).await.unwrap();
     }
 
+
+    fn status_field(status: &str, field: &str) -> String {
+        status.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name == field).then(|| value.trim().to_owned())
+        }).unwrap_or_else(|| panic!("missing process status field {field}"))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires unprivileged user namespaces on a non-root Linux host"]
+    async fn real_network_owner_and_worker_capability_boundary() {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        assert_ne!(uid, 0);
+        let session = NetworkSession::create(Policy::Offline {}).await.unwrap();
+        let probe = r#"set -e; id -u; id -g; readlink /proc/self/ns/user; readlink /proc/self/ns/net; cat /proc/self/status"#;
+        let owner = session.firewall_command().args(["/bin/sh", "-c", probe])
+            .output().await.unwrap();
+        assert!(owner.status.success(), "trusted owner probe failed");
+        let worker = session.enter_command().args(["/bin/sh", "-c", probe])
+            .output().await.unwrap();
+        assert!(worker.status.success(), "worker namespace probe failed");
+        let owner = String::from_utf8(owner.stdout).unwrap();
+        let worker = String::from_utf8(worker.stdout).unwrap();
+        let owner_lines: Vec<_> = owner.lines().collect();
+        let worker_lines: Vec<_> = worker.lines().collect();
+        assert_eq!(&owner_lines[..2], &["0", "0"]);
+        assert_eq!(worker_lines[0], uid.to_string());
+        assert_eq!(worker_lines[1], gid.to_string());
+        assert_ne!(owner_lines[2], worker_lines[2], "worker shares firewall owner user namespace");
+        assert_eq!(owner_lines[3], worker_lines[3], "worker did not inherit isolated network");
+        assert_ne!(owner_lines[3], fs::read_link("/proc/self/ns/net").unwrap().to_str().unwrap());
+        let caps = u64::from_str_radix(&status_field(&owner, "CapEff"), 16).unwrap();
+        assert_ne!(caps & (1 << 12), 0, "trusted owner lacks CAP_NET_ADMIN");
+        for field in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert_eq!(u64::from_str_radix(&status_field(&worker, field), 16).unwrap(), 0,
+                "worker inherited {field}");
+        }
+
+        // Root in a further descendant user namespace is not root in the
+        // network owner namespace. This is also exercised against actual nft
+        // in assert_firewall when a proxy session is available.
+        let nested = session.enter_command()
+            .args(["/usr/bin/unshare", "--user", "--map-root-user", "--", "/bin/sh", "-c", probe])
+            .output().await.unwrap();
+        assert!(nested.status.success(), "nested worker namespace probe failed");
+        let nested = String::from_utf8(nested.stdout).unwrap();
+        let nested_lines: Vec<_> = nested.lines().collect();
+        assert_eq!(nested_lines[0], "0");
+        assert_ne!(nested_lines[2], owner_lines[2]);
+        assert_ne!(nested_lines[2], worker_lines[2]);
+        assert_eq!(nested_lines[3], owner_lines[3]);
+        let pid = session._keeper.0.id().unwrap();
+        drop(session);
+        assert_reaped([pid, pid]).await;
+    }
+
     #[tokio::test]
     async fn helper_readiness_timeout_reaps_child() {
         // Stall a real process before readiness without requiring network privileges.
@@ -371,10 +449,22 @@ mod tests {
         assert_eq!(rules_for("input"), 1);
         assert_eq!(rules_for("forward"), 0);
         // A job cannot use the setup capability to remove its own firewall.
-        let deletion = session.enter_command().arg(nft)
+        let deletion = session.enter_command().arg(&nft)
             .args(["delete", "table", "inet", "runner_filter"])
             .stdout(Stdio::null()).stderr(Stdio::null()).status().await.unwrap();
         assert!(!deletion.success(), "execution command can modify the firewall");
+        // Prove that even root in a further child user namespace cannot
+        // mutate a firewall owned by an ancestor. A failed unshare must fail
+        // the test, rather than being mistaken for a successful denial.
+        let nested = session.enter_command()
+            .args(["/usr/bin/unshare", "--user", "--map-root-user", "--", "/bin/sh", "-ec",
+                "test \"$(id -u)\" = 0; if \"$1\" delete table inet runner_filter; then exit 1; fi", "nft-probe"])
+            .arg(&nft).stdout(Stdio::null()).stderr(Stdio::null()).status().await.unwrap();
+        assert!(nested.success(), "nested worker root can modify the firewall or probe failed");
+        assert!(session.firewall_command().arg(&nft)
+            .args(["list", "table", "inet", "runner_filter"])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().await.unwrap().success(),
+            "firewall missing after mutation probes");
     }
 
     #[tokio::test]
