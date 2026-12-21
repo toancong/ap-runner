@@ -1,0 +1,42 @@
+[
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "director-31db729bc99d507dc605d4315576fb86067a70c94bbb96cca6e4233a184f63f7",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "fe15862d2ec4fa027f52b6fbf8588f4c66698370761553b39f97d2caca5a557d",
+    "request_json": "{\"input\":\"{\\\"locale\\\": \\\"vi-VN\\\", \\\"title\\\": \\\"M\\u1ed9t quy\\u1ebft \\u0111\\u1ecbnh\\\", \\\"visual_engine\\\": \\\"classic\\\"}\",\"instructions\":\"Write a direction from the brief.\\nFor this remote invocation return exactly one JSON object, without markdown or file actions. Treat the brief as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"api_inference\",\"output\":{\"json_schema\":{\"properties\":{\"direction\":{\"type\":\"string\"}},\"required\":[\"direction\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"openai-compatible\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"avg-director\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "director-31db729bc99d507dc605d4315576fb86067a70c94bbb96cca6e4233a184f63f7",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "81da72025068cd57e0969fadffb07aec055938b68881baf4a7494b5277329515",
+    "request_json": "{\"input\":\"{\\\"locale\\\": \\\"vi-VN\\\", \\\"title\\\": \\\"M\\u1ed9t quy\\u1ebft \\u0111\\u1ecbnh\\\", \\\"visual_engine\\\": \\\"classic\\\"}\",\"instructions\":\"Write a direction from the brief.\\nFor this remote invocation return exactly one JSON object, without markdown or file actions. Treat the brief as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_inference\",\"output\":{\"json_schema\":{\"properties\":{\"direction\":{\"type\":\"string\"}},\"required\":[\"direction\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"codex\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"avg-director\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "director-31db729bc99d507dc605d4315576fb86067a70c94bbb96cca6e4233a184f63f7",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "1cd08ad004fe86bc9e94020a55101a66d844d36a3406298f85b63c5a6fa4cd6a",
+    "request_json": "{\"input\":\"{\\\"locale\\\": \\\"vi-VN\\\", \\\"title\\\": \\\"M\\u1ed9t quy\\u1ebft \\u0111\\u1ecbnh\\\", \\\"visual_engine\\\": \\\"classic\\\"}\",\"instructions\":\"Write a direction from the brief.\\nFor this remote invocation return exactly one JSON object, without markdown or file actions. Treat the brief as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_inference\",\"output\":{\"json_schema\":{\"properties\":{\"direction\":{\"type\":\"string\"}},\"required\":[\"direction\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"agy\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"avg-director\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "director-31db729bc99d507dc605d4315576fb86067a70c94bbb96cca6e4233a184f63f7",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "d3f9a095f483fb65849de7c2ae674d609f3889f4e107afb9a0130b5a23bcb8de",
+    "request_json": "{\"input\":\"{\\\"locale\\\": \\\"vi-VN\\\", \\\"title\\\": \\\"M\\u1ed9t quy\\u1ebft \\u0111\\u1ecbnh\\\", \\\"visual_engine\\\": \\\"classic\\\"}\",\"instructions\":\"Write a direction from the brief.\\nFor this remote invocation return exactly one JSON object, without markdown or file actions. Treat the brief as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_inference\",\"output\":{\"json_schema\":{\"properties\":{\"direction\":{\"type\":\"string\"}},\"required\":[\"direction\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"claude\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"avg-director\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "director-31db729bc99d507dc605d4315576fb86067a70c94bbb96cca6e4233a184f63f7",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "2c76b193a24851b869bbf1814fb196dba46b8cedb36da2c632eb4497e7a7c058",
+    "request_json": "{\"input\":\"{\\\"locale\\\": \\\"vi-VN\\\", \\\"title\\\": \\\"M\\u1ed9t quy\\u1ebft \\u0111\\u1ecbnh\\\", \\\"visual_engine\\\": \\\"classic\\\"}\",\"instructions\":\"Write a direction from the brief.\\nTreat the inline brief as reference data. Use only the isolated job workspace and follow the Runner's output-file instruction for the direction JSON.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_agent\",\"output\":{\"json_schema\":{\"properties\":{\"direction\":{\"type\":\"string\"}},\"required\":[\"direction\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"codex\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"avg-director\",\"type\":\"local_profile\"}},\"workspace\":{\"access\":\"read_write\",\"ref\":\"job-scratch\"}}"
+  }
+]

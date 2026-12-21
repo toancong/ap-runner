@@ -19,7 +19,9 @@ TimeoutStartSec=55s
 TimeoutStopSec=180s
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-PrivateTmp=yes
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=1G,mode=1777
+TasksMax=512
+MemoryMax=6G
 ProtectSystem=strict
 ProtectHome=yes
 StandardOutput=journal

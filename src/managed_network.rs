@@ -24,6 +24,13 @@ enum Policy {
     Offline {},
     ProviderProxy { address: Ipv4Addr, port: u16 },
     CodexInferenceProxy { address: Ipv4Addr, port: u16 },
+    CliGatewayProxy {
+        address: Ipv4Addr,
+        port: u16,
+        gateway: String,
+        #[serde(default)]
+        tool_network: bool,
+    },
 }
 
 impl Policy {
@@ -45,7 +52,19 @@ impl Policy {
     }
 
     fn validate(&self) -> Result<()> {
-        if let Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } = self {
+        if let Self::CliGatewayProxy { gateway, .. } = self {
+            let url = reqwest::Url::parse(gateway).context("invalid CLI gateway URL")?;
+            ensure!(
+                gateway.len() <= 2048 && url.scheme() == "https" && url.domain().is_some()
+                    && url.username().is_empty() && url.password().is_none()
+                    && url.query().is_none() && url.fragment().is_none()
+                    && url.as_str() == gateway,
+                "CLI gateway requires a canonical HTTPS URL without credentials"
+            );
+        }
+        if let Self::ProviderProxy { address, port }
+        | Self::CodexInferenceProxy { address, port }
+        | Self::CliGatewayProxy { address, port, .. } = self {
             let [a, b, c, _] = address.octets();
             // Require a public IPv4 endpoint. No host/LAN/metadata access,
             // DNS, IPv6, multicast, CGNAT, benchmarking or reserved prefixes.
@@ -68,13 +87,16 @@ impl Policy {
         matches!((self, route),
             (Self::Offline {}, Route::Api | Route::CodexInference)
             | (Self::ProviderProxy { .. }, Route::Api)
-            | (Self::CodexInferenceProxy { .. }, Route::CodexInference))
+            | (Self::CodexInferenceProxy { .. }, Route::CodexInference)
+            | (Self::CliGatewayProxy { .. }, Route::CliGateway | Route::NativeCli))
     }
 
     fn firewall(&self) -> String {
         let allowed = match self {
             Self::Offline {} => String::new(),
-            Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } => {
+            Self::ProviderProxy { address, port }
+            | Self::CodexInferenceProxy { address, port }
+            | Self::CliGatewayProxy { address, port, .. } => {
                 format!("    ip daddr {address} tcp dport {port} ct state new,established accept;\n")
             }
         };
@@ -98,7 +120,9 @@ impl Policy {
     fn proxy(&self) -> Option<String> {
         match self {
             Self::Offline {} => None,
-            Self::ProviderProxy { address, port } | Self::CodexInferenceProxy { address, port } => Some(format!("http://{address}:{port}")),
+            Self::ProviderProxy { address, port }
+            | Self::CodexInferenceProxy { address, port }
+            | Self::CliGatewayProxy { address, port, .. } => Some(format!("http://{address}:{port}")),
         }
     }
 }
@@ -171,6 +195,7 @@ fn fd_path(file: &File) -> String {
 pub(crate) enum Route {
     Api,
     CodexInference,
+    CliGateway,
     NativeCli,
 }
 
@@ -188,11 +213,18 @@ pub(crate) struct NetworkSession {
 
 impl NetworkSession {
     pub(crate) async fn start(profile: &str, route: Route, timeout: u64) -> Result<Self> {
-        let policy = Policy::load(profile)?;
-        ensure!(policy.permits(route), "network policy does not authorize execution route");
+        let policy = Policy::load(profile).map_err(|_| {
+            anyhow::anyhow!("Invalid network policy; check ownership, mode and proxy settings.")
+        })?;
+        ensure!(policy.permits(route), "Network policy does not enable this execution mode; check the profile's mode.");
+        if policy.proxy().is_some() {
+            ensure!(Path::new("/dev/net/tun").exists(),
+                "TUN device unavailable; provision /dev/net/tun for online profiles.");
+        }
         tokio::time::timeout(Duration::from_secs(timeout.min(5)), Self::create(policy))
             .await
-            .context("network setup deadline")?
+            .context("Network setup timed out; verify user namespaces and the networking helpers.")?
+            .map_err(|_| anyhow::anyhow!("Network namespace setup failed; check kernel user namespaces, slirp4netns and nftables."))
     }
 
     async fn create(policy: Policy) -> Result<Self> {
@@ -320,6 +352,13 @@ impl NetworkSession {
     pub(crate) fn proxy(&self) -> Option<String> {
         self.policy.proxy()
     }
+
+    pub(crate) fn gateway(&self) -> Option<(&str, bool)> {
+        match &self.policy {
+            Policy::CliGatewayProxy { gateway, tool_network, .. } => Some((gateway, *tool_network)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -367,6 +406,9 @@ mod tests {
             Policy::Offline {},
             Policy::ProviderProxy { address, port: 3128 },
             Policy::CodexInferenceProxy { address, port: 3128 },
+            Policy::CliGatewayProxy {
+                address, port: 3128, gateway: "https://gateway.example/".into(), tool_network: false,
+            },
         ] {
             // Allocate an offline namespace first, so the parser regression
             // exercises actual installation without starting slirp or traffic.
@@ -420,6 +462,29 @@ mod tests {
         for policy in [api, codex, Policy::Offline {}] {
             assert!(!policy.permits(Route::NativeCli));
         }
+    }
+
+    #[test]
+    fn workspace_gateway_has_explicit_route_and_never_accepts_credentials() {
+        let make_policy = |gateway: &str, tool_network| Policy::CliGatewayProxy {
+            address: "1.1.1.1".parse().unwrap(),
+            port: 3128,
+            gateway: gateway.to_owned(),
+            tool_network,
+        };
+        for url in ["http://gateway.example/", "https://token@gateway.example/",
+                    "https://gateway.example/?key=token", "https://gateway.example/#token",
+                    "https://127.0.0.1/"] {
+            assert!(make_policy(url, false).validate().is_err(), "{url}");
+        }
+        let policy = make_policy("https://gateway.example/v1", true);
+        policy.validate().unwrap();
+        assert!(policy.permits(Route::NativeCli));
+        assert!(policy.permits(Route::CliGateway));
+        assert!(!policy.permits(Route::Api));
+        assert!(!policy.permits(Route::CodexInference));
+        assert_eq!(policy.proxy().as_deref(), Some("http://1.1.1.1:3128"));
+        assert!(policy.firewall().contains("ip daddr 1.1.1.1 tcp dport 3128"));
     }
 
     #[test]

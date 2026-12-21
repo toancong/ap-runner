@@ -24,6 +24,8 @@ RUNTIME = Path('/opt/ap-runner/managed-runtime')
 NSJAIL = Path('/usr/bin/nsjail')
 OFFLINE = b'{"mode":"offline"}\n'
 USERS = ('ap-runner', 'ap-runner-cli')
+RUNTIME_PACKAGES = ('ca-certificates', 'curl', 'git', 'nodejs', 'npm', 'python3', 'python3-venv',
+                    'bubblewrap', 'socat')
 PREREQUISITES = ('ca-certificates', 'curl', 'debootstrap', 'nodejs', 'npm', 'nftables', 'slirp4netns', 'util-linux')
 BUILD_USER = 'ap-runner-build'
 BUILD_PACKAGES = ('bison', 'flex', 'g++', 'libnl-route-3-dev', 'libprotobuf-dev',
@@ -66,12 +68,18 @@ def distro(data, arch):
     raise ValueError('automatic setup supports Ubuntu 24.04 and Debian 12/13 on x86_64 or aarch64')
 
 
-def bootstrap_command(distribution, target):
+def package_name(value):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]{0,63}', value):
+        raise argparse.ArgumentTypeError('use a distro package name')
+    return value
+
+
+def bootstrap_command(distribution, target, packages=()):
     return ('/usr/bin/unshare', '--mount', '--propagation', 'private', '--',
             '/usr/sbin/debootstrap', '--variant=minbase', '--force-check-gpg',
             f'--keyring=/usr/share/keyrings/{distribution.keyring}.gpg',
             '--components=' + ('main,universe' if distribution.keyring.startswith('ubuntu-') else 'main'),
-            '--include=ca-certificates,curl,git,nodejs,npm,python3,python3-venv',
+            '--include=' + ','.join(dict.fromkeys((*RUNTIME_PACKAGES, *packages))),
             distribution.codename, str(target), distribution.mirror)
 
 
@@ -214,17 +222,20 @@ uidmap {{ inside_id: "{uid}" outside_id: "{uid}" count: 1 }}
 gidmap {{ inside_id: "{gid}" outside_id: "{gid}" count: 1 }}
 mount {{ src: "{RUNTIME / 'rootfs'}" dst: "/" is_bind: true rw: false nosuid: true nodev: true }}
 mount {{ dst: "/tmp" fstype: "tmpfs" options: "size=134217728,mode=1777" rw: true nosuid: true nodev: true }}
+mount {{ dst: "/runner-home" fstype: "tmpfs" options: "size=134217728,mode=1777" rw: true nosuid: true nodev: true }}
+mount {{ src: "/dev/null" dst: "/dev/null" is_bind: true rw: true nosuid: true }}
+mount {{ src: "/dev/urandom" dst: "/dev/urandom" is_bind: true rw: false nosuid: true }}
 '''.encode()
 
 
-def rootfs(distribution, create=False):
+def rootfs(distribution, create=False, packages=()):
     root = RUNTIME / 'rootfs'
     # Stage under the trusted parent, never mount or copy the real host root.
     if create and not os.path.lexists(root):
         with tempfile.TemporaryDirectory(prefix='bootstrap-', dir=RUNTIME) as work:
             staged = Path(work) / 'rootfs'
-            run(bootstrap_command(distribution, staged))
-            for entry in ('workspace', 'runner-input', 'runner-output'):
+            run(bootstrap_command(distribution, staged, packages))
+            for entry in ('workspace', 'runner-home', 'runner-input', 'runner-output'):
                 (staged / entry).mkdir(mode=0o755)
             # The Runner mounts its executable as a file, not a directory.
             install_new(staged / 'runner-bin', b'', 0o644)
@@ -243,9 +254,24 @@ def rootfs(distribution, create=False):
         raise ValueError('managed root filesystem does not match the installed distribution')
     for entry in ('workspace', 'runner-input', 'runner-output'):
         trusted_dir(root / entry)
+    # Earlier managed images predate the ephemeral CLI home mountpoint.
+    trusted_dir(root / 'runner-home', create=create)
     trusted_file(root / 'runner-bin')
     trusted_file(root / 'usr/bin/true', executable=True)
     trusted_file(root / 'etc/ssl/certs/ca-certificates.crt')
+    if packages:
+        status_path = root / 'var/lib/dpkg/status'
+        trusted_file(status_path)
+        installed_packages = {
+            stanza.splitlines()[0].removeprefix('Package: ')
+            for stanza in status_path.read_text().split('\n\n')
+            if stanza.startswith('Package: ') and 'Status: install ok installed' in stanza.splitlines()
+        }
+        missing = sorted(set(packages) - installed_packages)
+        if missing:
+            raise ValueError(f'Existing managed image needs these packages: {", ".join(missing)}. '
+                             'Provision them in a new managed image before changing the jail policy.')
+
 
 
 def paths(profile):
@@ -274,7 +300,7 @@ def inspect(profile):
                 healthy = False
         else:
             print(f'OK {label}')
-    print('Filesystem checks only. Run a managed job under the service user to verify the kernel boundary.')
+    print('Run ap-runner doctor under the service user to verify the kernel boundary.')
     return 0 if healthy else 1
 
 
@@ -368,7 +394,7 @@ def ensure_nsjail(distribution, candidate, digest, build):
         raise ValueError('installed NsJail does not match the expected digest')
 
 
-def apply(profile, source, digest, build=False):
+def apply(profile, source, digest, build=True, packages=()):
     if os.geteuid() != 0:
         raise ValueError('apply must run as root; use plan or check without root')
     distribution = distro(Path('/etc/os-release').read_text(), platform.machine())
@@ -389,7 +415,7 @@ def apply(profile, source, digest, build=False):
             trusted_dir(directory, create=True)
         ensure_nsjail(distribution, candidate, digest, build)
         user, _ = (account(name, create=True) for name in USERS)
-        rootfs(distribution, create=True)
+        rootfs(distribution, create=True, packages=packages)
         # A second invocation must not reset an approved online policy or jail.
         install_new(network, OFFLINE, 0o644)
         install_new(jail, jail_policy(user.pw_uid, user.pw_gid), 0o644)
@@ -402,24 +428,29 @@ def main(argv=None):
     parser.add_argument('--profile', default='default')
     parser.add_argument('--nsjail-binary', type=Path)
     parser.add_argument('--nsjail-sha256')
-    parser.add_argument('--build-nsjail', action='store_true', help='build pinned official NsJail sources if the binary is absent')
+    parser.add_argument('--build-nsjail', action='store_true', help='build pinned NsJail if absent (the default)')
+    parser.add_argument('--runtime-package', action='append', type=package_name, default=[],
+                        help='add a signed distro package to the initial jail image (repeatable)')
     args = parser.parse_args(argv)
     try:
         if args.build_nsjail and (args.nsjail_binary is not None or args.nsjail_sha256 is not None):
             raise ValueError('choose --build-nsjail or the pinned binary options, not both')
         if args.build_nsjail and args.action != 'apply':
             raise ValueError('--build-nsjail only applies to apply')
+        if args.runtime_package and args.action == 'check':
+            raise ValueError('--runtime-package applies to plan or apply')
         jail, network = paths(args.profile)
         if args.action == 'plan':
             print(f'Provision distro packages, dedicated accounts ({", ".join(USERS)}), '
                   f'NsJail at {NSJAIL}, and a signed distro runtime in {RUNTIME}.')
-            print('If NsJail is absent: add --build-nsjail or supply an administrator-pinned binary.')
+            print('Build pinned official NsJail if needed, or supply a reviewed binary with its digest.')
+            print('Runtime packages: ' + ', '.join(dict.fromkeys((*RUNTIME_PACKAGES, *args.runtime_package))))
             print(f'Create {jail} and an offline {network} only when absent.')
             print('Does not enable the Runner service, log in accounts, change kernel restrictions, or allow job Internet access.')
             return 0
         if args.action == 'check':
             return inspect(args.profile)
-        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256, args.build_nsjail)
+        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'managed setup: {error}', file=sys.stderr)
         return 1

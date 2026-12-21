@@ -91,10 +91,10 @@ pub(crate) struct Invocation<'a> {
     transport: Transport,
 }
 
-fn configure_jail_env(jail: &mut ManagedJail, profile: &Profile) -> Result<()> {
-    let home = profile.home.to_str().context("invalid jail home")?;
+fn configure_jail_env(jail: &mut ManagedJail, home: &Path) -> Result<()> {
+    let home_text = home.to_str().context("invalid jail home")?;
     jail.set_env("PATH", "/usr/bin:/bin")?;
-    jail.set_env("HOME", home)?;
+    jail.set_env("HOME", home_text)?;
     for (key, suffix) in [
         ("CODEX_HOME", ".codex"),
         ("CLAUDE_CONFIG_DIR", ".claude"),
@@ -102,7 +102,7 @@ fn configure_jail_env(jail: &mut ManagedJail, profile: &Profile) -> Result<()> {
         ("XDG_DATA_HOME", ".local/share"),
         ("XDG_CACHE_HOME", ".cache"),
     ] {
-        let p = profile.home.join(suffix);
+        let p = home.join(suffix);
         jail.set_env(key, p.to_str().context("invalid jail config path")?)?;
     }
     jail.set_env("LANG", "C.UTF-8")?;
@@ -118,7 +118,18 @@ impl<'a> Invocation<'a> {
         job: &Job,
     ) -> Result<Self> {
         jail.bind_rw(scratch, WORKSPACE)?;
-        configure_jail_env(&mut jail, profile)?;
+        if let Some((gateway, _)) = jail.gateway() {
+            let gateway = gateway.to_owned();
+            configure_jail_env(&mut jail, Path::new("/runner-home"))?;
+            jail.set_env("DISABLE_AUTOUPDATER", "1")?;
+            if profile.driver == "claude" {
+                jail.set_env("ANTHROPIC_BASE_URL", &gateway)?;
+                // Fixed client-side marker. The operator gateway owns upstream authentication.
+                jail.set_env("ANTHROPIC_API_KEY", "ap-runner-gateway")?;
+            }
+        } else {
+            configure_jail_env(&mut jail, &profile.home)?;
+        }
         if profile.driver == "claude" {
             jail.set_env(
                 "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
@@ -138,8 +149,8 @@ impl<'a> Invocation<'a> {
             Transport::Managed(jail) => jail.command(&self.profile.executable),
             #[cfg(test)]
             Transport::Fixture => {
-                let mut cmd = Command::new(&self.profile.executable);
-                cmd.env_clear()
+                let mut cmd = Command::new("/usr/bin/python3");
+                cmd.arg(&self.profile.executable).env_clear()
                     .env("PATH", "/usr/bin:/bin")
                     .env("HOME", &self.profile.home)
                     .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "128")
@@ -253,6 +264,10 @@ pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
         std::str::from_utf8(&version)?.trim() == p.profile.version.trim(),
         "CLI version not approved"
     );
+    // Gateway authentication is verified by the actual provider request.
+    if matches!(&p.transport, Transport::Managed(jail) if jail.gateway().is_some()) {
+        return Ok(());
+    }
     let ok = match p.profile.driver.as_str() {
         "claude" => {
             let data = decode(&p.capture(&["auth", "status", "--json"], b"").await?)?;
@@ -339,14 +354,14 @@ pub(crate) async fn codex_auth(root: &Path, name: &str, action: &str) -> Result<
     let profile = load_profile(&state, name, "codex")
         .map_err(|_| anyhow::anyhow!("Configure an approved local Codex profile first."))?;
     ensure!(codex::approved_credential_profile(&profile), "Codex profile is not approved for managed authentication.");
-    let scratch = tempfile::Builder::new().prefix("runner-cli-auth-").tempdir_in("/tmp")
+    let scratch = managed_jail::private_scratch("runner-cli-auth-")
         .map_err(|_| anyhow::anyhow!("Private scratch space is unavailable."))?;
     let mut jail = managed_jail::prepare(name, TIMEOUT, WORKSPACE,
         crate::managed_network::Route::CodexInference).await
         .map_err(|_| anyhow::anyhow!("Invalid Codex jail profile."))?
         .context("Codex jail unavailable; run doctor with the same profile and cli_inference mode.")?;
     jail.bind_rw(scratch.path(), WORKSPACE)
-        .and_then(|()| configure_jail_env(&mut jail, &profile))
+        .and_then(|()| configure_jail_env(&mut jail, &profile.home))
         .map_err(|_| anyhow::anyhow!("Cannot prepare the managed Codex environment."))?;
     let invocation = Invocation { profile: &profile, scratch: scratch.path(), transport: Transport::Managed(jail) };
     let version = tokio::time::timeout(Duration::from_secs(10), invocation.capture(&["--version"], b"")).await;
@@ -373,27 +388,26 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
 }
 
 async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
-    // Other subscription drivers and native workspace routes remain closed:
-    // their model-driven file/tool paths have not passed credential isolation.
-    if driver != "codex" {
-        return Ok(missing_managed());
-    }
+    use crate::managed_network::Route;
+    // AGY requires an independently reviewed credential path inside the jail.
+    let route = match driver {
+        "codex" => Route::CodexInference,
+        "claude" => Route::CliGateway,
+        _ => return Ok(missing_managed()),
+    };
     let state = State::open(root)?;
-    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE,
-        crate::managed_network::Route::CodexInference).await? else {
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE, route).await? else {
         return Ok(missing_managed());
     };
     let profile = load_profile(&state, &job.provider, driver)?;
-    if !codex::approved_credential_profile(&profile) {
+    if driver == "codex" && !codex::approved_credential_profile(&profile) {
         return Ok(missing_managed());
     }
-    // Serialize subscription access in this service state; Codex owns login
-    // persistence and refresh. Never copy or extract its authentication file.
-    let _subscription = state.lock("cli-subscription")?;
-    let scratch = tempfile::Builder::new()
-        .prefix("runner-cli-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")?;
+    // Codex owns its subscription login and refresh.
+    let _subscription = (driver == "codex")
+        .then(|| state.lock("cli-subscription"))
+        .transpose()?;
+    let scratch = managed_jail::private_scratch("runner-cli-")?;
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
     execute_with(&invocation, job, driver, schema).await
 }

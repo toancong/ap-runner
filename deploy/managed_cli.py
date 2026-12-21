@@ -23,9 +23,9 @@ MAX_INSTALLER_BYTES = 1024 * 1024
 NPM_PACKAGES = {"codex": "@openai/codex", "claude": "@anthropic-ai/claude-code"}
 CODEX_MANAGED_VERSION = "0.179.0"
 VENDOR_AUTH = {
-    "codex": {"login": ["login", "--device-auth"], "logout": ["logout"]},
-    "agy": {"login": ["login", "--no-browser"], "logout": ["logout"]},
-    "claude": {"login": ["auth", "login"], "logout": ["auth", "logout"]},
+    "codex": {"login": ["login", "--device-auth"], "logout": ["logout"], "status": ["login", "status"]},
+    "agy": {"login": ["login", "--no-browser"], "logout": ["logout"], "status": ["login", "--status"]},
+    "claude": {"login": ["auth", "login"], "logout": ["auth", "logout"], "status": ["auth", "status"]},
 }
 
 
@@ -33,7 +33,7 @@ def command(provider, action, home, version, installer):
     binary = str(home / ".local/bin" / provider)
     if action == "version":
         return [binary, "--version"]
-    if action in ("login", "logout"):
+    if action in VENDOR_AUTH[provider]:
         return [binary, *VENDOR_AUTH[provider][action]]
     if provider == "agy":
         if action == "update":
@@ -155,7 +155,7 @@ def manage(args):
         directory.mkdir(mode=0o700, exist_ok=True)
         verify_private_dir(directory, uid)
     env = clean_env(home)
-    if args.provider == "agy" and args.action in ("login", "logout"):
+    if args.provider == "agy" and args.action in VENDOR_AUTH["agy"]:
         env.update(agy_bus(uid))
 
     fd = os.open(home / ".runner-cli.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_CLOEXEC, 0o600)
@@ -176,7 +176,7 @@ def manage(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("provider", choices=VENDOR_AUTH)
-    parser.add_argument("action", choices=["install", "update", "login", "logout", "version"])
+    parser.add_argument("action", choices=["install", "update", "login", "logout", "status", "version"])
     parser.add_argument("--version", help="exact npm version for Codex or Claude package")
     parser.add_argument("--installer-sha256", help="verify the official AGY Linux installer against this digest")
     args = parser.parse_args()

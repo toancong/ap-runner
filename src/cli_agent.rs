@@ -41,6 +41,16 @@ fn claude_version_supports_required_sandbox(version: &str) -> bool {
     matches!(parts.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (2, 1, 83))
 }
 
+fn codex_gateway_options(gateway: &str, tool_network: bool) -> [String; 5] {
+    [
+        r#"model_provider="runner_gateway""#.into(),
+        r#"model_providers.runner_gateway.name="Runner gateway""#.into(),
+        format!("model_providers.runner_gateway.base_url={}", json!(gateway)),
+        r#"model_providers.runner_gateway.wire_api="responses""#.into(),
+        format!("sandbox_workspace_write.network_access={tool_network}"),
+    ]
+}
+
 fn claude_settings() -> Value {
     // This is a tightening of the provider sandbox, not a replacement for it.
     // Validate an installed version and retain its strict native failure policy.
@@ -95,15 +105,16 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
     );
     let state = State::open(root)?;
     let profile = cli_inference::load_profile(&state, &job.provider, driver)?;
-    let scratch = tempfile::Builder::new()
-        .prefix("runner-agent-")
-        .tempdir_in("/tmp")?;
+    let scratch = managed_jail::private_scratch("runner-agent-")?;
     State::write(
         &scratch.path().join("request.json"),
         &json!({
             "input":job.input, "instructions":job.instructions, "output_schema":schema
         }),
     )?;
+    let (gateway, tool_network) = jail.gateway().context("missing native CLI gateway policy")?;
+    ensure!(driver == "codex" || !tool_network, "Package network access requires a Codex workspace profile");
+    let gateway = gateway.to_owned();
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
     tokio::time::timeout(Duration::from_secs(job.timeout), async {
         if !matches!(
@@ -119,7 +130,6 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
         match driver {
             "codex" => {
                 let native = async {
-                    cli_inference::codex::check_account(&invocation).await?;
                     let help = invocation.capture(&["sandbox", "--help"], b"").await?;
                     let args = codex_sandbox_probe_args(std::str::from_utf8(&help)?);
                     invocation.capture(&args, b"").await?;
@@ -133,25 +143,16 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
                         json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
                     );
                 }
-                invocation
-                    .capture(
-                        &[
-                            "--ask-for-approval",
-                            "never",
-                            "exec",
-                            "--sandbox",
-                            "workspace-write",
-                            "--skip-git-repo-check",
-                            "--ephemeral",
-                            "--model",
-                            &job.model,
-                            "-c",
-                            "sandbox_workspace_write.network_access=false",
-                            PROMPT,
-                        ],
-                        b"",
-                    )
-                    .await?;
+                let mut args = vec![
+                    "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
+                    "--skip-git-repo-check", "--ephemeral", "--model", &job.model,
+                ];
+                let codex_options = codex_gateway_options(&gateway, tool_network);
+                for option in &codex_options {
+                    args.extend(["-c", option]);
+                }
+                args.push(PROMPT);
+                invocation.capture(&args, b"").await?;
             }
             "claude" => {
                 if !claude_version_supports_required_sandbox(profile.version.trim()) {
@@ -241,6 +242,9 @@ mod tests {
 
     #[test]
     fn native_capabilities_are_pinned_without_relaxing_inner_policy() {
+        let gateway = codex_gateway_options("https://ai.example.com/v1", false);
+        assert_eq!(gateway[2], r#"model_providers.runner_gateway.base_url="https://ai.example.com/v1""#);
+        assert_eq!(gateway[4], "sandbox_workspace_write.network_access=false");
         assert!(supports("codex"));
         assert!(supports("claude"));
         assert!(!supports("agy"));

@@ -19,6 +19,11 @@ jobs:
           toolchain: '1.100.1'
           components: clippy
       - run: cargo test --locked --all-targets
+      - name: Validate execution and registration wire fixtures
+        run: |
+          python3 -m venv /tmp/ap-runner-contract-tests
+          /tmp/ap-runner-contract-tests/bin/pip install jsonschema==4.23.0
+          /tmp/ap-runner-contract-tests/bin/python -m unittest discover -s tests -p 'test_*.py'
       - run: cargo build --locked --release
       - run: cargo doc --locked --no-deps
       - run: cargo clippy --locked --all-targets

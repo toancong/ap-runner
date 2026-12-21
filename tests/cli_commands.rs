@@ -33,15 +33,16 @@ fn doctor_rejects_invalid_profile_without_echoing_input() {
 }
 
 #[test]
-fn doctor_cannot_enable_workspace_agents() {
+fn doctor_reports_missing_workspace_policy_without_starting_a_provider() {
     let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
         .env_clear()
-        .args(["doctor", "--mode", "cli_agent"])
+        .args(["doctor", "--mode", "cli_agent", "--profile", "absent-test-policy"])
         .output()
         .expect("start doctor");
     assert!(!output.status.success());
     let diagnostics = [output.stdout, output.stderr].concat();
-    assert!(String::from_utf8_lossy(&diagnostics).contains("no provider was started"));
+    let diagnostics = String::from_utf8_lossy(&diagnostics);
+    assert!(diagnostics.contains("run the host setup check") || diagnostics.contains("dedicated non-root Runner user"));
 }
 
 #[test]

@@ -297,10 +297,6 @@ async fn verified_rpc(p: &Invocation<'_>) -> Result<Rpc> {
     Ok(rpc)
 }
 
-pub(crate) async fn check_account(p: &Invocation<'_>) -> Result<()> {
-    verified_rpc(p).await.map(|_| ())
-}
-
 pub(super) async fn codex(
     p: &Invocation<'_>,
     job: &Job,

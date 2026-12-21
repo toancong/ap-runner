@@ -101,11 +101,11 @@ allowlist. Never put a shared unrestricted proxy here.
 
 ### Experimental Codex subscription inference
 
-Only Codex single-step JSON inference has an experimental credential
-boundary. Native workspace agents, Claude and Antigravity remote
-subscription execution remain closed, even offline. Offline alone does
-not protect secrets from a result returned to a controller. API jobs
-cannot use the Codex egress policy and vice versa.
+Codex single-step JSON inference has an experimental subscription
+credential boundary. Codex and Claude workspace execution use the separate
+[CLI gateway policy](managed-workspace-agent.md) with an ephemeral CLI home.
+Claude and Antigravity subscription credentials stay outside remote jobs.
+Each network policy authorizes its own execution routes.
 
 Pin `codex-cli 0.179.0`, `/usr/local/bin/codex` (or
 `/usr/bin/codex`) and `/home/provider` in the local CLI profile.
@@ -207,8 +207,8 @@ The existing API credential pipe remains the only API credential transport.
   or helper network access. Check partial startup cleanup.
 - Credential canary: API secret not present in argv, environment, files,
   logs or result. Codex credential canary, effective profile and actual provider readiness
-  require independent acceptance; native workspace and other drivers remain blocked. A successful heartbeat or namespace
-  fixture is not provider readiness.
+  require independent acceptance. Native workspace use requires a separate
+  gateway and a live test of its provider's native tools.
 
 Migration: existing managed jail profiles now default to offline. Previous
 manually configured network access will not be inherited. Enrollment,

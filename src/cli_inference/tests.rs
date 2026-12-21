@@ -16,7 +16,6 @@ async fn scenario_with_transport(
         include_str!("../../tests/fixtures/restricted_provider.py"),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let profile = Profile {
         driver: driver.into(),
         executable,

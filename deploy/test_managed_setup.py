@@ -3,6 +3,7 @@
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -39,11 +40,45 @@ class ManagedSetupTest(unittest.TestCase):
         self.assertNotIn('keep_env: true', config)
         self.assertEqual(setup.OFFLINE, b'{"mode":"offline"}\n')
 
+    def test_apply_adds_cli_home_mountpoint_to_earlier_runtime(self):
+        distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = pathlib.Path(directory)
+            image = runtime / 'rootfs'
+            image.mkdir()
+            (image / '.runner-managed-image').write_text('trixie\n')
+
+            def check_dir(path, create=False):
+                if create:
+                    path.mkdir()
+
+            with patch.object(setup, 'RUNTIME', runtime), patch.object(setup, 'trusted_file'), \
+                 patch.object(setup, 'trusted_dir', side_effect=check_dir), patch.object(setup, 'run') as run:
+                setup.rootfs(distro, create=True)
+            self.assertTrue((image / 'runner-home').is_dir())
+            run.assert_not_called()
+
     def test_plan_never_calls_mutating_functions(self):
         with patch.object(setup, 'apply') as apply, patch.object(setup, 'inspect') as inspect:
             self.assertEqual(setup.main(['plan']), 0)
         apply.assert_not_called()
         inspect.assert_not_called()
+
+    def test_apply_defaults_to_pinned_nsjail_and_passes_runtime_packages(self):
+        with patch.object(setup, 'apply', return_value=0) as apply:
+            self.assertEqual(setup.main(['apply', '--runtime-package', 'ffmpeg']), 0)
+        apply.assert_called_once_with('default', None, None, packages=['ffmpeg'])
+        self.assertIs(setup.apply.__defaults__[0], True)
+
+    def test_runtime_package_arguments_are_data_and_deduplicated(self):
+        distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
+        args = setup.bootstrap_command(distro, pathlib.Path('/tmp/rootfs'), ['ffmpeg', 'python3'])
+        included = next(arg for arg in args if arg.startswith('--include='))
+        self.assertIn('ffmpeg', included.removeprefix('--include=').split(','))
+        self.assertEqual(included.removeprefix('--include=').split(',').count('python3'), 1)
+        for invalid in ('-y', 'ffmpeg,remote', 'file:/tmp/example'):
+            with self.assertRaises(setup.argparse.ArgumentTypeError):
+                setup.package_name(invalid)
 
     def test_nonroot_application_is_rejected_before_any_changes(self):
         with patch.object(setup.os, 'geteuid', return_value=1000), patch.object(setup, 'trusted_dir') as path:

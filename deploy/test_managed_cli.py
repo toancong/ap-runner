@@ -39,6 +39,15 @@ class ManagedCliTests(TestCase):
                 self.assertEqual(cli.command(provider, "login", self.home, None, None), [binary, *login])
                 self.assertEqual(cli.command(provider, "logout", self.home, None, None), [binary, *logout])
 
+    def test_auth_status_uses_native_provider_commands(self):
+        for provider, status in [
+            ("codex", ["login", "status"]),
+            ("agy", ["login", "--status"]),
+            ("claude", ["auth", "status"]),
+        ]:
+            with self.subTest(provider=provider):
+                self.assertEqual(cli.command(provider, "status", self.home, None, None)[1:], status)
+
     def test_agy_install_explicitly_targets_dedicated_bin_directory(self):
         path = self.home / "installer"
         self.assertEqual(cli.command("agy", "install", self.home, None, path),

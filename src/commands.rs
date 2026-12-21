@@ -130,7 +130,7 @@ async fn controller_json_loop(
     Ok(())
 }
 
-/// Pin an operator-installed CLI and dedicated existing subscription profile.
+/// Pin an operator-installed CLI executable and version.
 #[command("configure-cli-provider")]
 async fn configure_cli_provider(
     #[arg(long)] state: String, #[arg(long)] profile: String, #[arg(long)] file: String,
@@ -154,24 +154,30 @@ async fn codex_auth(
     Ok(())
 }
 
-/// Check a managed sandbox profile without authenticating or contacting any provider.
+/// Check a managed sandbox profile and optionally probe its configured gateway.
 #[command("doctor")]
 async fn doctor(
     #[arg(long)] profile: Option<String>,
     #[arg(long)] mode: Option<String>,
+    #[arg(long)] online: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
     use crate::managed_network::Route;
     let route = match mode.as_deref().unwrap_or("api_inference") {
         "api_inference" => Route::Api,
         "cli_inference" => Route::CodexInference,
-        "cli_agent" => return Err(laravel::Error::msg("Managed workspace agent is not enabled; no provider was started.")),
+        "cli_gateway" => Route::CliGateway,
+        "cli_agent" => Route::NativeCli,
         _ => return Err(laravel::Error::msg("Unknown managed execution mode.")),
     };
     // The doctor function only emits fixed, local remediation messages.
-    crate::managed_jail::doctor(profile.as_deref().unwrap_or("default"), route).await
+    crate::managed_jail::doctor(profile.as_deref().unwrap_or("default"), route, online).await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    console.line("Managed NsJail launch passed; provider login, Internet reachability and native tooling were not tested.");
+    console.line("Managed NsJail launch and workspace read/write passed.");
+    if online {
+        console.line("The configured gateway answered over HTTPS through the managed proxy.");
+    }
+    console.line("Provider authentication and native tool behavior require a managed job.");
     Ok(())
 }
 
