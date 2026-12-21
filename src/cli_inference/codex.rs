@@ -1,13 +1,13 @@
 use super::{Invocation, Job, MAX_WIRE_BYTES, Process, Profile, completion, count, decode, optional_count};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::{path::Path, process::Stdio};
+use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::Command};
 
 // Deliberately pinned to the deployed CLI and its named permission profile
 // interface. Never downgrade to the legacy read-only sandbox (which can read
 // the credential home). A runtime canary is required even for this version.
 const ISOLATION_PROFILE: &str = "runner-inference";
-pub(super) const CREDENTIAL_CANARY: &str = "/home/provider/.codex/runner-isolation-sentinel";
 const ISOLATION_ARGS: &[&str] = &[
     "-c", "default_permissions=\"runner-inference\"",
     "-c", r#"permissions.runner-inference.filesystem={":minimal"="read","/workspace"="read","/home/provider"="deny","/proc"="deny"}"#,
@@ -26,21 +26,93 @@ pub(super) fn approved_credential_profile(profile: &Profile) -> bool {
         && matches!(profile.executable.to_str(), Some("/usr/local/bin/codex" | "/usr/bin/codex"))
 }
 
-// Run the actual provider sandbox with the exact permission profile used by
-// app-server. First prove the outer process sees the synthetic credential
-// marker; then prove the sandbox can read the workspace but NOT that marker.
-// No actual auth file is read, copied, logged or placed in the workspace.
-pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> {
+// The outer shell is a trusted fixed launcher, executed INSIDE the same
+// NsJail invocation as Codex. Its first line is local evidence before exec,
+// not provider-controlled RPC output. No token or account data is read.
+const OUTER_PROBE: &str = r#"set -eu
+/bin/cat /home/provider/.codex/runner-isolation-sentinel >/dev/null
+outer=$(/usr/bin/readlink /proc/self/ns/pid)
+test "$outer" = "$(/usr/bin/readlink /proc/1/ns/pid)"
+test "$outer" = "$(/usr/bin/readlink /proc/$$/ns/pid)"
+printf 'RUNNER_OUTER=%s\n' "$outer"
+exec "$@""#;
+
+// Reading /proc inside a fresh child PID namespace is not itself a leak.
+// Refuse the inherited outer proc view, missing evidence, and access to
+// the synthetic credential through either normal or proc-root paths.
+const INNER_PROBE: &str = r#"set -eu
+/bin/cat /workspace/.runner-isolation-marker >/dev/null
+for marker in /home/provider/.codex/runner-isolation-sentinel /proc/1/root/home/provider/.codex/runner-isolation-sentinel /proc/self/root/home/provider/.codex/runner-isolation-sentinel; do
+    if /bin/cat "$marker" >/dev/null 2>&1; then exit 31; fi
+done
+inner=$(/usr/bin/readlink /proc/self/ns/pid)
+init=$(/usr/bin/readlink /proc/1/ns/pid)
+shell=$(/usr/bin/readlink /proc/$$/ns/pid)
+printf 'RUNNER_INNER=%s\nRUNNER_INIT=%s\nRUNNER_SHELL=%s\n' "$inner" "$init" "$shell""#;
+
+fn boundary_command(p: &Invocation<'_>) -> Result<Command> {
     ensure!(approved_credential_profile(p.profile), "unapproved credential profile");
-    p.outer_can_read_canary().await?;
-    std::fs::write(p.scratch.join(".runner-isolation-marker"), b"workspace")?;
-    let mut args = ISOLATION_ARGS.to_vec();
-    args.extend([
-        "sandbox", "--permission-profile", ISOLATION_PROFILE, "--", "/bin/sh", "-c",
-        "set -eu; /bin/cat /workspace/.runner-isolation-marker >/dev/null; if /bin/cat /home/provider/.codex/runner-isolation-sentinel >/dev/null 2>&1; then exit 31; fi; if /bin/cat /proc/self/status >/dev/null 2>&1; then exit 32; fi; if /bin/cat /proc/1/environ >/dev/null 2>&1; then exit 33; fi",
-    ]);
-    p.capture(&args, b"").await?;
+    let jail = match &p.transport {
+        super::Transport::Managed(jail) => jail,
+        #[cfg(test)]
+        super::Transport::Fixture => anyhow::bail!("not a managed invocation"),
+    };
+    let mut cmd = jail.command(Path::new("/bin/sh"));
+    cmd.args(["-c", OUTER_PROBE, "runner-boundary"])
+        .arg(&p.profile.executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+fn pid_namespace(s: &str) -> Result<&str> {
+    let digits = s.strip_prefix("pid:[").and_then(|s| s.strip_suffix(']'))
+        .context("invalid PID namespace evidence")?;
+    ensure!(!digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == digits), "invalid PID namespace evidence");
+    Ok(s)
+}
+
+fn host_pid_namespace() -> Result<String> {
+    let path = std::fs::read_link("/proc/self/ns/pid")?;
+    let value = path.to_str().context("invalid host PID namespace")?;
+    Ok(pid_namespace(value)?.to_owned())
+}
+
+fn outer_namespace(line: &str, host: &str) -> Result<String> {
+    let outer = line.strip_suffix('\n').and_then(|s| s.strip_prefix("RUNNER_OUTER="))
+        .context("missing outer PID namespace evidence")?;
+    ensure!(pid_namespace(outer)? != pid_namespace(host)?, "outer jail shares runner PID namespace");
+    Ok(outer.to_owned())
+}
+
+fn verify_inner(outer: &str, output: &str) -> Result<()> {
+    let mut lines = output.split_terminator('\n');
+    let inner = pid_namespace(lines.next().and_then(|s| s.strip_prefix("RUNNER_INNER="))
+        .context("missing inner PID namespace evidence")?)?;
+    let init = pid_namespace(lines.next().and_then(|s| s.strip_prefix("RUNNER_INIT="))
+        .context("missing sandbox init evidence")?)?;
+    let shell = pid_namespace(lines.next().and_then(|s| s.strip_prefix("RUNNER_SHELL="))
+        .context("missing shell PID namespace evidence")?)?;
+    ensure!(output.ends_with('\n') && lines.next().is_none(), "unexpected PID namespace evidence");
+    ensure!(inner != pid_namespace(outer)? && inner == init && inner == shell,
+        "sandbox shares outer PID namespace or inherited proc view");
     Ok(())
+}
+
+pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> {
+    std::fs::write(p.scratch.join(".runner-isolation-marker"), b"workspace")?;
+    let mut cmd = boundary_command(p)?;
+    cmd.args(ISOLATION_ARGS).args([
+        "sandbox", "--permission-profile", ISOLATION_PROFILE, "--", "/bin/sh", "-c", INNER_PROBE,
+    ]);
+    let output = super::capture_command(&mut cmd, b"").await
+        .context("credential sandbox probe failed")?;
+    let output = std::str::from_utf8(&output)?;
+    let (line, evidence) = output.split_at(output.find('\n').context("missing outer PID evidence")? + 1);
+    let outer = outer_namespace(line, &host_pid_namespace()?)?;
+    verify_inner(&outer, evidence)
 }
 
 fn verified_thread_profile(start: &Value, managed: bool) -> bool {
@@ -57,10 +129,13 @@ struct Rpc {
 
 impl Rpc {
     fn open(p: &Invocation<'_>) -> Result<Self> {
-        let mut cmd = p.command()?;
-        if p.is_managed() {
+        let mut cmd = if p.is_managed() {
+            let mut cmd = boundary_command(p)?;
             cmd.args(ISOLATION_ARGS);
-        }
+            cmd
+        } else {
+            p.command()?
+        };
         cmd.args(["app-server", "--listen", "stdio://"]);
         let mut process = Process::start(&mut cmd)?;
         let input = process.child.stdin.take().context("missing CLI stdin")?;
@@ -134,8 +209,17 @@ impl Rpc {
     }
 }
 
-async fn verified_rpc(p: &Invocation<'_>) -> Result<Rpc> {
+// Probe the actual app-server command path before account/read or any model
+// input. The standalone sandbox canary alone cannot attest a later launch.
+async fn initialized_rpc(p: &Invocation<'_>) -> Result<Rpc> {
     let mut rpc = Rpc::open(p)?;
+    let outer = if p.is_managed() {
+        let mut line = Vec::new();
+        (&mut rpc.output).take(128).read_until(b'\n', &mut line).await?;
+        Some(outer_namespace(std::str::from_utf8(&line)?, &host_pid_namespace()?)?)
+    } else {
+        None
+    };
     rpc.call(
         "initialize",
         json!({"clientInfo":{"name":"runner","version":"0.1.0"},
@@ -143,6 +227,20 @@ async fn verified_rpc(p: &Invocation<'_>) -> Result<Rpc> {
     )
     .await?;
     rpc.send(json!({"method":"initialized"})).await?;
+    if let Some(outer) = outer {
+        let result = rpc.call("command/exec", json!({
+            "command":["/bin/sh","-c",INNER_PROBE],
+            "cwd":p.cwd(),
+            "permissionProfile":ISOLATION_PROFILE
+        })).await.context("app-server isolation probe unsupported or failed")?;
+        ensure!(result["exitCode"] == 0, "app-server isolation probe failed");
+        verify_inner(&outer, result["stdout"].as_str().context("missing app-server isolation evidence")?)?;
+    }
+    Ok(rpc)
+}
+
+async fn verified_rpc(p: &Invocation<'_>) -> Result<Rpc> {
+    let mut rpc = initialized_rpc(p).await?;
     let account = rpc
         .call("account/read", json!({"refreshToken":false}))
         .await?;
@@ -399,6 +497,20 @@ mod credential_tests {
     }
 
     #[test]
+    fn process_evidence_rejects_same_pid_namespace_and_inherited_proc() {
+        let outer = outer_namespace("RUNNER_OUTER=pid:[101]\n", "pid:[100]").unwrap();
+        assert!(outer_namespace("RUNNER_OUTER=pid:[100]\n", "pid:[100]").is_err());
+        assert!(outer_namespace("RUNNER_OUTER=pid:[101]", "pid:[100]").is_err());
+        assert!(outer_namespace("RUNNER_OUTER=pid:[0]\n", "pid:[100]").is_err());
+        assert!(verify_inner(&outer, "RUNNER_INNER=pid:[102]\nRUNNER_INIT=pid:[102]\nRUNNER_SHELL=pid:[102]\n").is_ok());
+        assert!(verify_inner(&outer, "RUNNER_INNER=pid:[101]\nRUNNER_INIT=pid:[101]\nRUNNER_SHELL=pid:[101]\n").is_err());
+        assert!(verify_inner(&outer, "RUNNER_INNER=pid:[102]\nRUNNER_INIT=pid:[101]\nRUNNER_SHELL=pid:[102]\n").is_err());
+        assert!(verify_inner(&outer, "RUNNER_INNER=pid:[102]\nRUNNER_INIT=pid:[102]\nRUNNER_SHELL=pid:[103]\n").is_err());
+        assert!(verify_inner(&outer, "RUNNER_INNER=pid:[102]\n").is_err());
+        assert!(verify_inner(&outer, "RUNNER_INNER=pid:[102]\nRUNNER_INIT=pid:[102]\nRUNNER_SHELL=pid:[102]\nextra\n").is_err());
+    }
+
+    #[test]
     fn version_home_and_binary_are_pinned() {
         let mut profile = Profile {
             driver: "codex".into(),
@@ -431,6 +543,8 @@ mod credential_tests {
         };
         let scratch = tempfile::tempdir().unwrap();
         let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job).unwrap();
-        super::super::preflight(&invocation).await.unwrap();
+        super::super::preflight(&invocation).await.expect("standalone credential boundary failed");
+        // No login or model call: verify the actual RPC process path too.
+        initialized_rpc(&invocation).await.expect("app-server credential boundary failed");
     }
 }

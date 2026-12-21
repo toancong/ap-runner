@@ -155,20 +155,6 @@ impl<'a> Invocation<'a> {
         matches!(&self.transport, Transport::Managed(_))
     }
 
-    async fn outer_can_read_canary(&self) -> Result<()> {
-        let jail = match &self.transport {
-            Transport::Managed(jail) => jail,
-            #[cfg(test)]
-            Transport::Fixture => anyhow::bail!("not a managed invocation"),
-        };
-        let mut cmd = jail.command(Path::new("/usr/bin/test"));
-        cmd.args(["-r", codex::CREDENTIAL_CANARY])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        capture_command(&mut cmd, b"").await?;
-        Ok(())
-    }
-
     fn cwd(&self) -> &Path {
         match &self.transport {
             Transport::Managed(_) => Path::new(WORKSPACE),

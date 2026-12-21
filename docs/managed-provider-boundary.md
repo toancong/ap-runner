@@ -118,7 +118,13 @@ so Codex can own login and refresh. Do not share that directory between
 independent runner service identities. Within a single service state
 the runner serializes subscription attempts. No token is extracted,
 copied to a workspace, forwarded in argv/env or passed to a controller.
-No unsupported internal auth-token RPC is used.
+No unsupported internal auth-token RPC is used. The documented Sign in with
+ChatGPT integration for external apps has its own OAuth authorization and
+refresh lifecycle; it is not an export mechanism for an existing CLI login.
+A broker for native agents would need a supported authorization contract,
+separate trusted credential process and isolated tools, and independent
+acceptance. Do not use a broker that returns raw subscription tokens to
+model-controlled commands. This PR does not implement a credential broker.
 
 The approved named permission profile restricts native sandbox reads to
 a minimal runtime and the workspace, explicitly denies the provider
@@ -126,11 +132,24 @@ home and /proc, disables sandbox networking, clears the subprocess
 environment inheritance and disables hooks/plugins. An outer-jail
 readable, synthetic `/home/provider/.codex/runner-isolation-sentinel`
 must be installed by the operator (never put secrets in it).
-Every attempt verifies both positive workspace reads and denial of
-the synthetic credential marker and proc reads using the actual
-Codex sandbox before sending inference input. The app-server must
-confirm the same active named permission profile; a legacy read-only
-sandbox or absent profile is rejected. The original inference-only
+Every attempt verifies positive workspace reads and denial of the synthetic
+credential marker, including through proc-root aliases. The runner's trusted
+outer launcher measures its own PID namespace inside the same NsJail launch
+before exec of Codex. It rejects the runner's PID namespace. The inner probe
+must report a different PID namespace, with `/proc/self`, PID 1 and the
+shell all reporting that same inner namespace. Missing, malformed, shared,
+or inherited `/proc` evidence fails closed. Merely reading `/proc/1` in a
+fresh child namespace, or its process name being `codex`, does not identify
+the credential-holding process. The `/proc` permission denial remains in
+the named profile; do not rely on it as the process boundary.
+
+The standalone `codex sandbox` probe is followed by a separate measurement
+on the actual app-server invocation: before account/read and before any
+model input, a fixed `command/exec` probe using `permissionProfile` must
+return matching inner evidence and exit zero. Unsupported RPC or profile
+syntax fails closed; no legacy fallback. The subsequent thread must also
+confirm the same named active profile. This tests the real app-server
+command path, not every possible native tool or a compromised provider. The original inference-only
 tool disabling and strict RPC native-activity rejection remain.
 This is not a proof for unrestricted native tool use or a substitute
 for reviewing the administrator-owned jail and provider settings.
@@ -148,12 +167,17 @@ Run the real offline canary as the dedicated non-root account after
 provisioning a non-secret marker at the above location and an offline
 `codex.json` network policy:
 `cargo test --locked --lib real_codex_credential_boundary -- --ignored`.
-A missing marker, unsupported permission-profile syntax or sandbox
-failure must fail the test. Do not weaken filesystem or network policy
-to make it pass. After the offline canary, test effective RPC profile,
-native tool denial and proxy enforcement using a synthetic account
-fixture; only then enroll a dedicated subscription account for a
-live JSON inference. Never report readiness just from unit tests.
+This checks both standalone and actual app-server command paths without
+account/read or model inference. A missing marker, unsupported RPC or
+permission-profile syntax, shared PID namespace, inherited proc view, or
+sandbox failure must fail the test. Do not weaken filesystem or network
+policy to make it pass. The upstream default is PID isolation but proc mount
+fallback can retain the outer proc view; the runner refuses that fallback.
+The precise behavior of the pinned CLI on the target kernel must be verified.
+After the offline canary, test effective thread profile, native tool denial,
+absence of inherited credential file/socket descriptors, and proxy enforcement
+using a synthetic account fixture; only then enroll a dedicated subscription
+account for a live JSON inference. Never report readiness just from unit tests.
 
 The existing API credential pipe remains the only API credential transport.
 
