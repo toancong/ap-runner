@@ -11,8 +11,7 @@ by this path. Do not expose direct local commands as a service.
 The service uses a dedicated non-root identity. Install the vetted NsJail
 binary at `/usr/bin/nsjail` and provision a root-owned configuration under
 `/etc/ap-runner/cli-agents/<profile>.cfg` (the historical directory name
-also applies to API profiles). The Runner rejects untrusted files and
-does not create, grant privileges to, or rewrite a host policy. The
+also applies to API profiles). The Runner process rejects untrusted files and never creates or rewrites a host policy. The separate [setup helper](managed-setup.md) can provision an offline baseline as an administrator. The
 operator must review and verify the policy before enabling a profile:
 use a dedicated root filesystem, new mount/user/PID namespaces,
 minimal capabilities, approved egress, read-only toolchain and task-appropriate

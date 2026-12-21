@@ -12,6 +12,13 @@ cargo build --release --locked
 
 The `upstream` branch retains a repository-owned snapshot of Laravel AI Rust, including its original license. The runtime on `main` depends on an exact commit of that snapshot, not the moving branch or the original remote repository. This keeps existing builds independent of upstream repository changes or removal. The snapshot is updated only deliberately after review and compatibility testing; existing pinned commits must remain reachable. It is a backup mirror, not a second runtime development branch. Current snapshot `c207b9b8974e0e6bf4154cb8506ab591cab2fe95` preserves the source tree of original revision `2a72ddcfe35dafb71d748ac7cadb5b47ae9717b2` (Laravel AI Rust 0.4.0). Prefer contributing fixes to the original project rather than introducing untracked divergence in the mirror.
 
+## Managed Linux setup
+
+See [managed setup and acceptance](docs/managed-setup.md) for the host setup
+helper, operator CLI lifecycle, and the credential-free `doctor` check.
+Setup does not enable a remote mode, log in to an account, or grant Internet
+access. Those require separate operator-controlled settings and acceptance.
+
 ## Library integration
 
 Add the runtime using an ordinary Cargo Git dependency pinned to a reviewed revision:
@@ -120,6 +127,6 @@ for a multi-controller production service.
 
 See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
 
-See [Managed workspace-agent pilot](docs/managed-workspace-agent.md) for the separately provisioned Codex `cli_agent` mode. It is not enabled by registering an inference profile.
+See [Managed workspace-agent pilot](docs/managed-workspace-agent.md) for the experimental `cli_agent` design. Managed workspace execution is currently blocked; registering an inference profile does not enable it.
 
 See [Managed remote provider boundary](docs/managed-provider-boundary.md) for API and CLI jail policy prerequisites. A missing jail never falls back to direct execution.

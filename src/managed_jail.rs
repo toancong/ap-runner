@@ -41,6 +41,33 @@ pub(crate) fn operator_file(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+fn operator_config(profile: &str) -> Result<(PathBuf, PathBuf)> {
+    State::validate_id(profile).map_err(|_| anyhow::anyhow!("Invalid managed profile identifier."))?;
+    // SAFETY: geteuid has no arguments or memory requirements.
+    ensure!(unsafe { libc::geteuid() } != 0, "Run doctor as the dedicated non-root Runner user.");
+    let jail = operator_file(Path::new(JAIL))
+        .map_err(|_| anyhow::anyhow!("NsJail is missing or untrusted; run the host setup check."))?;
+    let profile = Path::new(PROFILES).join(format!("{profile}.cfg"));
+    let config = operator_file(&profile)
+        .map_err(|_| anyhow::anyhow!("Jail profile is missing or untrusted; run the host setup check."))?;
+    ensure!(config == profile, "Jail profile must be an administrator-owned regular file at its configured path.");
+    Ok((jail, config))
+}
+
+async fn build_jail(profile: &str, timeout: u64, cwd: &str, route: Route) -> Result<ManagedJail> {
+    let (jail, config) = operator_config(profile)?;
+    let network = crate::managed_network::NetworkSession::start(profile, route, timeout).await
+        .map_err(|_| anyhow::anyhow!("Managed network unavailable for this route; check the policy, user namespaces, nftables and /dev/net/tun."))?;
+    Ok(ManagedJail {
+        jail,
+        config,
+        cwd: cwd.to_owned(),
+        timeout,
+        options: vec![],
+        network: Some(network),
+    })
+}
+
 pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str, route: Route) -> Result<Option<ManagedJail>> {
     State::validate_id(profile)?;
     ensure!(
@@ -48,26 +75,24 @@ pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str, route: Route
         "unknown jail cwd"
     );
     ensure!((1..=120).contains(&timeout), "invalid jail deadline");
-    let network_profile = profile;
-    let profile = Path::new(PROFILES).join(format!("{profile}.cfg"));
-    let (Ok(jail), Ok(config)) = (operator_file(Path::new(JAIL)), operator_file(&profile)) else {
-        return Ok(None);
-    };
-    // SAFETY: geteuid has no arguments or memory requirements.
-    if config != profile || unsafe { libc::geteuid() } == 0 {
-        return Ok(None);
-    }
-    let Ok(network) = crate::managed_network::NetworkSession::start(network_profile, route, timeout).await else {
-        return Ok(None);
-    };
-    Ok(Some(ManagedJail {
-        jail,
-        config,
-        cwd: cwd.to_owned(),
-        timeout,
-        options: vec![],
-        network: Some(network),
-    }))
+    Ok(build_jail(profile, timeout, cwd, route).await.ok())
+}
+
+/// Exercise exactly the managed launch path without opening private state,
+/// launching a provider CLI or sending traffic to a provider.
+pub(crate) async fn doctor(profile: &str, route: Route) -> Result<()> {
+    const TIMEOUT: u64 = 10;
+    let output = tempfile::Builder::new().prefix("runner-doctor-").tempdir_in("/tmp")
+        .map_err(|_| anyhow::anyhow!("Cannot create private scratch space; check /tmp permissions."))?;
+    let mut jail = build_jail(profile, TIMEOUT, "/runner-output", route).await?;
+    jail.bind_rw(output.path(), "/runner-output")
+        .map_err(|_| anyhow::anyhow!("Cannot prepare the temporary sandbox mount."))?;
+    let mut command = jail.command(Path::new("/usr/bin/true"));
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let result = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT), command.status()).await;
+    ensure!(matches!(result, Ok(Ok(status)) if status.success()),
+        "NsJail smoke failed; check user-namespace permissions, mount policy and the installed runtime.");
+    Ok(())
 }
 
 impl ManagedJail {

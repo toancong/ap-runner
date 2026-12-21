@@ -142,6 +142,27 @@ async fn configure_cli_provider(
     Ok(())
 }
 
+/// Check a managed sandbox profile without authenticating or contacting any provider.
+#[command("doctor")]
+async fn doctor(
+    #[arg(long)] profile: Option<String>,
+    #[arg(long)] mode: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    use crate::managed_network::Route;
+    let route = match mode.as_deref().unwrap_or("api_inference") {
+        "api_inference" => Route::Api,
+        "cli_inference" => Route::CodexInference,
+        "cli_agent" => return Err(laravel::Error::msg("Managed workspace agent is not enabled; no provider was started.")),
+        _ => return Err(laravel::Error::msg("Unknown managed execution mode.")),
+    };
+    // The doctor function only emits fixed, local remediation messages.
+    crate::managed_jail::doctor(profile.as_deref().unwrap_or("default"), route).await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    console.line("Managed NsJail launch passed; provider login, Internet reachability and native tooling were not tested.");
+    Ok(())
+}
+
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
 async fn discover(console: &mut Console) -> laravel::Result<()> {
