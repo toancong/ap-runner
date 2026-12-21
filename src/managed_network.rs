@@ -166,6 +166,7 @@ impl NetworkSession {
     }
 
     async fn create(policy: Policy) -> Result<Self> {
+        policy.validate()?;
         let mut keeper = Helper(
             trusted_command("/usr/bin/unshare")?
                 .args(["--user", "--map-current-user", "--net", "--", "/bin/sh", "-c",
@@ -174,7 +175,7 @@ impl NetworkSession {
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
-        keeper.ready(b'R').await?;
+        keeper.ready(b'R').await.context("network namespace readiness failed")?;
         let pid = keeper.0.id().context("missing network namespace owner")?;
         let user = namespace(pid, "user")?;
         let net = namespace(pid, "net")?;
@@ -185,7 +186,7 @@ impl NetworkSession {
         if session.policy != (Policy::Offline {}) {
             // Install a default-deny firewall BEFORE attaching external
             // connectivity. The jail must use a nested user namespace.
-            let mut cmd = session.enter_command();
+            let mut cmd = session.firewall_command();
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
             cmd.arg(operator_file(Path::new("/usr/sbin/nft"))?)
                 .args(["-f", "-"])
@@ -198,11 +199,14 @@ impl NetworkSession {
             ensure!(child.wait().await?.success(), "network firewall setup failed");
 
             let mut slirp = Helper(
-                trusted_command("/usr/bin/slirp4netns")?
+                trusted_command("/bin/sh")?
+                    // Keep the readiness byte on a dedicated descriptor: slirp also writes logs to stdout.
+                    .args(["-c", "exec 3>&1; exec 1>/dev/null; exec \"$@\"", "slirp"])
+                    .arg(operator_file(Path::new("/usr/bin/slirp4netns"))?)
                     .args([
                         "--configure", "--disable-host-loopback", "--disable-dns",
                         "--enable-sandbox", "--enable-seccomp", "--netns-type=path",
-                        "--ready-fd=1", "--exit-fd=0",
+                        "--ready-fd=3", "--exit-fd=0",
                     ])
                     .arg(format!("--userns-path={}", fd_path(&session.user)))
                     .arg(fd_path(&session.net))
@@ -211,21 +215,33 @@ impl NetworkSession {
                     .stdout(Stdio::piped())
                     .spawn()?,
             );
-            slirp.ready(b'1').await?;
+            slirp.ready(b'1').await.context("slirp readiness failed")?;
             session._slirp = Some(slirp);
         }
         Ok(session)
     }
 
+    fn firewall_command(&self) -> Command {
+        self.namespace_command(true)
+    }
+
     pub(crate) fn enter_command(&self) -> Command {
+        self.namespace_command(false)
+    }
+
+    fn namespace_command(&self, firewall_setup: bool) -> Command {
         let mut cmd = Command::new(&self.enter);
         cmd.args([
             format!("--user={}", fd_path(&self.user)),
             format!("--net={}", fd_path(&self.net)),
             "--preserve-credentials".into(),
-            "--".into(),
-        ])
-        .env_clear()
+        ]);
+        // Only the fixed, trusted nft setup command retains namespace-local capabilities.
+        // In particular, the execution command must not have CAP_NET_ADMIN.
+        if firewall_setup {
+            cmd.arg("--keep-caps");
+        }
+        cmd.arg("--").env_clear()
         .kill_on_drop(true);
         cmd
     }
@@ -290,5 +306,197 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn helper_readiness_timeout_reaps_child() {
+        // Stall a real process before readiness without requiring network privileges.
+        let mut helper = Helper(Command::new("/bin/cat")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true)
+            .spawn().unwrap());
+        let pid = helper.0.id().unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(100), helper.ready(b'R')).await;
+        assert!(result.is_err());
+        drop(helper);
+        assert_reaped([pid, pid]).await;
+    }
+
+    async fn real_proxy_session(address: Ipv4Addr, port: u16) -> NetworkSession {
+        assert_ne!(unsafe { libc::geteuid() }, 0, "run as a non-root service user");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            NetworkSession::create(Policy::ProviderProxy { address, port }),
+        )
+        .await
+        .expect("managed network setup timed out")
+        .expect("managed network setup failed")
+    }
+
+    fn helper_pids(session: &NetworkSession) -> [u32; 2] {
+        [
+            session._keeper.0.id().expect("keeper exited"),
+            session._slirp.as_ref().expect("missing slirp").0.id().expect("slirp exited"),
+        ]
+    }
+
+    async fn assert_reaped(pids: [u32; 2]) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pids.iter().any(|pid| Path::new(&format!("/proc/{pid}")).exists()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("network helper leaked after session end");
+    }
+
+    async fn assert_firewall(session: &NetworkSession) {
+        let nft = operator_file(Path::new("/usr/sbin/nft")).unwrap();
+        let rules = session.firewall_command()
+            .arg(&nft).args(["-j", "list", "table", "inet", "runner_filter"])
+            .output().await.unwrap();
+        assert!(rules.status.success(), "cannot inspect installed nftables rules");
+        let rules: serde_json::Value = serde_json::from_slice(&rules.stdout).unwrap();
+        let entries = rules["nftables"].as_array().expect("invalid nftables output");
+        for name in ["input", "output", "forward"] {
+            let chain = entries.iter().filter_map(|entry| entry.get("chain"))
+                .find(|chain| chain["name"] == name).expect("missing base chain");
+            assert_eq!(chain["policy"], "drop");
+            assert_eq!(chain["hook"], name);
+        }
+        let rules_for = |name: &str| {
+            entries.iter().filter_map(|entry| entry.get("rule"))
+                .filter(|rule| rule["chain"] == name).count()
+        };
+        assert_eq!(rules_for("output"), 1);
+        assert_eq!(rules_for("input"), 1);
+        assert_eq!(rules_for("forward"), 0);
+        // A job cannot use the setup capability to remove its own firewall.
+        let deletion = session.enter_command().arg(nft)
+            .args(["delete", "table", "inet", "runner_filter"])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().await.unwrap();
+        assert!(!deletion.success(), "execution command can modify the firewall");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires non-root Linux, unprivileged user namespaces, nftables and slirp4netns"]
+    async fn real_slirp_runtime_and_cleanup() {
+        // No packets are sent to this address. Only the local runtime is inspected.
+        let address = Ipv4Addr::new(1, 1, 1, 1);
+        let a = real_proxy_session(address, 3128).await;
+        let b = real_proxy_session(address, 3128).await;
+        assert_ne!(a.net.metadata().unwrap().ino(), b.net.metadata().unwrap().ino());
+        assert_ne!(a.user.metadata().unwrap().ino(), b.user.metadata().unwrap().ino());
+        let ip = operator_file(Path::new("/usr/sbin/ip")).unwrap();
+        for session in [&a, &b] {
+            let output = session.enter_command().arg(&ip).args(["link", "show", "tap0"])
+                .output().await.unwrap();
+            assert!(output.status.success(), "slirp tap0 is absent");
+            assert_firewall(session).await;
+        }
+        let pids = helper_pids(&a);
+        drop(a);
+        assert_reaped(pids).await;
+        assert!(b.enter_command().arg(&ip).args(["link", "show", "tap0"])
+            .stdout(Stdio::null()).status().await.unwrap().success());
+        let pids = helper_pids(&b);
+        drop(b);
+        assert_reaped(pids).await;
+
+        let session = real_proxy_session(address, 3128).await;
+        let pids = helper_pids(&session);
+        let timed_out = tokio::time::timeout(Duration::from_millis(100), async move {
+            let _session = session;
+            std::future::pending::<()>().await;
+        }).await;
+        assert!(timed_out.is_err());
+        assert_reaped(pids).await;
+
+        let session = real_proxy_session(address, 3128).await;
+        let pids = helper_pids(&session);
+        let task = tokio::spawn(async move {
+            let _session = session;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_reaped(pids).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a dedicated outer network namespace with only lo and synthetic addresses"]
+    async fn real_proxy_egress_enforcement() {
+        use std::net::{TcpListener, UdpSocket};
+
+        // The operator must run this test in an isolated OUTER netns (not the
+        // host netns). Refuse real interfaces or a default route before startup.
+        let devices = fs::read_to_string("/proc/net/dev").unwrap();
+        let interfaces: Vec<_> = devices.lines().skip(2)
+            .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim())).collect();
+        assert_eq!(interfaces, ["lo"], "fixture requires an isolated outer network namespace");
+        let routes = fs::read_to_string("/proc/net/route").unwrap();
+        assert!(!routes.lines().skip(1).any(|line| line.split_whitespace().nth(1) == Some("00000000")),
+            "fixture refuses a default route");
+        // Public-shaped addresses, locally assigned ONLY in the isolated
+        // outer namespace. No production policy exceptions or Internet calls.
+        let address = Ipv4Addr::new(93, 184, 216, 34);
+        let other = Ipv4Addr::new(93, 184, 216, 35);
+        let allowed = TcpListener::bind((address, 0)).expect("missing synthetic address");
+        let port = allowed.local_addr().unwrap().port();
+        let wrong_port = TcpListener::bind((address, 0)).unwrap();
+        let wrong_address = TcpListener::bind((other, port)).expect("missing second synthetic address");
+        let host_loopback = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let udp = UdpSocket::bind((address, port)).unwrap();
+        for listener in [&allowed, &wrong_port, &wrong_address, &host_loopback] {
+            listener.set_nonblocking(true).unwrap();
+        }
+        udp.set_nonblocking(true).unwrap();
+
+        let session = real_proxy_session(address, port).await;
+        assert_firewall(&session).await;
+        let script = r#"
+import socket, sys
+address, port, other, wrong_port = sys.argv[1:]
+port, wrong_port = int(port), int(wrong_port)
+def allowed_tcp():
+    with socket.create_connection((address, port), timeout=3) as s:
+        s.sendall(b"synthetic-proxy-test")
+def denied_tcp(host, p):
+    try:
+        s = socket.create_connection((host, p), timeout=0.7)
+    except OSError:
+        return
+    s.close()
+    raise AssertionError("unexpected TCP connection")
+allowed_tcp()
+denied_tcp(address, wrong_port)
+denied_tcp(other, port)
+denied_tcp("10.0.2.2", port)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    try:
+        s.sendto(b"blocked-udp", (address, port))
+    except PermissionError:
+        pass
+"#;
+        let output = tokio::time::timeout(Duration::from_secs(10),
+            session.enter_command().arg(operator_file(Path::new("/usr/bin/python3")).unwrap())
+                .args(["-c", script, &address.to_string(), &port.to_string(), &other.to_string(),
+                    &wrong_port.local_addr().unwrap().port().to_string()])
+                .output()).await.unwrap().unwrap();
+        assert!(output.status.success(), "synthetic socket probe failed: {}",
+            String::from_utf8_lossy(&output.stderr));
+        let (mut connection, _) = allowed.accept().expect("allowlisted endpoint did not receive traffic");
+        connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut marker = [0; 20];
+        connection.read_exact(&mut marker).unwrap();
+        assert_eq!(&marker, b"synthetic-proxy-test");
+        for listener in [&wrong_port, &wrong_address, &host_loopback] {
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+        let mut buf = [0; 64];
+        assert_eq!(udp.recv_from(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let pids = helper_pids(&session);
+        drop(session);
+        assert_reaped(pids).await;
     }
 }
