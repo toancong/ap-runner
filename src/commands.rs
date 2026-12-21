@@ -5,7 +5,13 @@ use std::{path::PathBuf, collections::HashMap, time::Duration};
 use tokio::process::{Child, Command};
 use crate::{execution::{Job, Provider}, state::State};
 
-fn failure(_: anyhow::Error) -> laravel::Error { laravel::Error::msg("Runner operation failed; inspect private state and configuration.") }
+fn failure(error: anyhow::Error) -> laravel::Error {
+    // Only explicitly typed, sanitized controller diagnostics are public.
+    if let Some(reason) = error.downcast_ref::<crate::controller::ControllerError>() {
+        return laravel::Error::msg(reason.to_string());
+    }
+    laravel::Error::msg("Runner operation failed; inspect private state and configuration.")
+}
 fn open(path: &str) -> Result<State> { State::open(&PathBuf::from(path)) }
 
 /// Initialize private state and a local execution identity.
