@@ -7,7 +7,7 @@ use crate::{
     managed_jail,
     state::State,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
@@ -68,11 +68,17 @@ fn codex_sandbox_probe_args(help: &str) -> Vec<&'static str> {
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    tokio::time::timeout(Duration::from_secs(job.timeout), execute_attempt(root, job, driver, schema))
+        .await
+        .context("managed execution deadline")?
+}
+
+async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
     ensure!(
         supports(driver),
         "provider native sandbox is not supported for workspace jobs"
     );
-    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE)?
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE).await?
     else {
         return Ok(cli_inference::missing_managed());
     };

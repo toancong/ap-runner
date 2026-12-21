@@ -14,7 +14,7 @@ binary at `/usr/bin/nsjail` and provision a root-owned configuration under
 also applies to API profiles). The Runner rejects untrusted files and
 does not create, grant privileges to, or rewrite a host policy. The
 operator must review and verify the policy before enabling a profile:
-use a dedicated root filesystem, new mount/user/PID/network namespaces,
+use a dedicated root filesystem, new mount/user/PID namespaces,
 minimal capabilities, approved egress, read-only toolchain and task-appropriate
 CPU, memory, file and process limits. Do not configure a replacement executable or pre-mount executable FD in the profile. Never mount the host root, accounts'
 homes, controller state, sockets or keyrings. Test the actual service
@@ -29,7 +29,7 @@ controller's wire protocol. The launcher injects the exact local Runner
 executable read-only at `/runner-bin`, only that job's request read-only in `/runner-input`, and a writable
 `/runner-output` for the bounded result. The root filesystem must contain
 the executable's runtime loader/libraries, any expected mount points,
-and a trusted TLS/DNS path for allowed API endpoints. The resolved
+and a trusted TLS CA path for allowed API endpoints. Managed networking is described below. The resolved
 configuration, including any API credential, reaches the worker only over a
 bounded private stdin pipe. It is not staged on disk or included in argv,
 request, receipt or inherited environment.
@@ -47,3 +47,91 @@ controller cannot choose a file, executable, namespace or environment.
 - A live provider test is a separate step. Require both layers for native
   CLI tools, and never mark a provider version as ready from a fixture
   or a successful launcher exit alone.
+
+## Managed rootless networking (experimental)
+
+The runner creates a fresh user/network namespace for every remote attempt,
+including CLI preflight and execution. The parent must be the dedicated
+non-root service account. A lifetime pipe owns the namespace keeper and,
+when enabled, slirp4netns. The runner opens namespace descriptors before
+launch, joins those exact namespaces using nsenter, and instructs NsJail
+not to replace the network namespace. It does not disable NsJail's own
+user, mount or PID namespace or the provider's inner sandbox. The total
+attempt deadline includes network provisioning. A missing or failed
+helper/policy does not trigger host execution.
+
+Install administrator-vetted unshare, nsenter, slirp4netns (tested target
+1.2.1), nftables, /dev/net/tun and enable unprivileged user namespaces
+according to local distribution policy. Do not grant the runner root,
+host network privileges or broad AppArmor exceptions. The operator must
+verify the jail uses a **nested user namespace** with no capabilities over
+the network-owning namespace, no inherited socket, no host /proc or
+device mounts, and no replacement executable. Do not use profiles that
+disable these protections. The service manager should terminate the
+entire service control group on restart. Kernel/apparmor incompatibility
+is a hard failure, not a reason to disable the boundary.
+
+Policy lives in root-owned, non-writable
+`/etc/ap-runner/network-profiles/<profile>.json`. Unknown fields,
+invalid addresses and untrusted configuration fail closed. Missing policy
+means offline. Explicit offline policy:
+
+```json
+{"mode":"offline"}
+```
+
+An experimental API-only profile can specify
+`{"mode":"provider_proxy","address":"PUBLIC_IPV4_OF_OPERATOR_PROXY","port":3128}`
+(replace the address with the real fixed public IPv4, not a hostname).
+This is **not** a general internet mode. The runner installs default-deny
+IPv4/IPv6 output/input/forward nftables chains inside the fresh namespace
+before starting slirp4netns. The only new connection permitted is TCP to
+that proxy IP and port. No local DNS, IPv6, direct provider access or
+host loopback forwarding. The API worker is given only the non-secret
+HTTP_PROXY/HTTPS_PROXY address. The SDK must honor it; no direct fallback
+is permitted.
+
+The operator must run a dedicated trusted proxy which restricts CONNECT
+and HTTP requests to approved provider destinations, resolves names itself,
+rejects private/reserved/metadata destinations after resolution and blocks
+DNS rebinding, redirects to disallowed targets, arbitrary tunneling and
+non-provider requests. The proxy must not require secrets in the proxy URL.
+Do not enable the profile until this policy and TLS verification have been
+validated. The runner enforces the proxy endpoint, not the remote domain
+allowlist. Never put a shared unrestricted proxy here.
+
+Network-enabled subscription CLI profiles (including workspace agents)
+are rejected before provider execution. A persistent login home available
+to native tools is not a credential-isolation mechanism. A separate
+provider-specific auth adapter and proof that native tools cannot read
+credentials are prerequisites for enabling that route. The existing API
+credential pipe remains the only API credential transport.
+
+### Validation gates (before production use)
+
+- Normal CI: strict policy parsing, reserved proxy targets, default-deny
+  rules, existing controller/receipt regressions.
+- Run `cargo test real_offline_namespaces_are_distinct -- --ignored`
+  under the dedicated non-root account on the target kernel; verify
+  independent namespace IDs, successful pinned namespace entry and
+  keeper cleanup. This test is intentionally not claimed by ordinary CI.
+- Real positive API canary: administrator-owned proxy allows only a
+  synthetic HTTPS endpoint; verify worker receives valid JSON and
+  controller receives the exact receipt. Confirm SDK proxy use.
+- Real negative canaries: direct internet, host loopback, controller,
+  LAN/metadata, DNS, IPv6, proxy disallowed CONNECT and attempts by a
+  nested jail to change nftables or create raw sockets must fail.
+  Check two simultaneous attempts, then stop one; the other must remain
+  isolated. Verify cleanup on normal result, timeout, lost lease, helper
+  failure and service SIGKILL/restart, including no surviving job processes
+  or helper network access. Check partial startup cleanup.
+- Credential canary: API secret not present in argv, environment, files,
+  logs or result. CLI credential isolation and actual provider readiness
+  require independent acceptance. A successful heartbeat or namespace
+  fixture is not provider readiness.
+
+Migration: existing managed jail profiles now default to offline. Previous
+manually configured network access will not be inherited. Enrollment,
+controller transport, local execution and the wire contract are unchanged.
+This draft foundation is not production-ready until the real Linux and
+provider acceptance gates above pass.

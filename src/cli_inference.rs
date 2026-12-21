@@ -307,9 +307,15 @@ pub(crate) fn missing_managed() -> Value {
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    tokio::time::timeout(Duration::from_secs(job.timeout), execute_attempt(root, job, driver, schema))
+        .await
+        .context("managed execution deadline")?
+}
+
+async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
     let state = State::open(root)?;
     // Missing policy is a preflight failure, never a direct execution path.
-    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE)? else {
+    let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE).await? else {
         return Ok(missing_managed());
     };
     let profile = load_profile(&state, &job.provider, driver)?;

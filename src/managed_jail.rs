@@ -21,9 +21,10 @@ pub(crate) struct ManagedJail {
     cwd: String,
     timeout: u64,
     options: Vec<(OsString, OsString)>,
+    network: Option<crate::managed_network::NetworkSession>,
 }
 
-fn operator_file(path: &Path) -> Result<PathBuf> {
+pub(crate) fn operator_file(path: &Path) -> Result<PathBuf> {
     let canonical = path.canonicalize()?;
     let meta = fs::metadata(&canonical)?;
     ensure!(
@@ -40,13 +41,14 @@ fn operator_file(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-pub(crate) fn prepare(profile: &str, timeout: u64, cwd: &str) -> Result<Option<ManagedJail>> {
+pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str) -> Result<Option<ManagedJail>> {
     State::validate_id(profile)?;
     ensure!(
         matches!(cwd, "/runner-output" | "/workspace"),
         "unknown jail cwd"
     );
     ensure!((1..=120).contains(&timeout), "invalid jail deadline");
+    let network_profile = profile;
     let profile = Path::new(PROFILES).join(format!("{profile}.cfg"));
     let (Ok(jail), Ok(config)) = (operator_file(Path::new(JAIL)), operator_file(&profile)) else {
         return Ok(None);
@@ -55,12 +57,16 @@ pub(crate) fn prepare(profile: &str, timeout: u64, cwd: &str) -> Result<Option<M
     if config != profile || unsafe { libc::geteuid() } == 0 {
         return Ok(None);
     }
+    let Ok(network) = crate::managed_network::NetworkSession::start(network_profile, cwd == "/runner-output", timeout).await else {
+        return Ok(None);
+    };
     Ok(Some(ManagedJail {
         jail,
         config,
         cwd: cwd.to_owned(),
         timeout,
         options: vec![],
+        network: Some(network),
     }))
 }
 
@@ -126,7 +132,15 @@ impl ManagedJail {
     }
 
     pub(crate) fn command(&self, executable: &Path) -> Command {
-        let mut child = Command::new(&self.jail);
+        let mut child = if let Some(network) = &self.network {
+            let mut child = network.enter_command();
+            child.arg(&self.jail);
+            child
+        } else {
+            // Only the command construction unit fixture has no session.
+            assert!(cfg!(test), "managed network session required");
+            Command::new(&self.jail)
+        };
         child.env_clear().arg("--config").arg(&self.config).args([
             "--mode",
             "o",
@@ -135,6 +149,14 @@ impl ManagedJail {
             "--time_limit",
             &self.timeout.to_string(),
         ]);
+        if self.network.is_some() {
+            child.arg("--disable_clone_newnet");
+        }
+        if let Some(proxy) = self.network.as_ref().and_then(|network| network.proxy()) {
+            // No user/controller-provided proxy variables or proxy credentials.
+            child.arg("--env").arg(format!("HTTPS_PROXY={proxy}"));
+            child.arg("--env").arg(format!("HTTP_PROXY={proxy}"));
+        }
         for (option, value) in &self.options {
             child.arg(option).arg(value);
         }
@@ -180,6 +202,7 @@ mod tests {
             cwd: "/runner-output".into(),
             timeout: 12,
             options: vec![],
+            network: None,
         };
         jail.bind_ro(root.path(), "/runner-input").unwrap();
         assert!(jail.bind_rw(root.path(), "/etc").is_err());

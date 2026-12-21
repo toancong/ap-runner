@@ -16,6 +16,7 @@ pub mod controller_transport;
 pub mod execution;
 mod state;
 mod managed_jail;
+mod managed_network;
 
 pub use bridge::{NativeTool, ToolDefinition};
 pub use laravel_ai;
