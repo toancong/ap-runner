@@ -60,6 +60,14 @@ else:
         method = request["method"]
         params = request.get("params", {})
         if method == "initialized":
+            if case in ("remote-disabled", "remote-connected", "remote-enrolled", "unknown-notification"):
+                if case == "unknown-notification":
+                    emit({"method":"unknown/secret-token","params":{"secret":"secret-value"}})
+                else:
+                    emit({"method":"remoteControl/status/changed","params":{
+                        "status":"connected" if case == "remote-connected" else "disabled",
+                        "environmentId":"synthetic-enrollment" if case == "remote-enrolled" else None,
+                        "serverName":"synthetic-host","installationId":"synthetic-id"}})
             continue
         result = {}
         if method == "account/read":
@@ -75,10 +83,15 @@ else:
                       "sandbox": {"type": "readOnly", "networkAccess": False}}
         elif method == "turn/start":
             assert "fixture prompt" in params["input"][0]["text"]
+            (home / "called").touch()
             result = {"turn": {"id": "turn-1"}}
         emit({"id": request["id"], "result": result})
         if method == "turn/start":
             scope = {"threadId":"thread-1", "turnId":"turn-1"}
+            if case in ("remote-disabled", "remote-connected-during-turn"):
+                emit({"method":"remoteControl/status/changed","params":{
+                    "status":"connected" if case == "remote-connected-during-turn" else "disabled",
+                    "environmentId":None}})
             if case == "native-event":
                 emit({"method":"item/started", "params": {**scope, "item":{"type":"commandExecution"}}})
             emit({"method":"item/completed","params":{**scope,"item":{"type":"agentMessage","text":json.dumps(candidate)}}})

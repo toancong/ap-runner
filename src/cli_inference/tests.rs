@@ -105,3 +105,29 @@ async fn runtime_does_not_launch_cli_without_managed_profile() {
     assert_eq!(result.unwrap()["agent_error"], "managed_agent_unavailable");
     assert!(!tmp.path().join("home/called").exists());
 }
+
+#[tokio::test]
+async fn codex_disabled_remote_control_notifications_are_harmless() {
+    let (result, tmp) = scenario("codex", "remote-disabled").await;
+    assert_eq!(result.unwrap()["text"], r#"{"answer":"fixture"}"#);
+    assert!(tmp.path().join("home/called").exists());
+}
+
+#[tokio::test]
+async fn codex_remote_control_and_unknown_notifications_fail_closed() {
+    for case in ["remote-connected", "remote-enrolled", "unknown-notification"] {
+        let (result, tmp) = scenario("codex", case).await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(!tmp.path().join("home/called").exists());
+        assert!(!message.contains("secret-token") && !message.contains("secret-value")
+            && !message.contains("synthetic-enrollment"));
+        if case == "unknown-notification" {
+            assert!(message.contains("unknown method sha256:"));
+        } else {
+            assert!(message.contains("remoteControl/status/changed"));
+        }
+    }
+    let (result, tmp) = scenario("codex", "remote-connected-during-turn").await;
+    assert!(result.is_err());
+    assert!(tmp.path().join("home/called").exists());
+}

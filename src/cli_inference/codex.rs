@@ -119,6 +119,50 @@ fn verified_thread_profile(start: &Value, managed: bool) -> bool {
     !managed || start["activePermissionProfile"]["id"] == ISOLATION_PROFILE
 }
 
+// Diagnostics contain only fixed protocol labels or a digest of an unknown
+// method. Never propagate arbitrary provider strings, params or RPC errors.
+fn notification_label(event: &Value) -> String {
+    match event["method"].as_str() {
+        Some("remoteControl/status/changed") => "remoteControl/status/changed".into(),
+        Some("skills/changed") => "skills/changed".into(),
+        Some("account/updated") => "account/updated".into(),
+        Some("account/rateLimits/updated") => "account/rateLimits/updated".into(),
+        Some("mcpServer/startupStatus/updated") => "mcpServer/startupStatus/updated".into(),
+        Some("command/exec/outputDelta") => "command/exec/outputDelta".into(),
+        Some("item/started") => "item/started".into(),
+        Some("item/completed") => "item/completed".into(),
+        Some("turn/started") => "turn/started".into(),
+        Some("turn/completed") => "turn/completed".into(),
+        Some("thread/tokenUsage/updated") => "thread/tokenUsage/updated".into(),
+        Some(method) => {
+            let digest = ring::digest::digest(&ring::digest::SHA256, method.as_bytes());
+            let fingerprint = digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
+            format!("unknown method sha256:{fingerprint}")
+        }
+        None => "missing or invalid method".into(),
+    }
+}
+
+fn remote_control_disabled(event: &Value) -> Result<()> {
+    // A disabled local status snapshot (as emitted by 0.179.0 after init)
+    // is harmless. Never accept a pending/active enrollment or malformed
+    // snapshot, and do not inspect or log its installation/server identity.
+    ensure!(
+        event.get("id").is_none() && event.get("result").is_none() && event.get("error").is_none()
+            && event["params"]["status"] == "disabled"
+            && event["params"].get("environmentId") == Some(&Value::Null),
+        "remoteControl/status/changed: disabled and unenrolled state not verified"
+    );
+    Ok(())
+}
+
+fn validate_notification(event: &Value) -> Result<()> {
+    if event["method"] == "remoteControl/status/changed" {
+        remote_control_disabled(event)?;
+    }
+    Ok(())
+}
+
 struct Rpc {
     _process: Process,
     input: tokio::process::ChildStdin,
@@ -172,6 +216,7 @@ impl Rpc {
             result.is_object() && !(result.get("id").is_some() && result.get("method").is_some()),
             "unsupported app-server request"
         );
+        validate_notification(&result)?;
         Ok(result)
     }
 
@@ -201,9 +246,10 @@ impl Rpc {
                             | "thread/status/changed"
                             | "configWarning"
                             | "deprecationNotice"
+                            | "remoteControl/status/changed"
                     )
                 ),
-                "unexpected app-server notification before inference"
+                "unexpected app-server notification before inference: {}", notification_label(&event)
             );
         }
     }
@@ -461,8 +507,9 @@ pub(super) async fn codex(
             | "thread/status/changed"
             | "account/rateLimits/updated"
             | "configWarning"
-            | "deprecationNotice" => {}
-            _ => anyhow::bail!("unsupported app-server notification"),
+            | "deprecationNotice"
+            | "remoteControl/status/changed" => {}
+            _ => anyhow::bail!("unsupported app-server notification: {}", notification_label(&event)),
         }
     }
     let wire = answer.context("missing CLI answer")?;
@@ -486,6 +533,44 @@ pub(super) async fn codex(
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[test]
+    fn remote_control_accepts_only_disabled_unenrolled_notification() {
+        let disabled = json!({"method":"remoteControl/status/changed","params":{
+            "status":"disabled","environmentId":null,"installationId":"synthetic-id","serverName":"synthetic-host"}});
+        assert!(validate_notification(&disabled).is_ok());
+        for state in ["connecting", "connected", "errored", "unknown"] {
+            let mut event = disabled.clone();
+            event["params"]["status"] = json!(state);
+            let error = validate_notification(&event).unwrap_err().to_string();
+            assert!(error.contains("remoteControl/status/changed"));
+            assert!(!error.contains("synthetic-id"));
+        }
+        let mut enrolled = disabled.clone();
+        enrolled["params"]["environmentId"] = json!("secret-enrollment");
+        assert!(validate_notification(&enrolled).is_err());
+        let mut missing = disabled.clone();
+        missing["params"].as_object_mut().unwrap().remove("environmentId");
+        assert!(validate_notification(&missing).is_err());
+        let mut request = disabled.clone();
+        request["id"] = json!(1);
+        assert!(validate_notification(&request).is_err());
+        let mut malformed = disabled;
+        malformed["params"] = json!("secret-value");
+        assert!(validate_notification(&malformed).is_err());
+    }
+
+    #[test]
+    fn diagnostic_never_echoes_unknown_methods_or_payloads() {
+        let event = json!({"method":"skills/changed","params":{"secret":"secret-value"}});
+        assert_eq!(notification_label(&event), "skills/changed");
+        let event = json!({"method":"unknown/secret-token","params":{"secret":"secret-value"}});
+        let label = notification_label(&event);
+        assert!(label.starts_with("unknown method sha256:"));
+        assert!(!label.contains("secret"));
+        assert_eq!(label, notification_label(&event));
+        assert_eq!(notification_label(&json!({"method":7})), "missing or invalid method");
+    }
 
     #[test]
     fn effective_profile_must_be_confirmed_and_no_legacy_fallback() {

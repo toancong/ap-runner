@@ -148,7 +148,14 @@ on the actual app-server invocation: before account/read and before any
 model input, a fixed `command/exec` probe using `permissionProfile` must
 return matching inner evidence and exit zero. Unsupported RPC or profile
 syntax fails closed; no legacy fallback. The subsequent thread must also
-confirm the same named active profile. This tests the real app-server
+confirm the same named active profile. Codex 0.179.0 emits
+`remoteControl/status/changed` after initialization. Accept only an explicit
+`disabled` status with a null `environmentId`; reject active, pending, missing
+or malformed state both before and during inference. Never enable remote
+control. Unknown notifications remain fail-closed. Diagnostic errors contain
+only fixed known protocol names or a short SHA-256 method fingerprint, never
+provider notification parameters, installation IDs, account data or raw RPC
+messages. This tests the real app-server
 command path, not every possible native tool or a compromised provider. The original inference-only
 tool disabling and strict RPC native-activity rejection remain.
 This is not a proof for unrestricted native tool use or a substitute
