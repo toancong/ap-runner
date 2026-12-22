@@ -127,6 +127,6 @@ for a multi-controller production service.
 
 See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
 
-See [Managed Linux setup](docs/managed-setup.md) for offline bootstrap, CLI lifecycle and diagnostics. [Managed workspace agents](docs/managed-workspace-agent.md) describes the opt-in Codex and Claude gateway profiles and AVG Director acceptance.
+See [Managed Linux setup](docs/managed-setup.md) for offline bootstrap, CLI lifecycle and diagnostics. [Managed workspace agents](docs/managed-workspace-agent.md) describes the opt-in Codex and Claude gateway profiles and how to verify a controller integration.
 
 See [Managed remote provider boundary](docs/managed-provider-boundary.md) for API and CLI jail policy prerequisites. A missing jail never falls back to direct execution.

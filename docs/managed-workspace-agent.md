@@ -34,12 +34,8 @@ Codex uses its native workspace-write sandbox. Its tool network is off by defaul
 - [Claude Code LLM gateways](https://code.claude.com/docs/en/llm-gateway)
 - [AGY CLI reference](https://antigravity.google/docs/cli/reference/)
 
-## AVG Director acceptance
+## Verify a controller integration
 
-Use the [AVG `programmatic-video` Director adapter](https://github.com/toancong/auto-video-gen/blob/970c3f5920aad86fb2869c3a955fb8c5b973add5/avg_core/director_transport.py) with a disposable Studio DB, a Classic brief without external references, and an explicitly selected Runner registration. The fixture in `tests/fixtures/avg_director_offers.json` comes from that adapter with synthetic inputs. It covers the three wire modes and the five valid mode/driver combinations. The adapter assigns a 60-second job, one step and a 2048-token bound. Its native workspace mode selects Codex.
+Use an enrolled test registration and a disposable controller instance. Submit a bounded JSON job with the selected driver, profile and model. Run one `ap-runner controller-json-once --state "$STATE" --alias "$ALIAS" --profile "$PROFILE" --driver "$DRIVER" --model "$MODEL"`. Verify that the completed receipt preserves the job key, attempt and request digest and contains one JSON object at `result.json_value`.
 
-1. Set `AVG_RUNNER_DIRECTOR_ENABLED=1` and `AVG_RUNNER_DIRECTOR_REGISTRATION` to the enrolled staging registration. Disable AVG probes for this registration. Enqueue with `python -m avg_core.cli --db "$DB" runner-director-start "$GEN" --driver codex --runner-model "$MODEL" --runner-profile "$PROFILE" --runner-mode cli_agent`.
-2. Run one `ap-runner controller-json-once --state "$STATE" --alias "$ALIAS" --profile "$PROFILE" --driver codex --model "$MODEL"`. Check the completed receipt uses the same job key, attempt and request digest and contains a single object at `result.json_value`.
-3. Apply through AVG with `python -m avg_core.cli --db "$DB" runner-director-apply "$GEN" --run-id "$RUN_ID"`. Check `status` and `trace` for the passed Director stage and the `direction.json` artifact. Repeat the transport delivery to verify it reuses the receipt, then continue native AVG rendering and review through Studio.
-
-For full Studio acceptance use the [AVG workflow and export guide](https://github.com/toancong/auto-video-gen/blob/970c3f5920aad86fb2869c3a955fb8c5b973add5/skills/avg-external-author/SKILL.md). Studio owns its SQLite state, stage artifacts, voice inputs, renderer, final MP4 and editorial approval. These remain outside the Runner workspace.
+Reconcile a repeated delivery before promoting anything. The controller owns workflow-specific validation, persistent artifacts and acceptance. The synthetic wire fixture exercises three mode selectors and five mode/driver pairs; it does not verify live credentials, provider availability or an entire downstream workflow.
