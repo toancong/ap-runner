@@ -275,11 +275,14 @@ pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Resul
     let jail = managed_jail::prepare(&job.provider, 15, WORKSPACE, crate::managed_network::Route::NativeCli)
         .await?.context("Unavailable: check the native jail and network policy.")?;
     let direct = jail.public_internet();
+    let gateway_tool_network = jail.gateway().map(|(_, tool_network)| tool_network);
     let scratch = managed_jail::private_scratch("runner-verify-")?;
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
     check_version(&invocation).await.context("Unavailable: check runtime libraries and revalidate the installed CLI version.")?;
     if !direct {
-        ensure!(crate::cli_agent::supports(driver), "Unavailable: unsupported gateway driver.");
+        let tool_network = gateway_tool_network.context("Unavailable: missing native CLI gateway policy.")?;
+        crate::cli_agent::gateway_preflight(&invocation, driver, &profile.version, tool_network)
+            .await.context("Unavailable: check the gateway driver, native sandbox and tool-network policy.")?;
         return Ok(false);
     }
     match driver {

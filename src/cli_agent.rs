@@ -77,6 +77,36 @@ fn codex_sandbox_probe_args(help: &str) -> Vec<&'static str> {
     }
 }
 
+fn gateway_requirements(driver: &str, version: &str, tool_network: bool) -> Result<()> {
+    match driver {
+        "codex" => Ok(()),
+        "claude" => {
+            ensure!(!tool_network, "Package network access requires a Codex workspace profile");
+            ensure!(
+                claude_version_supports_required_sandbox(version.trim()),
+                "Claude version does not support the required native sandbox"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!("Unsupported native gateway driver"),
+    }
+}
+
+pub(crate) async fn gateway_preflight(
+    invocation: &Invocation<'_>,
+    driver: &str,
+    version: &str,
+    tool_network: bool,
+) -> Result<()> {
+    gateway_requirements(driver, version, tool_network)?;
+    if driver == "codex" {
+        let help = invocation.capture(&["sandbox", "--help"], b"").await?;
+        let args = codex_sandbox_probe_args(std::str::from_utf8(&help)?);
+        invocation.capture(&args, b"").await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(job.timeout), execute_attempt(root, job, driver, schema))
         .await
@@ -122,7 +152,6 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
     } else {
         jail.gateway().context("missing native CLI gateway policy")?
     };
-    ensure!(driver == "codex" || !tool_network, "Package network access requires a Codex workspace profile");
     let gateway = gateway.to_owned();
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
     if !matches!(
@@ -135,6 +164,15 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
     ) {
         return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
     }
+    if !direct && !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            gateway_preflight(&invocation, driver, &profile.version, tool_network),
+        ).await,
+        Ok(Ok(()))
+    ) {
+        return Ok(cli_inference::missing_managed());
+    }
     match driver {
         "codex" if direct => {
             let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
@@ -143,20 +181,6 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
             invocation.capture(&args, b"").await?;
         }
         "codex" => {
-            let native = async {
-                let help = invocation.capture(&["sandbox", "--help"], b"").await?;
-                let args = codex_sandbox_probe_args(std::str::from_utf8(&help)?);
-                invocation.capture(&args, b"").await?;
-                Ok::<(), anyhow::Error>(())
-            };
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(15), native).await,
-                Ok(Ok(()))
-            ) {
-                return Ok(
-                    json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
-                );
-            }
             let mut args = vec![
                 "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
                 "--skip-git-repo-check", "--ephemeral", "--model", &job.model,
@@ -169,11 +193,6 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
             invocation.capture(&args, b"").await?;
         }
         "claude" => {
-            if !claude_version_supports_required_sandbox(profile.version.trim()) {
-                return Ok(
-                    json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
-                );
-            }
             let settings = claude_settings().to_string();
             let bytes = invocation
                 .capture(
@@ -284,6 +303,15 @@ mod tests {
             codex_sandbox_probe_args("Usage: codex sandbox [COMMAND]..."),
             ["sandbox", "--", "/usr/bin/true"]
         );
+    }
+
+    #[test]
+    fn gateway_requirements_reject_old_claude_tool_network_and_unknown_driver() {
+        assert!(gateway_requirements("claude", "2.1.82 (Claude Code)", false).is_err());
+        assert!(gateway_requirements("claude", "2.1.83 (Claude Code)", true).is_err());
+        assert!(gateway_requirements("claude", "2.1.83 (Claude Code)", false).is_ok());
+        assert!(gateway_requirements("codex", "codex-cli 0.180.0", true).is_ok());
+        assert!(gateway_requirements("agy", "agy 1.6.0", false).is_err());
     }
 
     #[tokio::test]
