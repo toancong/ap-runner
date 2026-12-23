@@ -103,7 +103,10 @@ fn discovery_does_not_execute_a_path_candidate() {
     assert!(output.status.success());
     let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     for name in ["codex", "agy", "claude"] {
-        assert!(found.as_array().unwrap().iter().any(|v| v["name"] == name && v["installed"] == true));
+        let record = found.as_array().unwrap().iter().find(|v| v["name"] == name).unwrap();
+        assert_eq!(record["installed"], true);
+        assert_eq!(record["executable"], dir.path().join(name).to_str().unwrap());
+        assert!(record["instructions"].as_str().unwrap().starts_with("https://"));
     }
     assert!(!marker.exists());
 }

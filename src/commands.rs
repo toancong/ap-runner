@@ -154,7 +154,7 @@ async fn codex_auth(
     Ok(())
 }
 
-/// Check a managed sandbox profile and optionally probe its configured gateway.
+/// Verify the jail, optional controller and native profile. Only --live-model spends quota.
 #[command("doctor")]
 async fn doctor(
     #[arg(long)] profile: Option<String>,
@@ -226,8 +226,17 @@ async fn discover(console: &mut Console) -> laravel::Result<()> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     let found: Vec<_> = names.iter().map(|name| {
         use std::os::unix::fs::PermissionsExt;
-        let installed = std::env::split_paths(&paths).any(|p| std::fs::metadata(p.join(*name)).is_ok_and(|m|m.is_file() && m.permissions().mode() & 0o111 != 0));
-        json!({"name":name,"installed":installed})
+        let executable = std::env::split_paths(&paths)
+            .map(|path| path.join(name))
+            .find(|file| file.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0));
+        let docs = match *name {
+            "codex" => "https://developers.openai.com/codex/cli/",
+            "claude" => "https://code.claude.com/docs/en/setup",
+            "agy" => "https://antigravity.google/docs/cli/",
+            _ => "https://docs.github.com/en/copilot/",
+        };
+        json!({"name":name,"installed":executable.is_some(),
+            "executable":executable.as_deref().and_then(|path| path.to_str()),"instructions":docs})
     }).collect();
     console.line(serde_json::to_string_pretty(&found)?);
     Ok(())

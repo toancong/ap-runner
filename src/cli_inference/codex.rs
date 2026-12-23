@@ -625,6 +625,26 @@ mod credential_tests {
     }
 
     #[test]
+    fn agent_and_inference_require_distinct_versions_and_permissions() {
+        let mut profile = Profile {
+            driver: "codex".into(),
+            executable: "/usr/local/bin/codex".into(),
+            home: "/home/provider".into(),
+            version: "codex-cli 0.180.0".into(),
+        };
+        assert!(approved_agent(&profile));
+        assert!(!approved_credential_profile(&profile));
+        for version in ["codex-cli 0.179.0", "codex-cli 0.180.1", "codex-cli 0.180.0-beta"] {
+            profile.version = version.into();
+            assert!(!approved_agent(&profile));
+        }
+        assert!(AGENT_ARGS.iter().any(|arg| arg.contains(r#""/workspace"="write""#)
+            && arg.contains(r#""/home/provider"="deny""#)));
+        assert!(AGENT_ARGS.contains(&"permissions.runner-agent.network.enabled=true"));
+        assert!(ISOLATION_ARGS.contains(&"permissions.runner-inference.network.enabled=false"));
+    }
+
+    #[test]
     fn version_home_and_binary_are_pinned() {
         let mut profile = Profile {
             driver: "codex".into(),

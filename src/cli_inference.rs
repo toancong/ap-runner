@@ -290,8 +290,18 @@ pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Resul
             check_codex_session(&invocation).await?;
             Ok(true)
         }
-        "agy" => anyhow::bail!("Installed and configured. Unavailable: no isolated AGY keyring and verified tool boundary. Do not forward the host bus."),
-        "claude" => anyhow::bail!("Installed and configured. Unavailable: subscription home isolation is unverified. Configure cli_gateway_proxy for Claude."),
+        "agy" | "claude" => {
+            let (authenticated, blocker) = if driver == "agy" {
+                (invocation.capture(&["login", "--status"], b"").await.is_ok(),
+                 "AGY needs an isolated keyring and verified tool boundary. Do not forward the host bus.")
+            } else {
+                let status = invocation.capture(&["auth", "status", "--json"], b"").await;
+                (status.and_then(|bytes| decode(&bytes)).is_ok_and(|data| data["loggedIn"] == true),
+                 "Subscription home isolation is unverified. Configure cli_gateway_proxy for Claude.")
+            };
+            let session = if authenticated { "Authenticated locally" } else { "No verified session" };
+            anyhow::bail!("Installed and configured. {session}. Unavailable. {blocker}")
+        }
         _ => anyhow::bail!("Unavailable: unsupported driver."),
     }
 }
@@ -422,7 +432,12 @@ pub(crate) async fn codex_auth(root: &Path, name: &str, action: &str) -> Result<
     let mut command = invocation.command()
         .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
     command.args(if codex::approved_agent(&profile) { codex::AGENT_ARGS } else { codex::ISOLATION_ARGS }).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        .stdin(Stdio::null());
+    if action == "login" {
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     let mut process = Process::start(&mut command)
         .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
     let outcome = tokio::time::timeout(Duration::from_secs(TIMEOUT), process.wait()).await;
