@@ -76,3 +76,34 @@ fn codex_auth_rejects_unknown_actions_without_opening_state() {
     assert!(String::from_utf8_lossy(&diagnostics).contains("Choose login, logout, or status."));
     assert!(!state.exists());
 }
+
+#[test]
+fn live_doctor_needs_an_explicit_workspace_mode() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear().args(["doctor", "--live-model", "unused"]).output().unwrap();
+    assert!(!output.status.success());
+    let bytes = [output.stdout, output.stderr].concat();
+    let diagnostics = String::from_utf8_lossy(&bytes);
+    assert!(diagnostics.contains("--mode cli_agent"));
+    assert!(!diagnostics.contains("Ready"));
+}
+
+#[test]
+fn discovery_does_not_execute_a_path_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("executed");
+    for name in ["codex", "agy", "claude"] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n: > {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear().env("PATH", dir.path()).arg("discover").output().unwrap();
+    assert!(output.status.success());
+    let found: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for name in ["codex", "agy", "claude"] {
+        assert!(found.as_array().unwrap().iter().any(|v| v["name"] == name && v["installed"] == true));
+    }
+    assert!(!marker.exists());
+}

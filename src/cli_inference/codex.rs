@@ -19,6 +19,23 @@ pub(super) const ISOLATION_ARGS: &[&str] = &[
     "-c", "features.plugins=false",
 ];
 
+pub(crate) const AGENT_ARGS: &[&str] = &[
+    "-c", r#"default_permissions="runner-agent""#,
+    "-c", r#"permissions.runner-agent.filesystem={":minimal"="read","/workspace"="write","/tmp"="write","/home/provider"="deny"}"#,
+    "-c", "permissions.runner-agent.network.enabled=true",
+    "-c", r#"cli_auth_credentials_store="file""#,
+    "-c", r#"history.persistence="none""#,
+    "-c", "features.hooks=false",
+    "-c", "features.plugins=false",
+    "-c", r#"shell_environment_policy.set={HOME="/tmp",PATH="/usr/bin:/bin"}"#,
+];
+
+pub(crate) fn approved_agent(profile: &Profile) -> bool {
+    profile.driver == "codex" && profile.version == "codex-cli 0.180.0"
+        && profile.home == Path::new("/home/provider")
+        && profile.executable == Path::new("/usr/local/bin/codex")
+}
+
 pub(super) fn approved_credential_profile(profile: &Profile) -> bool {
     profile.driver == "codex"
         && profile.version == "codex-cli 0.179.0"
@@ -51,7 +68,7 @@ shell=$(/usr/bin/readlink /proc/$$/ns/pid)
 printf 'RUNNER_INNER=%s\nRUNNER_INIT=%s\nRUNNER_SHELL=%s\n' "$inner" "$init" "$shell""#;
 
 fn boundary_command(p: &Invocation<'_>) -> Result<Command> {
-    ensure!(approved_credential_profile(p.profile), "unapproved credential profile");
+    ensure!(approved_credential_profile(p.profile) || approved_agent(p.profile), "unapproved credential profile");
     let jail = match &p.transport {
         super::Transport::Managed(jail) => jail,
         #[cfg(test)]
@@ -104,14 +121,30 @@ fn verify_inner(outer: &str, output: &str) -> Result<()> {
 pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> {
     std::fs::write(p.scratch.join(".runner-isolation-marker"), b"workspace")?;
     let mut cmd = boundary_command(p)?;
-    cmd.args(ISOLATION_ARGS).args([
-        "sandbox", "--permission-profile", ISOLATION_PROFILE, "--", "/bin/sh", "-c", INNER_PROBE,
+    let native = approved_agent(p.profile);
+    let (args, profile) = if native {
+        (AGENT_ARGS, "runner-agent")
+    } else {
+        (ISOLATION_ARGS, ISOLATION_PROFILE)
+    };
+    let probe = if native {
+        format!("{INNER_PROBE}\nprintf verified > /workspace/.runner-write")
+    } else {
+        INNER_PROBE.to_owned()
+    };
+    cmd.args(args).args([
+        "sandbox", "--permission-profile", profile, "--", "/bin/sh", "-c", &probe,
     ]);
     let output = super::capture_command(&mut cmd, b"").await
         .context("credential sandbox probe failed")?;
     let output = std::str::from_utf8(&output)?;
     let (line, evidence) = output.split_at(output.find('\n').context("missing outer PID evidence")? + 1);
     let outer = outer_namespace(line, &host_pid_namespace()?)?;
+    if native {
+        ensure!(std::fs::read(p.scratch.join(".runner-write"))? == b"verified", "native workspace write denied");
+        std::fs::remove_file(p.scratch.join(".runner-write"))?;
+    }
+    std::fs::remove_file(p.scratch.join(".runner-isolation-marker"))?;
     verify_inner(&outer, evidence)
 }
 

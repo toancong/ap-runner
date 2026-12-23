@@ -1,27 +1,22 @@
 #!/usr/bin/env python3
-"""Operator-only lifecycle for vendor CLI installs, not a job execution path."""
+"""Operator-only session management for manually installed vendor CLIs."""
 
 import argparse
 import fcntl
-import hashlib
 import os
 from pathlib import Path
 import pwd
-import re
 import stat
 import subprocess
 import sys
-import tempfile
-from urllib.error import URLError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 CLI_USER = "ap-runner-cli"
 CLI_HOME = Path("/var/lib/ap-runner-cli")
-AGY_INSTALL_URL = "https://antigravity.google/cli/install.sh"
-MAX_INSTALLER_BYTES = 1024 * 1024
-NPM_PACKAGES = {"codex": "@openai/codex", "claude": "@anthropic-ai/claude-code"}
-CODEX_MANAGED_VERSION = "0.179.0"
+VENDOR_DOCS = {
+    "codex": "https://developers.openai.com/codex/cli/",
+    "agy": "https://antigravity.google/docs/cli/",
+    "claude": "https://code.claude.com/docs/en/setup",
+}
 VENDOR_AUTH = {
     "codex": {"login": ["login", "--device-auth"], "logout": ["logout"], "status": ["login", "status"]},
     "agy": {"login": ["login", "--no-browser"], "logout": ["logout"], "status": ["login", "--status"]},
@@ -29,28 +24,13 @@ VENDOR_AUTH = {
 }
 
 
-def command(provider, action, home, version, installer):
+def command(provider, action, home):
     binary = str(home / ".local/bin" / provider)
     if action == "version":
         return [binary, "--version"]
     if action in VENDOR_AUTH[provider]:
         return [binary, *VENDOR_AUTH[provider][action]]
-    if provider == "agy":
-        if action == "update":
-            return [binary, "update"]
-        if installer is None:
-            raise ValueError("missing the vendor installer")
-        return ["/bin/bash", str(installer), "--dir", str(home / ".local/bin")]
-
-    if version is not None and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version) is None:
-        raise ValueError("--version must be an exact numeric version (X.Y.Z)")
-    if provider == "codex" and action == "update" and version is None:
-        raise ValueError("Codex update requires an explicit --version; managed inference accepts only its pinned version")
-    version = version or (CODEX_MANAGED_VERSION if provider == "codex" else "latest")
-    return [
-        "/usr/bin/npm", "install", "--global", "--prefix", str(home / ".local"),
-        "--registry", "https://registry.npmjs.org/", f"{NPM_PACKAGES[provider]}@{version}",
-    ]
+    raise ValueError(f"Manage the CLI with the official vendor instructions at {VENDOR_DOCS[provider]}")
 
 
 def validate_account(account, runner, uid, gid, groups):
@@ -100,25 +80,6 @@ def agy_bus(uid):
     return {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"}
 
 
-class OfficialInstallerRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        url = urlsplit(newurl)
-        if url.scheme != "https" or url.netloc != "antigravity.google":
-            raise ValueError("the AGY installer redirected outside its official HTTPS origin")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def official_installer(expected_sha256):
-    opener = build_opener(ProxyHandler({}), OfficialInstallerRedirects())
-    with opener.open(AGY_INSTALL_URL, timeout=30) as response:
-        payload = response.read(MAX_INSTALLER_BYTES + 1)
-    if not payload.startswith(b"#!") or len(payload) > MAX_INSTALLER_BYTES:
-        raise ValueError("unexpected AGY installer format or size")
-    if expected_sha256 and hashlib.sha256(payload).hexdigest() != expected_sha256:
-        raise ValueError("AGY installer SHA-256 did not match")
-    return payload
-
-
 def run_command(args, home, env):
     path = Path(args[0])
     if path.is_relative_to(home):
@@ -127,7 +88,7 @@ def run_command(args, home, env):
             if not resolved.is_relative_to(home) or not resolved.is_file() or not os.access(resolved, os.X_OK):
                 raise ValueError("unusable local provider executable")
         except (OSError, RuntimeError, ValueError):
-            raise ValueError("provider executable missing or outside the dedicated profile: run install first") from None
+            raise ValueError("provider executable missing or outside the dedicated profile: follow the official vendor installation instructions") from None
     elif not path.is_file():
         raise ValueError(f"missing system prerequisite: {path.name}")
     subprocess.run(args, cwd=home, env=env, check=True)
@@ -138,14 +99,6 @@ def manage(args):
     root = validate_account(pwd.getpwnam(CLI_USER), pwd.getpwnam("ap-runner"), uid, os.getegid(), os.getgroups())
     if args.action == "login" and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("login must run in the operator's private interactive terminal")
-    if args.version is not None and (args.provider not in NPM_PACKAGES or args.action not in ("install", "update")):
-        raise ValueError("--version applies to Codex and Claude install or update")
-    if args.installer_sha256 is not None and (
-        args.provider != "agy" or args.action != "install"
-        or re.fullmatch(r"[a-fA-F0-9]{64}", args.installer_sha256) is None
-    ):
-        raise ValueError("--installer-sha256 requires 64 hexadecimal digits and applies to AGY install")
-
     os.umask(0o077)
     verify_private_dir(root, uid)
     home = root / args.provider
@@ -161,24 +114,13 @@ def manage(args):
     fd = os.open(home / ".runner-cli.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.provider == "agy" and args.action == "install":
-            pin = args.installer_sha256.lower() if args.installer_sha256 else None
-            with tempfile.NamedTemporaryFile(dir=home, prefix=".vendor-installer-") as installer:
-                installer.write(official_installer(pin))
-                installer.flush()
-                run_command(command(args.provider, args.action, home, None, Path(installer.name)), home, env)
-        else:
-            run_command(command(args.provider, args.action, home, args.version, None), home, env)
-        if args.action in ("install", "update"):
-            run_command(command(args.provider, "version", home, None, None), home, env)
+        run_command(command(args.provider, args.action, home), home, env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("provider", choices=VENDOR_AUTH)
-    parser.add_argument("action", choices=["install", "update", "login", "logout", "status", "version"])
-    parser.add_argument("--version", help="exact npm version for Codex or Claude package")
-    parser.add_argument("--installer-sha256", help="verify the official AGY Linux installer against this digest")
+    parser.add_argument("action", choices=["login", "logout", "status", "version"])
     args = parser.parse_args()
     try:
         manage(args)
@@ -194,7 +136,7 @@ def main():
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    except (OSError, URLError):
+    except OSError:
         print("Lifecycle operation could not access its local profile or vendor HTTPS endpoint.", file=sys.stderr)
         return 1
     return 0

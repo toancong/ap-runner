@@ -142,5 +142,57 @@ class ManagedSetupTest(unittest.TestCase):
         apply.assert_not_called()
 
 
+class IntegrationTest(unittest.TestCase):
+    def test_integration_is_repeatable_and_never_runs_vendor_code_as_root(self):
+        from types import SimpleNamespace
+        import os
+        import json
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            binary = root / 'vendor'
+            binary.write_bytes(b'\x7fELFfixture')
+            binary.chmod(0o755)
+            user = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+
+            def directory(path, create=False):
+                if create:
+                    path.mkdir(parents=True, exist_ok=True)
+                self.assertTrue(path.is_dir())
+
+            with patch.object(setup, 'RUNTIME', root), patch.object(setup, 'CONFIG', root), \
+                 patch.object(setup, 'trusted_dir', side_effect=directory), patch.object(setup, 'trusted_file'), \
+                 patch.object(setup.subprocess, 'run') as run:
+                for driver in ('codex', 'claude', 'agy'):
+                    jail, network = setup.paths(driver)
+                    for path in (jail, network):
+                        path.parent.mkdir(exist_ok=True)
+                    args = (driver, driver, binary, '1.2.3', user)
+                    setup.integrate_cli(*args)
+                    stage = root / 'providers' / driver
+                    self.assertEqual(json.loads((stage / 'profile.json').read_text())['driver'], driver)
+                    self.assertEqual(json.loads(network.read_text()), {'mode': 'public_internet'})
+                    self.assertEqual((stage / 'account').exists(), driver == 'codex')
+                    if driver == 'codex':
+                        (stage / 'account/session').write_text('synthetic')
+                    setup.integrate_cli(*args)
+                    self.assertIn('fstype: "proc" rw: true', jail.read_text())
+                    self.assertNotIn(str(binary), jail.read_text())
+                    if driver == 'codex':
+                        self.assertEqual((stage / 'account/session').read_text(), 'synthetic')
+                    else:
+                        self.assertNotIn('/home/provider', jail.read_text())
+                    network.write_bytes(setup.OFFLINE)
+                    with self.assertRaisesRegex(ValueError, 'already configured'):
+                        setup.integrate_cli(*args)
+                    self.assertEqual(network.read_bytes(), setup.OFFLINE)
+                binary.write_bytes(b'\x7fELFchanged')
+                with self.assertRaisesRegex(ValueError, 'binary changed'):
+                    setup.integrate_cli(*args)
+                binary.write_bytes(b'#!/bin/sh')
+                with self.assertRaisesRegex(ValueError, 'ELF'):
+                    setup.integrate_cli(*args)
+                run.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

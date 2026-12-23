@@ -1,8 +1,8 @@
 # Restricted CLI JSON inference pilot
 
-The same authenticated HTTPS JSON job/lease/receipt path can run a single
+The authenticated HTTPS JSON job/lease/receipt path recognizes a single
 `cli_inference` job via Codex (`codex`), Claude Code (`claude`), or Antigravity
-(`agy`). These are driver IDs distinct from API drivers. The selected mode,
+(`agy`). Codex inference is experimental, Claude requires a gateway and AGY execution remains unavailable. The selected mode,
 profile, driver and model must match the operator's command. There is no API
 fallback. This is the tool-free inference route, not the separately provisioned
 workspace agent mode.

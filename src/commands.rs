@@ -160,6 +160,10 @@ async fn doctor(
     #[arg(long)] profile: Option<String>,
     #[arg(long)] mode: Option<String>,
     #[arg(long)] online: bool,
+    #[arg(long)] state: Option<String>,
+    #[arg(long)] alias: Option<String>,
+    #[arg(long)] driver: Option<String>,
+    #[arg(long)] live_model: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<()> {
     use crate::managed_network::Route;
@@ -170,14 +174,48 @@ async fn doctor(
         "cli_agent" => Route::NativeCli,
         _ => return Err(laravel::Error::msg("Unknown managed execution mode.")),
     };
-    // The doctor function only emits fixed, local remediation messages.
-    crate::managed_jail::doctor(profile.as_deref().unwrap_or("default"), route, online).await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    console.line("Managed NsJail launch and workspace read/write passed.");
-    if online {
-        console.line("The configured gateway answered over HTTPS through the managed proxy.");
+    if (live_model.is_some() || driver.is_some()) && !matches!(route, Route::NativeCli) {
+        return Err(laravel::Error::msg("Use --mode cli_agent for --driver or --live-model."));
     }
-    console.line("Provider authentication and native tool behavior require a managed job.");
+    let profile = profile.as_deref().unwrap_or("default");
+    let root = PathBuf::from(state.as_deref().unwrap_or("/var/lib/ap-runner"));
+    crate::managed_jail::doctor(profile, route, online).await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    console.line("Runtime verified. NsJail workspace read/write and host marker checks passed.");
+    if let Some(alias) = alias {
+        let store = crate::controller::Store::open(&root).map_err(failure)?;
+        let client = crate::controller::Client::new().map_err(failure)?;
+        client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
+        console.line("Controller heartbeat acknowledged.");
+    }
+    if matches!(route, Route::NativeCli) {
+        let driver = driver.as_deref().unwrap_or("codex");
+        let challenge = uuid::Uuid::new_v4().to_string();
+        let job: Job = serde_json::from_value(json!({
+            "provider":profile, "model":live_model.as_deref().unwrap_or("unused"),
+            "input":challenge, "timeout":90, "max_steps":1,
+            "instructions":"Use shell commands to read the input and write result.json containing just the input as the string field proof."
+        }))?;
+        let authenticated = tokio::time::timeout(Duration::from_secs(30),
+            crate::cli_inference::doctor_native(&root, &job, driver)).await
+            .map_err(|_| laravel::Error::msg("Unavailable: native check timed out."))?
+            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        console.line("Installed and configured. In-jail CLI version verified.");
+        if authenticated {
+            console.line("Authenticated locally. Native sandbox canary passed.");
+        }
+        if live_model.is_some() {
+            let schema = json!({"type":"object","properties":{"proof":{"type":"string"}},"required":["proof"],"additionalProperties":false});
+            let result = crate::cli_agent::execute(&root, &job, driver, &schema).await.map_err(failure)?;
+            let proof = result["text"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+            if result["outcome"] != "completed" || proof != Some(json!({"proof":challenge})) {
+                return Err(laravel::Error::msg("Unavailable: live workspace result failed. Check model access and native tool permissions."));
+            }
+            console.line("Ready for the tested model. Live workspace challenge passed.");
+        } else {
+            console.line("Pending acceptance. Add --live-model MODEL to run a billable workspace verification.");
+        }
+    }
     Ok(())
 }
 

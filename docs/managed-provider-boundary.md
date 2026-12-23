@@ -102,7 +102,7 @@ allowlist. Never put a shared unrestricted proxy here.
 ### Experimental Codex subscription inference
 
 Codex single-step JSON inference has an experimental subscription
-credential boundary. Codex and Claude workspace execution use the separate
+credential boundary. Direct Codex agent execution has a [separate native profile](managed-setup.md). Gateway-backed Codex and Claude workspace jobs use the
 [CLI gateway policy](managed-workspace-agent.md) with an ephemeral CLI home.
 Claude and Antigravity subscription credentials stay outside remote jobs.
 Each network policy authorizes its own execution routes.

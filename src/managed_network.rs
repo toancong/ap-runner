@@ -22,6 +22,7 @@ const PROFILES: &str = "/etc/ap-runner/network-profiles";
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum Policy {
     Offline {},
+    PublicInternet {},
     ProviderProxy { address: Ipv4Addr, port: u16 },
     CodexInferenceProxy { address: Ipv4Addr, port: u16 },
     CliGatewayProxy {
@@ -31,6 +32,21 @@ enum Policy {
         #[serde(default)]
         tool_network: bool,
     },
+}
+
+fn protected_routes(bytes: &[u8]) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct RouteEntry { dst: String }
+    let mut routes = Vec::new();
+    for entry in serde_json::from_slice::<Vec<RouteEntry>>(bytes)? {
+        if entry.dst == "default" { continue; }
+        let (addr, bits) = entry.dst.split_once('/').unwrap_or((&entry.dst, "32"));
+        let bits: u8 = bits.parse()?;
+        ensure!((1..=32).contains(&bits), "invalid host prefix");
+        routes.push(format!("{}/{bits}", addr.parse::<Ipv4Addr>()?));
+    }
+    ensure!(!routes.is_empty(), "missing host routes");
+    Ok(routes)
 }
 
 impl Policy {
@@ -85,15 +101,29 @@ impl Policy {
 
     fn permits(&self, route: Route) -> bool {
         matches!((self, route),
-            (Self::Offline {}, Route::Api | Route::CodexInference)
+            (Self::PublicInternet {}, Route::NativeCli | Route::CodexInference)
+            | (Self::Offline {}, Route::Api | Route::CodexInference)
             | (Self::ProviderProxy { .. }, Route::Api)
             | (Self::CodexInferenceProxy { .. }, Route::CodexInference)
             | (Self::CliGatewayProxy { .. }, Route::CliGateway | Route::NativeCli))
     }
 
+    #[cfg(test)]
     fn firewall(&self) -> String {
+        self.rules(&[])
+    }
+
+    fn rules(&self, routes: &[String]) -> String {
         let allowed = match self {
             Self::Offline {} => String::new(),
+            Self::PublicInternet {} => {
+                let mut rules = String::from("    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4, 168.63.129.16 } drop;\n");
+                for route in routes {
+                    rules.push_str(&format!("    ip daddr {route} drop;\n"));
+                }
+                rules.push_str("    ip daddr { 1.1.1.1, 1.0.0.1 } udp dport 53 accept;\n    ip daddr { 1.1.1.1, 1.0.0.1 } tcp dport 53 accept;\n    meta nfproto ipv4 tcp dport { 80, 443 } ct state new,established accept;\n");
+                rules
+            }
             Self::ProviderProxy { address, port }
             | Self::CodexInferenceProxy { address, port }
             | Self::CliGatewayProxy { address, port, .. } => {
@@ -119,7 +149,7 @@ impl Policy {
 
     fn proxy(&self) -> Option<String> {
         match self {
-            Self::Offline {} => None,
+            Self::Offline {} | Self::PublicInternet {} => None,
             Self::ProviderProxy { address, port }
             | Self::CodexInferenceProxy { address, port }
             | Self::CliGatewayProxy { address, port, .. } => Some(format!("http://{address}:{port}")),
@@ -217,7 +247,7 @@ impl NetworkSession {
             anyhow::anyhow!("Invalid network policy; check ownership, mode and proxy settings.")
         })?;
         ensure!(policy.permits(route), "Network policy does not enable this execution mode; check the profile's mode.");
-        if policy.proxy().is_some() {
+        if policy != (Policy::Offline {}) {
             ensure!(Path::new("/dev/net/tun").exists(),
                 "TUN device unavailable; provision /dev/net/tun for online profiles.");
         }
@@ -295,7 +325,18 @@ impl NetworkSession {
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().context("network firewall launch failed")?;
         let mut stdin = child.stdin.take().context("missing firewall pipe")?;
-        let rules = self.policy.firewall();
+        // Snapshot host-local addresses and specific routes (including VPNs)
+        // outside the guest network. Never pass arbitrary ip output to nft.
+        let routes = if self.public_internet() {
+            let output = trusted_command("/usr/bin/ip")?
+                .args(["-j", "-4", "route", "show", "table", "all"])
+                .stdout(Stdio::piped()).output().await?;
+            ensure!(output.status.success(), "cannot inspect host routes");
+            protected_routes(&output.stdout)?
+        } else {
+            Vec::new()
+        };
+        let rules = self.policy.rules(&routes);
         // Keep both the write result and child exit status: an early parser
         // failure may close stdin before the write completes.
         let written = async {
@@ -347,6 +388,10 @@ impl NetworkSession {
             .arg(format!("--map-group={}", self.worker_gid))
             .arg("--");
         cmd
+    }
+
+    pub(crate) fn public_internet(&self) -> bool {
+        matches!(self.policy, Policy::PublicInternet {})
     }
 
     pub(crate) fn proxy(&self) -> Option<String> {
@@ -439,6 +484,21 @@ mod tests {
             drop(session);
             assert_reaped([pid, pid]).await;
         }
+    }
+
+    #[test]
+    fn public_web_excludes_local_routes_and_other_protocols() {
+        let routes = protected_routes(br#"[{"dst":"default"},{"dst":"8.8.8.8"},{"dst":"9.9.9.0/24"}]"#).unwrap();
+        let policy = Policy::PublicInternet {};
+        assert!(policy.permits(Route::NativeCli));
+        assert!(!policy.permits(Route::Api));
+        let rules = policy.rules(&routes);
+        for target in ["8.8.8.8/32", "9.9.9.0/24", "169.254.0.0/16", "168.63.129.16", "10.0.0.0/8"] {
+            assert!(rules.find(target).unwrap() < rules.find("tcp dport { 80").unwrap());
+        }
+        assert!(rules.contains("meta nfproto ipv4"));
+        assert!(protected_routes(br#"[{"dst":"1.2.3.4 accept"}]"#).is_err());
+        assert!(protected_routes(b"[]").is_err());
     }
 
     #[test]
@@ -587,6 +647,31 @@ mod tests {
         assert_reaped([pid, pid]).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires non-root Linux slirp4netns and public HTTPS"]
+    async fn real_public_web_and_cleanup() {
+        let session = NetworkSession::create(Policy::PublicInternet {}).await.unwrap();
+        let pids = helper_pids(&session);
+        // This test enters only the network namespace. Use the managed
+        // resolver explicitly instead of reading the host resolv.conf.
+        let dns = session.enter_command().arg("/usr/bin/dig")
+            .args(["+short", "+timeout=3", "+tries=1", "@1.1.1.1", "example.com", "A"])
+            .output().await.unwrap();
+        assert!(dns.status.success());
+        let ip = std::str::from_utf8(&dns.stdout).unwrap().lines()
+            .find_map(|line| line.parse::<Ipv4Addr>().ok()).expect("public DNS response");
+        let status = session.enter_command().arg("/usr/bin/curl")
+            .args(["-q", "-sS", "-4", "-I", "--max-time", "10", "--resolve",
+                &format!("example.com:443:{ip}"), "https://example.com"])
+            .stdout(Stdio::null()).status().await.unwrap();
+        assert!(status.success());
+        assert!(!session.enter_command().arg("/usr/sbin/nft")
+            .args(["delete", "table", "inet", "runner_filter"])
+            .stderr(Stdio::null()).status().await.unwrap().success());
+        drop(session);
+        assert_reaped(pids).await;
+    }
+
     async fn real_proxy_session(address: Ipv4Addr, port: u16) -> NetworkSession {
         assert_ne!(unsafe { libc::geteuid() }, 0, "run as a non-root service user");
         tokio::time::timeout(
@@ -664,7 +749,7 @@ mod tests {
         let b = real_proxy_session(address, 3128).await;
         assert_ne!(a.net.metadata().unwrap().ino(), b.net.metadata().unwrap().ino());
         assert_ne!(a.user.metadata().unwrap().ino(), b.user.metadata().unwrap().ino());
-        let ip = operator_file(Path::new("/usr/sbin/ip")).unwrap();
+        let ip = operator_file(Path::new("/usr/bin/ip")).unwrap();
         for session in [&a, &b] {
             let output = session.enter_command().arg(&ip).args(["link", "show", "tap0"])
                 .output().await.unwrap();

@@ -112,7 +112,16 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
             "input":job.input, "instructions":job.instructions, "output_schema":schema
         }),
     )?;
-    let (gateway, tool_network) = jail.gateway().context("missing native CLI gateway policy")?;
+    let direct = jail.public_internet();
+    if direct && !cli_inference::codex::approved_agent(&profile) {
+        return Ok(cli_inference::missing_managed());
+    }
+    let _subscription = direct.then(|| state.lock("cli-subscription")).transpose()?;
+    let (gateway, tool_network) = if direct {
+        ("", true)
+    } else {
+        jail.gateway().context("missing native CLI gateway policy")?
+    };
     ensure!(driver == "codex" || !tool_network, "Package network access requires a Codex workspace profile");
     let gateway = gateway.to_owned();
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
@@ -128,6 +137,12 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
             return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
         }
         match driver {
+            "codex" if direct => {
+                let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
+                args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
+                    "--skip-git-repo-check", "--ephemeral", "--model", &job.model, PROMPT]);
+                invocation.capture(&args, b"").await?;
+            }
             "codex" => {
                 let native = async {
                     let help = invocation.capture(&["sandbox", "--help"], b"").await?;

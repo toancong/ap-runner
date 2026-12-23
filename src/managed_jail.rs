@@ -101,17 +101,21 @@ async fn doctor_mounts(jail: &mut ManagedJail) -> Result<tempfile::TempDir> {
         (workspace.clone(), workspace, "/workspace", "/workspace")
     };
     fs::write(input.join("doctor-input"), b"runner-doctor")?;
+    let host_only = private_scratch("runner-host-only-")?;
     let mut command = jail.command(Path::new("/bin/sh"));
     command.args([
         "-ec",
         r#"test "$(pwd -P)" = "$2"
+           test ! -e "$4"
+           test ! -e /run/docker.sock
+           test ! -e /var/lib/ap-runner
            if test "$3" = gateway; then printf smoke > /runner-home/.doctor; fi
            /bin/cat "$1/doctor-input" > "$2/doctor-output""#,
         "runner-doctor",
         in_jail,
         out_jail,
         if jail.gateway().is_some() { "gateway" } else { "offline" },
-    ]);
+    ]).arg(host_only.path());
     let status = tokio::time::timeout(std::time::Duration::from_secs(jail.timeout), command.status()).await;
     ensure!(
         matches!(status, Ok(Ok(exit)) if exit.success())
@@ -127,7 +131,9 @@ pub(crate) async fn doctor(profile: &str, route: Route, online: bool) -> Result<
     const TIMEOUT: u64 = 10;
     let cwd = if matches!(route, Route::Api) { "/runner-output" } else { "/workspace" };
     let mut jail = build_jail(profile, TIMEOUT, cwd, route).await?;
-    let gateway = if online {
+    let gateway = if jail.public_internet() {
+        Some("https://example.com/".to_owned())
+    } else if online {
         let (gateway, _) = jail.gateway()
             .context("Online doctor requires a cli_gateway_proxy profile; choose --mode cli_gateway or cli_agent.")?;
         Some(gateway.to_owned())
@@ -140,7 +146,7 @@ pub(crate) async fn doctor(profile: &str, route: Route, online: bool) -> Result<
         curl.args(["--disable", "--silent", "--head", "--max-time", "8", "--", &gateway]);
         let status = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT), curl.status()).await;
         ensure!(matches!(status, Ok(Ok(exit)) if exit.success()),
-            "Gateway HTTPS probe failed; check the proxy allowlist, gateway URL, runtime CA certificates and connectivity.");
+            "HTTPS probe failed; check DNS, allowed destinations and runtime CA certificates.");
     }
     Ok(())
 }
@@ -176,6 +182,10 @@ impl ManagedJail {
 
     pub(crate) fn bind_rw(&mut self, source: &Path, dest: &str) -> Result<()> {
         self.bind(source, dest, false)
+    }
+
+    pub(crate) fn public_internet(&self) -> bool {
+        self.network.as_ref().is_some_and(|network| network.public_internet())
     }
 
     pub(crate) fn gateway(&self) -> Option<(&str, bool)> {

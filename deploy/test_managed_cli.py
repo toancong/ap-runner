@@ -5,28 +5,25 @@ from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
 
-import hashlib
-import io
 import managed_cli as cli
 
 
 class ManagedCliTests(TestCase):
     home = Path("/var/lib/ap-runner-cli/codex")
 
-    def test_codex_install_defaults_to_managed_version(self):
-        self.assertEqual(
-            cli.command("codex", "install", self.home, None, None),
-            ["/usr/bin/npm", "install", "--global", "--prefix", str(self.home / ".local"),
-             "--registry", "https://registry.npmjs.org/", "@openai/codex@0.179.0"],
-        )
+    def assert_manual_only(self, driver, action):
+        with patch.object(cli.subprocess, "run") as run, self.assertRaisesRegex(ValueError, "official vendor"):
+            cli.command(driver, action, self.home)
+        run.assert_not_called()
+
+    def test_codex_install_is_never_dispatched(self):
+        self.assert_manual_only("codex", "install")
 
     def test_codex_update_does_not_implicitly_unpin(self):
-        with self.assertRaisesRegex(ValueError, "explicit --version"):
-            cli.command("codex", "update", self.home, None, None)
+        self.assert_manual_only("codex", "update")
 
-    def test_claude_update_uses_vendor_npm_package(self):
-        self.assertEqual(cli.command("claude", "update", self.home, None, None)[-1],
-                         "@anthropic-ai/claude-code@latest")
+    def test_claude_update_is_vendor_managed(self):
+        self.assert_manual_only("claude", "update")
 
     def test_vendor_auth_uses_interactive_supported_argv(self):
         for provider, login, logout in [
@@ -36,8 +33,8 @@ class ManagedCliTests(TestCase):
         ]:
             with self.subTest(provider=provider):
                 binary = str(self.home / ".local/bin" / provider)
-                self.assertEqual(cli.command(provider, "login", self.home, None, None), [binary, *login])
-                self.assertEqual(cli.command(provider, "logout", self.home, None, None), [binary, *logout])
+                self.assertEqual(cli.command(provider, "login", self.home), [binary, *login])
+                self.assertEqual(cli.command(provider, "logout", self.home), [binary, *logout])
 
     def test_auth_status_uses_native_provider_commands(self):
         for provider, status in [
@@ -46,19 +43,15 @@ class ManagedCliTests(TestCase):
             ("claude", ["auth", "status"]),
         ]:
             with self.subTest(provider=provider):
-                self.assertEqual(cli.command(provider, "status", self.home, None, None)[1:], status)
+                self.assertEqual(cli.command(provider, "status", self.home)[1:], status)
 
-    def test_agy_install_explicitly_targets_dedicated_bin_directory(self):
-        path = self.home / "installer"
-        self.assertEqual(cli.command("agy", "install", self.home, None, path),
-                         ["/bin/bash", str(path), "--dir", str(self.home / ".local/bin")])
-        self.assertEqual(cli.command("agy", "update", self.home, None, None),
-                         [str(self.home / ".local/bin/agy"), "update"])
+    def test_agy_install_and_update_are_manual(self):
+        for action in ("install", "update"):
+            self.assert_manual_only("agy", action)
 
-    def test_only_version_tokens_can_be_passed_to_npm(self):
-        for version in ("--registry", "file:/tmp/example", "latest", "2.1.0/bin"):
-            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "numeric version"):
-                cli.command("codex", "update", self.home, version, None)
+    def test_no_version_or_registry_override_is_dispatched(self):
+        for action in ("--registry", "file:/tmp/example", "latest", "2.1.0/bin"):
+            self.assert_manual_only("codex", action)
 
     def test_ambient_credentials_and_session_are_not_inherited(self):
         with patch.dict("os.environ", {"PATH": "/tmp/evil", "OPENAI_API_KEY": "dummy",
@@ -89,19 +82,18 @@ class ManagedCliTests(TestCase):
             with self.subTest(uid=uid, gid=gid), self.assertRaisesRegex(ValueError, "ap-runner-cli"):
                 cli.validate_account(cli_account, runner_account, 40, 41, [41])
 
-    def test_installer_is_fetched_from_fixed_vendor_origin_and_verifies_pin(self):
-        data = b"#!/bin/bash\n"
-        with patch.object(cli, "build_opener") as opener:
-            opener.return_value.open.side_effect = lambda *a, **k: io.BytesIO(data)
-            self.assertEqual(cli.official_installer(hashlib.sha256(data).hexdigest()), data)
-            opener.return_value.open.assert_called_once_with(cli.AGY_INSTALL_URL, timeout=30)
-            with self.assertRaisesRegex(ValueError, "SHA-256"):
-                cli.official_installer("0" * 64)
+    def test_vendor_installation_guidance_uses_official_https_origins(self):
+        from urllib.parse import urlsplit
+        for driver, host in [("codex", "developers.openai.com"), ("agy", "antigravity.google"),
+                             ("claude", "code.claude.com")]:
+            url = urlsplit(cli.VENDOR_DOCS[driver])
+            self.assertEqual((url.scheme, url.netloc), ("https", host))
 
-    def test_installer_rejects_cross_origin_redirect(self):
-        for url in ("http://antigravity.google/cli/install.sh", "https://not-vendor.invalid/install.sh"):
-            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "official HTTPS origin"):
-                cli.OfficialInstallerRedirects().redirect_request(None, None, 302, "", {}, url)
+    def test_installer_urls_are_never_opened_or_followed(self):
+        with patch("urllib.request.urlopen") as fetch:
+            for url in ("http://antigravity.google/cli/install.sh", "https://not-vendor.invalid/install.sh"):
+                self.assert_manual_only("agy", url)
+        fetch.assert_not_called()
 
     def test_agy_auth_does_not_accept_personal_bus(self):
         with patch("pathlib.Path.lstat", side_effect=FileNotFoundError), \

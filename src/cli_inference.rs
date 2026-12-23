@@ -258,12 +258,52 @@ fn decode(bytes: &[u8]) -> Result<Value> {
     parse_unique(std::str::from_utf8(bytes)?).map_err(|_| anyhow::anyhow!("invalid CLI JSON"))
 }
 
-pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
+async fn check_version(p: &Invocation<'_>) -> Result<()> {
     let version = p.capture(&["--version"], b"").await?;
     ensure!(
         std::str::from_utf8(&version)?.trim() == p.profile.version.trim(),
         "CLI version not approved"
     );
+    Ok(())
+}
+
+pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Result<bool> {
+    let state = State::open(root).context("Use a private --state owned by the Runner user.")?;
+    let profile = load_profile(&state, &job.provider, driver)
+        .context("Unavailable: integrate the installed CLI using managed_setup.py apply --cli first.")?;
+    let _guard = state.lock("cli-subscription").context("Account is busy; retry when idle.")?;
+    let jail = managed_jail::prepare(&job.provider, 15, WORKSPACE, crate::managed_network::Route::NativeCli)
+        .await?.context("Unavailable: check the native jail and network policy.")?;
+    let direct = jail.public_internet();
+    let scratch = managed_jail::private_scratch("runner-verify-")?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
+    check_version(&invocation).await.context("Unavailable: check runtime libraries and revalidate the installed CLI version.")?;
+    if !direct {
+        ensure!(crate::cli_agent::supports(driver), "Unavailable: unsupported gateway driver.");
+        return Ok(false);
+    }
+    match driver {
+        "codex" => {
+            ensure!(codex::approved_agent(&profile), "Unavailable: native Codex requires codex-cli 0.180.0 and the managed account home.");
+            codex::prove_credential_boundary(&invocation).await
+                .context("Unavailable: check bubblewrap, nested PID namespaces, workspace writes and the credential sentinel.")?;
+            check_codex_session(&invocation).await?;
+            Ok(true)
+        }
+        "agy" => anyhow::bail!("Installed and configured. Unavailable: no isolated AGY keyring and verified tool boundary. Do not forward the host bus."),
+        "claude" => anyhow::bail!("Installed and configured. Unavailable: subscription home isolation is unverified. Configure cli_gateway_proxy for Claude."),
+        _ => anyhow::bail!("Unavailable: unsupported driver."),
+    }
+}
+
+async fn check_codex_session(p: &Invocation<'_>) -> Result<()> {
+    p.capture(&["-c", r#"cli_auth_credentials_store="file""#, "login", "status"], b"").await
+        .context("Unavailable: run codex-auth --action login for this profile in a private terminal.")?;
+    Ok(())
+}
+
+pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
+    check_version(p).await?;
     // Gateway authentication is verified by the actual provider request.
     if matches!(&p.transport, Transport::Managed(jail) if jail.gateway().is_some()) {
         return Ok(());
@@ -282,6 +322,9 @@ pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
         "codex" => {
             if p.is_managed() {
                 codex::prove_credential_boundary(p).await?;
+                if codex::approved_agent(p.profile) {
+                    check_codex_session(p).await?;
+                }
             }
             // app-server's account/read is checked after initialization.
             true
@@ -319,6 +362,13 @@ fn completion(candidate: &Value, usage: Value, model: &str) -> Result<Value> {
 
 pub(crate) fn load_profile(state: &State, name: &str, driver: &str) -> Result<Profile> {
     let path = profile_path(state, name)?;
+    let staged = Path::new("/opt/ap-runner/managed-runtime/providers").join(name).join("profile.json");
+    if staged.try_exists()? {
+        ensure!(managed_jail::operator_file(&staged)? == staged, "untrusted provider manifest");
+        let profile: Profile = State::read(&staged)?;
+        profile.validate(driver)?;
+        return Ok(profile);
+    }
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(
         metadata.permissions().mode() & 0o077 == 0,
@@ -353,7 +403,7 @@ pub(crate) async fn codex_auth(root: &Path, name: &str, action: &str) -> Result<
         .map_err(|_| anyhow::anyhow!("The Codex account is in use or the Runner state is not writable."))?;
     let profile = load_profile(&state, name, "codex")
         .map_err(|_| anyhow::anyhow!("Configure an approved local Codex profile first."))?;
-    ensure!(codex::approved_credential_profile(&profile), "Codex profile is not approved for managed authentication.");
+    ensure!(codex::approved_credential_profile(&profile) || codex::approved_agent(&profile), "Codex profile is not approved for managed authentication.");
     let scratch = managed_jail::private_scratch("runner-cli-auth-")
         .map_err(|_| anyhow::anyhow!("Private scratch space is unavailable."))?;
     let mut jail = managed_jail::prepare(name, TIMEOUT, WORKSPACE,
@@ -371,7 +421,7 @@ pub(crate) async fn codex_auth(root: &Path, name: &str, action: &str) -> Result<
 
     let mut command = invocation.command()
         .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
-    command.args(codex::ISOLATION_ARGS).args(args)
+    command.args(if codex::approved_agent(&profile) { codex::AGENT_ARGS } else { codex::ISOLATION_ARGS }).args(args)
         .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     let mut process = Process::start(&mut command)
         .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;

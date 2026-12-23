@@ -16,29 +16,34 @@ Use `apply --runtime-package ffmpeg --runtime-package fonts-noto-core` on the fi
 
 `managed_setup.py check` checks host files and accounts. Run `ap-runner doctor` as the service identity to verify the actual kernel, NsJail and workspace path. If the namespace fails, check whether the kernel and per-program AppArmor policy allow nested user namespaces for the service. An online profile also needs `/dev/net/tun`, slirp4netns and nftables. Use `doctor --profile NAME --mode cli_agent --online` for the configured gateway's HTTPS path. A provider call and its native tools are verified separately with a dedicated live job.
 
-## Operator CLI lifecycle
+## Connect an operator-installed CLI
 
-Run the helper under the separate `ap-runner-cli` user. Substitute `codex`, `agy` or `claude` for the provider.
+Install, update and remove each CLI yourself with the vendor's instructions for [Codex](https://developers.openai.com/codex/cli/), [Antigravity](https://antigravity.google/docs/cli/) or [Claude Code](https://code.claude.com/docs/en/setup). Check the applicable [OpenAI](https://openai.com/policies/terms-of-use/), [Google](https://antigravity.google/terms/) and [Anthropic](https://code.claude.com/docs/en/legal-and-compliance) terms before enabling unattended use. Only run your own authorized workloads on your account. Do not share accounts or redistribute a staged image.
 
-```sh
-sudo -u ap-runner-cli -- python3 -I /trusted/path/managed_cli.py codex install
-sudo -u ap-runner-cli -- python3 -I /trusted/path/managed_cli.py codex update --version 0.179.0
-sudo -u ap-runner-cli -- python3 -I /trusted/path/managed_cli.py codex login
-sudo -u ap-runner-cli -- python3 -I /trusted/path/managed_cli.py codex status
-sudo -u ap-runner-cli -- python3 -I /trusted/path/managed_cli.py codex logout
-```
-
-Use a private interactive terminal for login. Codex and Claude install from the official npm packages. Codex updates take an exact version. AGY uses its Linux installer and native update. The AGY installer accepts an optional `--installer-sha256`, and AGY authentication uses an active D-Bus session and unlocked keyring belonging to `ap-runner-cli`. Each provider has a dedicated local home. The lifecycle homes stay outside job mounts.
-
-Managed Codex subscription inference uses a separate, pinned jail home. Follow the [Codex provisioning steps](managed-provider-boundary.md#experimental-codex-subscription-inference) and use the native login actions under the Runner service identity.
+Use a trusted standalone Linux ELF from the vendor. Check your PATH before invoking a local CLI. Run these commands as the operator from the reviewed checkout. The version command runs under your own identity. Setup stages only the selected executable in a root-owned directory and mounts it read-only into one profile. A script wrapper requires the underlying vendor ELF. No credentials or host home are imported.
 
 ```sh
-sudo -u ap-runner -- ap-runner codex-auth --state /var/lib/ap-runner --profile codex --action login
-sudo -u ap-runner -- ap-runner codex-auth --state /var/lib/ap-runner --profile codex --action status
-sudo -u ap-runner -- ap-runner codex-auth --state /var/lib/ap-runner --profile codex --action logout
+ap-runner discover
+driver=codex
+profile=codex-native
+sudo python3 -I deploy/managed_setup.py apply --profile "$profile" --cli "$driver" \
+  --binary "$(command -v "$driver")" --cli-version "$("$driver" --version)"
+ar() { sudo -u ap-runner -- /usr/local/bin/ap-runner "$@"; }
+ar codex-auth --state /var/lib/ap-runner --profile "$profile" --action login
+ar doctor --mode cli_agent --profile "$profile" --driver "$driver"
 ```
 
-Use the [workspace gateway profile](managed-workspace-agent.md) for native Codex or Claude workspace jobs. Claude can also use the gateway for tool-free structured inference. AGY lifecycle and protocol fixtures are available. AGY remote execution remains disabled pending an isolated authentication and tool boundary.
+The direct native pilot pins Codex 0.180.0. Use a private terminal for [device login](https://developers.openai.com/codex/auth/). The CLI manages its own session and refresh in a dedicated home. Use the same command with `status` or `logout`. Repeating setup preserves the account and policy. A changed binary or version requires a new profile and revalidation. The staged copy remains pinned until retired. Log out and retire the old profile before switching. Use one service state per installation.
+
+Doctor verifies the jail, workspace, host marker, HTTPS, pinned version, native sandbox and local Codex login status. Add `--alias NAME` after enrollment to check the controller. Only `--live-model MODEL` requests a potentially billable execution. It checks a fresh workspace challenge. It does not certify general tool safety, subscription entitlement for other models, or downstream workflow acceptance.
+
+For the other CLIs, repeat the integration command with a distinct profile and driver, then run Doctor with that driver. The CLI version runs inside the jail to detect missing runtime libraries. These direct profiles are diagnostic only. AGY needs an isolated Linux keyring and a verified tool boundary. Claude subscription file access from native tools has not been isolated here. Do not pass host D-Bus sockets, keyrings or tokens. Claude workspace jobs currently require the [gateway profile](managed-workspace-agent.md). Optional `managed_cli.py DRIVER login|status|logout|version` operates on separately installed CLIs under the dedicated operator account. Its local sessions are never mounted into jobs.
+
+## Internet and trust boundary
+
+New CLI integrations use `public_internet`. The standalone base profile stays offline. The private network permits IPv4 HTTP and HTTPS and DNS to 1.1.1.1 and 1.0.0.1. It drops local, private, link-local, reserved and metadata destinations and snapshots specific IPv4 host routes before connecting slirp. IPv6 and other ports remain closed. Environments blocking public DNS, using split default routes, changing routes during a job or exposing internal services via public NAT need a reviewed restricted policy. Public web access allows data uploads. Treat all job inputs as data that may leave the machine.
+
+Codex uses a named permission profile with workspace and temporary writes, network access and provider home denial. A fresh PID namespace and a synthetic marker check guard against inherited proc-root views. The canary samples shell access and cannot prove every harness operation safe. Use only trusted jobs during the pilot. See the [separate restricted inference boundary](managed-provider-boundary.md) for the older Codex inference protocol.
 
 ## Local verification
 
@@ -50,4 +55,4 @@ cargo test --locked --lib real_nsjail_workspace_and_host_boundary -- --ignored
 cargo test --locked --lib managed_network::tests::real_ -- --ignored --skip real_proxy_egress_enforcement
 ```
 
-The first three commands include synthetic provider, lifecycle and controller fixtures. The last two exercise real Linux isolation with synthetic workload data. Run them on a non-root Linux account with trusted NsJail, static BusyBox at `/usr/bin/busybox`, nftables, slirp4netns and user namespaces. The separately ignored egress packet test expects a disposable outer network namespace with only loopback and the synthetic addresses declared by the test.
+The first three commands include synthetic provider, lifecycle and controller fixtures. The last two exercise real Linux isolation with synthetic workload data. Run them on a non-root Linux account with trusted NsJail, static BusyBox at `/usr/bin/busybox`, nftables, slirp4netns, iproute2, dig, curl, public Internet and user namespaces. The separately ignored egress packet test expects a disposable outer network namespace with only loopback and the synthetic addresses declared by the test.

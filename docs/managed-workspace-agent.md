@@ -1,8 +1,10 @@
 # Managed workspace agents
 
-A local operator can enable `cli_agent` for a pinned Codex or Claude profile. The controller sends the v1 capability selector `{"ref":"job-scratch","access":"read_write"}`. The Runner stages `request.json` in a fresh workspace. The CLI uses its native tools and writes a single bounded JSON object to `result.json`. The controller validates that candidate against its workflow contract and owns artifact promotion. The single-step limit applies to Runner dispatch. The harness may run multiple native tool turns within the job deadline. Native workspace receipts omit provider token usage, so enforce a model budget at the gateway.
+A local operator can enable `cli_agent` for a pinned Codex or Claude profile. The controller sends the v1 capability selector `{"ref":"job-scratch","access":"read_write"}`. The Runner stages `request.json` in a fresh workspace. The CLI uses its native tools and writes a single bounded JSON object to `result.json`. The controller validates that candidate against its workflow contract and owns artifact promotion. The single-step limit applies to Runner dispatch. The harness may run multiple native tool turns within the job deadline. Native workspace receipts omit provider token usage, so enforce a model budget independently.
 
-## Configure a workspace profile
+For direct Codex login, follow [managed setup](managed-setup.md#connect-an-operator-installed-cli). The following alternative uses a credential-owning service and an ephemeral CLI home.
+
+## Configure a gateway workspace profile
 
 1. Create a dedicated profile with `managed_setup.py apply --profile workspace`. Install the reviewed CLI in the profile's read-only runtime image and pin its exact `--version` output, absolute in-jail executable and driver with `configure-cli-provider --state /var/lib/ap-runner --profile workspace --file PROFILE.json`. Retain the `home` field in the profile JSON for compatibility. The gateway launches use the jail's ephemeral `/runner-home` tmpfs. Custom jail policies need this mount.
 2. Configure a trusted HTTPS model gateway that owns provider credentials. Use an OpenAI Responses-compatible base URL for Codex and a Claude Code-compatible gateway for Claude. Authorize only the operator's dedicated proxy identity to reach this gateway and enforce per-runner budgets at the gateway. The CLI job may reach the gateway from an authorized workspace. Treat gateway access as a per-profile capability.

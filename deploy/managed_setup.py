@@ -6,6 +6,7 @@ import errno
 import fcntl
 import grp
 import hashlib
+import json
 import os
 import platform
 import pwd
@@ -26,7 +27,7 @@ OFFLINE = b'{"mode":"offline"}\n'
 USERS = ('ap-runner', 'ap-runner-cli')
 RUNTIME_PACKAGES = ('ca-certificates', 'curl', 'git', 'nodejs', 'npm', 'python3', 'python3-venv',
                     'bubblewrap', 'socat')
-PREREQUISITES = ('ca-certificates', 'curl', 'debootstrap', 'nodejs', 'npm', 'nftables', 'slirp4netns', 'util-linux')
+PREREQUISITES = ('ca-certificates', 'curl', 'debootstrap', 'iproute2', 'nftables', 'slirp4netns', 'util-linux')
 BUILD_USER = 'ap-runner-build'
 BUILD_PACKAGES = ('bison', 'flex', 'g++', 'libnl-route-3-dev', 'libprotobuf-dev',
                   'make', 'pkg-config', 'protobuf-compiler', 'tar')
@@ -38,7 +39,7 @@ UPSTREAM_SOURCE = (
      'b9a99b91af7abc84664803709072ee7f6a787dd3f39686484503154d93ef8f33'),
 )
 SOURCE_LIMIT = 4 * 1024 * 1024
-HELPERS = (Path('/usr/bin/unshare'), Path('/usr/bin/nsenter'),
+HELPERS = (Path('/usr/bin/ip'), Path('/usr/bin/unshare'), Path('/usr/bin/nsenter'),
            Path('/usr/bin/slirp4netns'), Path('/usr/sbin/nft'))
 
 
@@ -394,7 +395,70 @@ def ensure_nsjail(distribution, candidate, digest, build):
         raise ValueError('installed NsJail does not match the expected digest')
 
 
-def apply(profile, source, digest, build=True, packages=()):
+def integrate_cli(profile, driver, binary, version, user):
+    """Stage one local executable as data. Root never executes a vendor command."""
+    if driver not in ('codex', 'agy', 'claude') or not binary or not version or not re.fullmatch(
+            r'[A-Za-z0-9. ()_+-]{1,128}', version):
+        raise ValueError('supply --cli, --binary and the exact --cli-version')
+    if not binary.is_absolute():
+        raise ValueError('use the absolute vendor executable path')
+    with os.fdopen(os.open(binary.resolve(strict=True), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or info.st_mode & 0o6002:
+            raise ValueError('expected a regular vendor executable without set-id or world write')
+        data = src.read(512 * 1024 * 1024 + 1)
+    if not data.startswith(b'\x7fELF') or len(data) > 512 * 1024 * 1024:
+        raise ValueError('select the standalone Linux ELF from the official vendor installation')
+    stage = RUNTIME / 'providers' / profile
+    trusted_dir(stage, create=True)
+    image = RUNTIME / 'rootfs'
+    executable = f'/usr/local/bin/{driver}'
+    trusted_dir(image / 'usr/local/bin', create=True)
+    install_new(image / executable[1:], b'', 0o644)
+    install_new(stage / driver, data, 0o755)
+    with (stage / driver).open('rb') as staged:
+        digest = hashlib.file_digest(staged, 'sha256').digest()
+    if digest != hashlib.sha256(data).digest():
+        raise ValueError('CLI binary changed; select a fresh --profile and revalidate')
+    install_new(stage / 'dns', b'nameserver 1.1.1.1\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n', 0o644)
+    trusted_file(image / 'etc/resolv.conf')
+    mounts = f'mount {{ src: "{stage / driver}" dst: "{executable}" is_bind: true rw: false nosuid: true nodev: true }}\n'
+    mounts += f'mount {{ src: "{stage / "dns"}" dst: "/etc/resolv.conf" is_bind: true rw: false nosuid: true nodev: true }}\n'
+    home = '/runner-home'
+    if driver == 'codex':
+        home = '/home/provider'
+        trusted_dir(image / 'home/provider/.codex', create=True)
+        account_dir = stage / 'account'
+        if not os.path.lexists(account_dir):
+            with tempfile.TemporaryDirectory(dir=stage) as tmp:
+                new = Path(tmp) / 'account'
+                new.mkdir(mode=0o700)
+                (new / 'runner-isolation-sentinel').write_bytes(b'boundary')
+                os.chown(new, user.pw_uid, user.pw_gid)
+                new.rename(account_dir)
+        info = account_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != user.pw_uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('unsafe provider account directory')
+        mounts += f'mount {{ src: "{account_dir}" dst: "/home/provider/.codex" is_bind: true rw: true nosuid: true nodev: true }}\n'
+    # Bubblewrap must write the UID map of its own child. Mount a fresh
+    # procfs after the image, scoped to the jail PID namespace.
+    policy = jail_policy(user.pw_uid, user.pw_gid).replace(b'mount_proc: true', b'mount_proc: false')
+    policy += b'mount { dst: "/proc" fstype: "proc" rw: true nosuid: true nodev: true }\n'
+    policy += mounts.encode()
+    jail, network = paths(profile)
+    manifest = stage / 'profile.json'
+    spec = json.dumps(dict(driver=driver, executable=executable, home=home, version=version)).encode()
+    for path, content in [(jail, policy), (network, b'{"mode":"public_internet"}\n'), (manifest, spec)]:
+        if os.path.lexists(path):
+            trusted_file(path)
+            if path.read_bytes() != content:
+                raise ValueError('profile already configured differently; select a fresh --profile')
+    install_new(jail, policy, 0o644)
+    install_new(network, b'{"mode":"public_internet"}\n', 0o644)
+    install_new(manifest, spec, 0o644)
+
+
+def apply(profile, source, digest, build=True, packages=(), cli=None):
     if os.geteuid() != 0:
         raise ValueError('apply must run as root; use plan or check without root')
     distribution = distro(Path('/etc/os-release').read_text(), platform.machine())
@@ -416,6 +480,8 @@ def apply(profile, source, digest, build=True, packages=()):
         ensure_nsjail(distribution, candidate, digest, build)
         user, _ = (account(name, create=True) for name in USERS)
         rootfs(distribution, create=True, packages=packages)
+        if cli:
+            integrate_cli(profile, *cli, user)
         # A second invocation must not reset an approved online policy or jail.
         install_new(network, OFFLINE, 0o644)
         install_new(jail, jail_policy(user.pw_uid, user.pw_gid), 0o644)
@@ -425,6 +491,9 @@ def apply(profile, source, digest, build=True, packages=()):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('plan', 'check', 'apply'))
+    parser.add_argument('--cli', choices=('codex', 'agy', 'claude'))
+    parser.add_argument('--binary', type=Path)
+    parser.add_argument('--cli-version')
     parser.add_argument('--profile', default='default')
     parser.add_argument('--nsjail-binary', type=Path)
     parser.add_argument('--nsjail-sha256')
@@ -433,6 +502,9 @@ def main(argv=None):
                         help='add a signed distro package to the initial jail image (repeatable)')
     args = parser.parse_args(argv)
     try:
+        cli = (args.cli, args.binary, args.cli_version)
+        if any(cli) and (not all(cli) or args.action != 'apply' or args.profile == 'default'):
+            raise ValueError('CLI integration requires apply --profile NAME --cli DRIVER --binary PATH --cli-version VERSION')
         if args.build_nsjail and (args.nsjail_binary is not None or args.nsjail_sha256 is not None):
             raise ValueError('choose --build-nsjail or the pinned binary options, not both')
         if args.build_nsjail and args.action != 'apply':
@@ -450,7 +522,8 @@ def main(argv=None):
             return 0
         if args.action == 'check':
             return inspect(args.profile)
-        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package)
+        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
+                     **({"cli": cli} if args.cli else {}))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'managed setup: {error}', file=sys.stderr)
         return 1
