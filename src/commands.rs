@@ -182,6 +182,9 @@ async fn doctor(
     crate::managed_jail::doctor(profile, route, online).await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
     console.line("Runtime verified. NsJail workspace read/write and host marker checks passed.");
+    if online {
+        console.line("HTTPS probe passed for the configured network route.");
+    }
     if let Some(alias) = alias {
         let store = crate::controller::Store::open(&root).map_err(failure)?;
         let client = crate::controller::Client::new().map_err(failure)?;

@@ -1,6 +1,6 @@
 # Managed workspace agents
 
-A local operator can enable `cli_agent` for a pinned Codex or Claude profile. The controller sends the v1 capability selector `{"ref":"job-scratch","access":"read_write"}`. The Runner stages `request.json` in a fresh workspace. The CLI uses its native tools and writes a single bounded JSON object to `result.json`. The controller validates that candidate against its workflow contract and owns artifact promotion. The single-step limit applies to Runner dispatch. The harness may run multiple native tool turns within the job deadline. Native workspace receipts omit provider token usage, so enforce a model budget independently.
+A local operator can opt into the experimental direct Codex profile without a gateway. Codex and Claude can also use optional gateway profiles; these are not proof of direct subscription execution. Direct Claude and all AGY workspace execution remain unavailable. The controller sends the v1 capability selector `{"ref":"job-scratch","access":"read_write"}`. The Runner stages `request.json` in a fresh workspace. The CLI uses its native tools and writes a single bounded JSON object to `result.json`. The controller validates that candidate against its workflow contract and owns artifact promotion. The single-step limit applies to Runner dispatch. The harness may run multiple native tool turns within the job deadline. Native workspace receipts omit provider token usage, so enforce a model budget independently.
 
 For direct Codex login, follow [managed setup](managed-setup.md#connect-an-operator-installed-cli). The following alternative uses a credential-owning service and an ephemeral CLI home.
 
@@ -20,7 +20,7 @@ For direct Codex login, follow [managed setup](managed-setup.md#connect-an-opera
    }
    ```
 
-4. Run `ap-runner doctor --profile workspace --mode cli_agent --online` under the service identity. Submit one bounded live candidate before enabling the profile for a workflow. For Claude structured inference use the same network policy and `doctor --mode cli_gateway --online`.
+4. Run `ap-runner doctor --profile workspace --mode cli_agent --driver DRIVER --online` under the service identity. Submit one bounded live candidate before enabling the profile for a workflow. For Claude structured inference use the same network policy and `doctor --mode cli_gateway --online`.
 
 For example, place a reviewed standalone Codex ELF at `/opt/ap-runner/managed-runtime/rootfs/usr/local/bin/codex` and use this CLI profile JSON with the corresponding installed version.
 

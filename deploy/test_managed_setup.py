@@ -70,6 +70,19 @@ class ManagedSetupTest(unittest.TestCase):
         apply.assert_called_once_with('default', None, None, packages=['ffmpeg'])
         self.assertIs(setup.apply.__defaults__[0], True)
 
+    def test_cli_profile_defaults_to_driver_and_public_egress_is_opt_in(self):
+        args = ['apply', '--cli', 'codex', '--binary', '/tmp/vendor', '--cli-version', 'codex-cli 0.180.0']
+        spec = ('codex', pathlib.Path('/tmp/vendor'), 'codex-cli 0.180.0')
+        with patch.object(setup, 'apply', return_value=0) as apply:
+            self.assertEqual(setup.main(args), 0)
+            apply.assert_called_once_with('codex', None, None, packages=[], cli=spec, allow_internet=False)
+        with patch.object(setup, 'apply', return_value=0) as apply:
+            self.assertEqual(setup.main([*args, '--allow-internet', '--profile', 'reviewed']), 0)
+            apply.assert_called_once_with('reviewed', None, None, packages=[], cli=spec, allow_internet=True)
+        with patch.object(setup, 'apply') as apply, patch('sys.stderr'):
+            self.assertEqual(setup.main(['apply', '--allow-internet']), 1)
+            apply.assert_not_called()
+
     def test_runtime_package_arguments_are_data_and_deduplicated(self):
         distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
         args = setup.bootstrap_command(distro, pathlib.Path('/tmp/rootfs'), ['ffmpeg', 'python3'])
@@ -170,7 +183,7 @@ class IntegrationTest(unittest.TestCase):
                     setup.integrate_cli(*args)
                     stage = root / 'providers' / driver
                     self.assertEqual(json.loads((stage / 'profile.json').read_text())['driver'], driver)
-                    self.assertEqual(json.loads(network.read_text()), {'mode': 'public_internet'})
+                    self.assertEqual(json.loads(network.read_text()), {'mode': 'offline'})
                     self.assertEqual((stage / 'account').exists(), driver == 'codex')
                     if driver == 'codex':
                         (stage / 'account/session').write_text('synthetic')
@@ -181,10 +194,16 @@ class IntegrationTest(unittest.TestCase):
                         self.assertEqual((stage / 'account/session').read_text(), 'synthetic')
                     else:
                         self.assertNotIn('/home/provider', jail.read_text())
-                    network.write_bytes(setup.OFFLINE)
-                    with self.assertRaisesRegex(ValueError, 'already configured'):
-                        setup.integrate_cli(*args)
-                    self.assertEqual(network.read_bytes(), setup.OFFLINE)
+                    custom = b'{"mode":"cli_gateway_proxy","address":"8.8.8.8","port":3128,"gateway":"https://models.example.net/"}\n'
+                    network.write_bytes(custom)
+                    with patch('sys.stdout'):
+                        setup.integrate_cli(*args, allow_internet=True)
+                    self.assertEqual(network.read_bytes(), custom)
+                    network.unlink()
+                    setup.integrate_cli(*args, allow_internet=True)
+                    self.assertEqual(json.loads(network.read_text()), {'mode': 'public_internet'})
+                    setup.integrate_cli(*args)
+                    self.assertEqual(json.loads(network.read_text()), {'mode': 'public_internet'})
                 binary.write_bytes(b'\x7fELFchanged')
                 with self.assertRaisesRegex(ValueError, 'binary changed'):
                     setup.integrate_cli(*args)

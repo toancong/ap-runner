@@ -125,25 +125,28 @@ async fn doctor_mounts(jail: &mut ManagedJail) -> Result<tempfile::TempDir> {
     Ok(scratch)
 }
 
-/// Exercise the managed launch path with synthetic data and optionally probe the
-/// configured gateway's TLS and proxy path without credentials.
+fn doctor_endpoint(online: bool, public: bool, configured: Option<&str>) -> Result<Option<&str>> {
+    if !online {
+        return Ok(None);
+    }
+    if public {
+        return Ok(Some("https://example.com/"));
+    }
+    Ok(Some(configured.context("This policy has no HTTPS probe origin. Use Doctor without --online for local checks.")?))
+}
+
+/// Exercise the managed launch path with synthetic data. An HTTPS request
+/// through the configured route is made only on explicit opt-in.
 pub(crate) async fn doctor(profile: &str, route: Route, online: bool) -> Result<()> {
     const TIMEOUT: u64 = 10;
     let cwd = if matches!(route, Route::Api) { "/runner-output" } else { "/workspace" };
     let mut jail = build_jail(profile, TIMEOUT, cwd, route).await?;
-    let gateway = if jail.public_internet() {
-        Some("https://example.com/".to_owned())
-    } else if online {
-        let (gateway, _) = jail.gateway()
-            .context("Online doctor requires a cli_gateway_proxy profile; choose --mode cli_gateway or cli_agent.")?;
-        Some(gateway.to_owned())
-    } else {
-        None
-    };
+    let endpoint = doctor_endpoint(online, jail.public_internet(), jail.gateway().map(|(url, _)| url))?
+        .map(str::to_owned);
     let _scratch = doctor_mounts(&mut jail).await?;
-    if let Some(gateway) = gateway {
+    if let Some(endpoint) = endpoint {
         let mut curl = jail.command(Path::new("/usr/bin/curl"));
-        curl.args(["--disable", "--silent", "--head", "--max-time", "8", "--", &gateway]);
+        curl.args(["--disable", "--silent", "--head", "--max-time", "8", "--", &endpoint]);
         let status = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT), curl.status()).await;
         ensure!(matches!(status, Ok(Ok(exit)) if exit.success()),
             "HTTPS probe failed; check DNS, allowed destinations and runtime CA certificates.");
@@ -287,6 +290,16 @@ pub(crate) fn read_result(path: &Path, limit: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_makes_no_https_request_without_opt_in() {
+        let gateway = "https://models.example.net/";
+        assert_eq!(doctor_endpoint(false, true, None).unwrap(), None);
+        assert_eq!(doctor_endpoint(false, false, Some(gateway)).unwrap(), None);
+        assert_eq!(doctor_endpoint(true, true, None).unwrap(), Some("https://example.com/"));
+        assert_eq!(doctor_endpoint(true, false, Some(gateway)).unwrap(), Some(gateway));
+        assert!(doctor_endpoint(true, false, None).is_err());
+    }
 
     #[tokio::test]
     #[ignore = "requires trusted NsJail, static BusyBox and non-root Linux user namespaces"]

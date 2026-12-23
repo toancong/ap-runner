@@ -24,6 +24,7 @@ CONFIG = Path('/etc/ap-runner')
 RUNTIME = Path('/opt/ap-runner/managed-runtime')
 NSJAIL = Path('/usr/bin/nsjail')
 OFFLINE = b'{"mode":"offline"}\n'
+PUBLIC_INTERNET = b'{"mode":"public_internet"}\n'
 USERS = ('ap-runner', 'ap-runner-cli')
 RUNTIME_PACKAGES = ('ca-certificates', 'curl', 'git', 'nodejs', 'npm', 'python3', 'python3-venv',
                     'bubblewrap', 'socat')
@@ -395,7 +396,7 @@ def ensure_nsjail(distribution, candidate, digest, build):
         raise ValueError('installed NsJail does not match the expected digest')
 
 
-def integrate_cli(profile, driver, binary, version, user):
+def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False):
     """Stage one local executable as data. Root never executes a vendor command."""
     if driver not in ('codex', 'agy', 'claude') or not binary or not version or not re.fullmatch(
             r'[A-Za-z0-9. ()_+-]{1,128}', version):
@@ -448,17 +449,19 @@ def integrate_cli(profile, driver, binary, version, user):
     jail, network = paths(profile)
     manifest = stage / 'profile.json'
     spec = json.dumps(dict(driver=driver, executable=executable, home=home, version=version)).encode()
-    for path, content in [(jail, policy), (network, b'{"mode":"public_internet"}\n'), (manifest, spec)]:
+    for path, content in [(jail, policy), (manifest, spec)]:
         if os.path.lexists(path):
             trusted_file(path)
             if path.read_bytes() != content:
                 raise ValueError('profile already configured differently; select a fresh --profile')
     install_new(jail, policy, 0o644)
-    install_new(network, b'{"mode":"public_internet"}\n', 0o644)
+    install_new(network, PUBLIC_INTERNET if allow_internet else OFFLINE, 0o644)
+    if allow_internet and network.read_bytes() != PUBLIC_INTERNET:
+        print(f'Existing network policy preserved: {network}. Review it before enabling public web access.')
     install_new(manifest, spec, 0o644)
 
 
-def apply(profile, source, digest, build=True, packages=(), cli=None):
+def apply(profile, source, digest, build=True, packages=(), cli=None, allow_internet=False):
     if os.geteuid() != 0:
         raise ValueError('apply must run as root; use plan or check without root')
     distribution = distro(Path('/etc/os-release').read_text(), platform.machine())
@@ -481,10 +484,10 @@ def apply(profile, source, digest, build=True, packages=(), cli=None):
         user, _ = (account(name, create=True) for name in USERS)
         rootfs(distribution, create=True, packages=packages)
         if cli:
-            integrate_cli(profile, *cli, user)
-        # A second invocation must not reset an approved online policy or jail.
-        install_new(network, OFFLINE, 0o644)
-        install_new(jail, jail_policy(user.pw_uid, user.pw_gid), 0o644)
+            integrate_cli(profile, *cli, user, allow_internet=allow_internet)
+        else:
+            install_new(network, OFFLINE, 0o644)
+            install_new(jail, jail_policy(user.pw_uid, user.pw_gid), 0o644)
     return inspect(profile)
 
 
@@ -494,7 +497,9 @@ def main(argv=None):
     parser.add_argument('--cli', choices=('codex', 'agy', 'claude'))
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--cli-version')
-    parser.add_argument('--profile', default='default')
+    parser.add_argument('--allow-internet', action='store_true',
+                        help='opt in to public web access when creating a CLI profile; does not change an existing policy')
+    parser.add_argument('--profile', help='defaults to the driver for CLI integration, otherwise default')
     parser.add_argument('--nsjail-binary', type=Path)
     parser.add_argument('--nsjail-sha256')
     parser.add_argument('--build-nsjail', action='store_true', help='build pinned NsJail if absent (the default)')
@@ -503,15 +508,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         cli = (args.cli, args.binary, args.cli_version)
-        if any(cli) and (not all(cli) or args.action != 'apply' or args.profile == 'default'):
-            raise ValueError('CLI integration requires apply --profile NAME --cli DRIVER --binary PATH --cli-version VERSION')
+        profile = args.profile if args.profile is not None else args.cli or 'default'
+        if any(cli) and (not all(cli) or args.action != 'apply' or profile == 'default'):
+            raise ValueError('CLI integration requires apply --cli DRIVER --binary PATH --cli-version VERSION and a non-default profile')
+        if args.allow_internet and not args.cli:
+            raise ValueError('--allow-internet only applies to CLI integration')
         if args.build_nsjail and (args.nsjail_binary is not None or args.nsjail_sha256 is not None):
             raise ValueError('choose --build-nsjail or the pinned binary options, not both')
         if args.build_nsjail and args.action != 'apply':
             raise ValueError('--build-nsjail only applies to apply')
         if args.runtime_package and args.action == 'check':
             raise ValueError('--runtime-package applies to plan or apply')
-        jail, network = paths(args.profile)
+        jail, network = paths(profile)
         if args.action == 'plan':
             print(f'Provision distro packages, dedicated accounts ({", ".join(USERS)}), '
                   f'NsJail at {NSJAIL}, and a signed distro runtime in {RUNTIME}.')
@@ -521,9 +529,9 @@ def main(argv=None):
             print('Does not enable the Runner service, log in accounts, change kernel restrictions, or allow job Internet access.')
             return 0
         if args.action == 'check':
-            return inspect(args.profile)
-        return apply(args.profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
-                     **({"cli": cli} if args.cli else {}))
+            return inspect(profile)
+        return apply(profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
+                     **({"cli": cli, "allow_internet": args.allow_internet} if args.cli else {}))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'managed setup: {error}', file=sys.stderr)
         return 1

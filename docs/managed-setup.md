@@ -1,6 +1,6 @@
 # Managed Linux setup
 
-Use Ubuntu 24.04 or Debian 12/13 on x86-64 or ARM64. On an administrator-controlled host, build a locked release and run the reviewed setup helper from a trusted path.
+Use Ubuntu 24.04 or Debian 12/13 on x86-64 or ARM64. On an administrator-controlled host, prefer the matching verified native package. For a source build, use the following commands from a trusted checkout.
 
 ```sh
 cargo build --locked --release --bin ap-runner
@@ -14,7 +14,7 @@ Setup installs distro dependencies, provisions the dedicated service and CLI acc
 
 Use `apply --runtime-package ffmpeg --runtime-package fonts-noto-core` on the first setup to include extra signed distro packages in the jail image. Use `--profile NAME` to create a separate jail and network policy for a selected controller profile. The generated jail gives each execution a private workspace, a read-only base image and a bounded temporary filesystem. The packaged systemd unit also caps host-side workspace scratch at 1 GiB. Use a dedicated quota or bounded temporary filesystem when running outside that unit.
 
-`managed_setup.py check` checks host files and accounts. Run `ap-runner doctor` as the service identity to verify the actual kernel, NsJail and workspace path. If the namespace fails, check whether the kernel and per-program AppArmor policy allow nested user namespaces for the service. An online profile also needs `/dev/net/tun`, slirp4netns and nftables. Use `doctor --profile NAME --mode cli_agent --online` for the configured gateway's HTTPS path. A provider call and its native tools are verified separately with a dedicated live job.
+`managed_setup.py check` checks host files and accounts. Run `ap-runner doctor` as the service identity to verify the actual kernel, NsJail and workspace path. If the namespace fails, check whether the kernel and per-program AppArmor policy allow nested user namespaces for the service. An online profile also needs `/dev/net/tun`, slirp4netns and nftables. Doctor does not make an external HTTPS probe by default. Use `--online` to verify public web access or the configured CLI gateway HTTPS origin. Single-destination API and inference proxies do not define a probe origin. A provider call and native tools are verified separately with an explicit live job.
 
 ## Connect an operator-installed CLI
 
@@ -25,23 +25,22 @@ Use a trusted standalone Linux ELF from the vendor. Check your PATH before invok
 ```sh
 ap-runner discover
 driver=codex
-profile=codex-native
-sudo python3 -I deploy/managed_setup.py apply --profile "$profile" --cli "$driver" \
+sudo python3 -I deploy/managed_setup.py apply --cli "$driver" --allow-internet \
   --binary "$(command -v "$driver")" --cli-version "$("$driver" --version)"
 ar() { sudo -u ap-runner -- /usr/local/bin/ap-runner "$@"; }
-ar codex-auth --state /var/lib/ap-runner --profile "$profile" --action login
-ar doctor --mode cli_agent --profile "$profile" --driver "$driver"
+ar codex-auth --state /var/lib/ap-runner --profile "$driver" --action login
+ar doctor --mode cli_agent --profile "$driver" --driver "$driver"
 ```
 
-The direct native pilot pins Codex 0.180.0. Use a private terminal for [device login](https://developers.openai.com/codex/auth/). The CLI manages its own session and refresh in a dedicated home. Use the same command with `status` or `logout`. Repeating setup preserves the account and policy. A changed binary or version requires a new profile and revalidation. The staged copy remains pinned until retired. Log out and retire the old profile before switching. Use one service state per installation.
+The default profile name for a CLI is its driver. Use `--profile NAME` only for a separate installation or policy. The experimental direct native pilot supports the reviewed Codex 0.180.0 permission profile; checking versions on launch is not a substitute for validating a new native sandbox. Use a private terminal for [device login](https://developers.openai.com/codex/auth/). The CLI manages its own session and refresh in a dedicated home. Use the same command with `status` or `logout`. Repeating setup preserves the account and policy. A changed binary or version requires a new profile and revalidation. The staged copy remains pinned until retired. Log out and retire the old profile before switching. Use one service state per installation.
 
-Doctor verifies the jail, workspace, host marker, HTTPS, pinned version, native sandbox and local Codex login status. Add `--alias NAME` after enrollment to check the controller. Only `--live-model MODEL` requests a potentially billable execution. It checks a fresh workspace challenge. It does not certify general tool safety, subscription entitlement for other models, or downstream workflow acceptance.
+For the direct Codex profile Doctor checks the jail, workspace, host marker, pinned version, native sandbox and local login status. Add `--online` for the separate HTTPS probe. Add `--alias NAME` after enrollment to check the controller. Only `--live-model MODEL` requests a potentially billable execution. It checks a fresh workspace challenge. It does not certify general tool safety, subscription entitlement for other models, or downstream workflow acceptance.
 
-For the other CLIs, repeat the integration command with a distinct profile and driver, then run Doctor with that driver. The CLI version runs inside the jail to detect missing runtime libraries. These direct profiles are diagnostic only. AGY needs an isolated Linux keyring and a verified tool boundary. Claude subscription file access from native tools has not been isolated here. Do not pass host D-Bus sockets, keyrings or tokens. Claude workspace jobs currently require the [gateway profile](managed-workspace-agent.md). Optional `managed_cli.py DRIVER login|status|logout|version` operates on separately installed CLIs under the dedicated operator account. Its local sessions are never mounted into jobs.
+Use `discover` to locate the other vendor CLIs without starting them. Direct Claude and AGY workspace execution is unsupported. AGY needs an isolated Linux keyring and a verified tool boundary; Claude needs proof that native tools cannot access the subscription home. Do not pass host D-Bus sockets, keyrings or tokens. An explicitly provisioned [gateway profile](managed-workspace-agent.md) is a separate test path, not subscription support. Optional `managed_cli.py DRIVER login|status|logout|version` operates on separately installed CLIs under the dedicated operator account. Its local sessions are never mounted into jobs.
 
 ## Internet and trust boundary
 
-New CLI integrations use `public_internet`. The standalone base profile stays offline. The private network permits IPv4 HTTP and HTTPS and DNS to 1.1.1.1 and 1.0.0.1. It drops local, private, link-local, reserved and metadata destinations and snapshots specific IPv4 host routes before connecting slirp. IPv6 and other ports remain closed. Environments blocking public DNS, using split default routes, changing routes during a job or exposing internal services via public NAT need a reviewed restricted policy. Public web access allows data uploads. Treat all job inputs as data that may leave the machine.
+New profiles are offline unless the operator explicitly supplies `--allow-internet` at CLI profile creation. This writes `public_internet`; repeating setup never replaces an existing operator policy. To change an existing profile, review and update its root-owned network policy explicitly. The private network permits IPv4 HTTP and HTTPS and DNS to 1.1.1.1 and 1.0.0.1. It drops local, private, link-local, reserved and metadata destinations and snapshots specific IPv4 host routes before connecting slirp. IPv6 and other ports remain closed. Environments blocking public DNS, using split default routes, changing routes during a job or exposing internal services via public NAT need a reviewed restricted policy. Public web access allows data uploads. Treat all job inputs as data that may leave the machine.
 
 Codex uses a named permission profile with workspace and temporary writes, network access and provider home denial. A fresh PID namespace and a synthetic marker check guard against inherited proc-root views. The canary samples shell access and cannot prove every harness operation safe. Use only trusted jobs during the pilot. See the [separate restricted inference boundary](managed-provider-boundary.md) for the older Codex inference protocol.
 

@@ -20,16 +20,11 @@ assert "GEMINI_API_KEY" not in os.environ
 assert "RUNNER_PROVIDER_CONFIG" not in os.environ
 assert (pathlib.Path.cwd().stat().st_mode & 0o077) == 0
 candidate = {"answer": "fixture"}
-model = "gemini-fixture" if driver == "agy" else "fixture-model"
+model = "fixture-model"
 if args == ["--version"]:
     print("fixture 1")
 elif args == ["auth", "status", "--json"]:
     emit({"loggedIn": True, "authMethod": "api_key" if case == "wrong-account" else "claude.ai"})
-elif args == ["usage", "--json"]:
-    emit({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}})
-elif args[:2] == ["conversations", "clean"]:
-    assert args[2:] == ["--yes", "test-session"]
-    (home / "cleaned").touch()
 elif driver == "claude":
     assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args
     assert args[args.index("--setting-sources") + 1] == "" and "--no-session-persistence" in args
@@ -40,19 +35,6 @@ elif driver == "claude":
     emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
           "modelUsage": {model: {}}, "usage": {"input_tokens": 9, "output_tokens": 2,
           "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2}, "structured_output": candidate})
-elif driver == "agy":
-    assert args[args.index("--model") + 1] == model and "--disable-slash-commands" in args
-    settings = json.loads(pathlib.Path(args[args.index("--settings") + 1]).read_text())
-    assert settings["toolPermission"] == "strict" and not settings["allowNonWorkspaceAccess"]
-    assert "command(*)" in settings["permissions"]["deny"]
-    assert "fixture prompt" in json.loads(sys.stdin.readline())["message"]["content"]
-    emit({"event": "init", "conversation_id": "test-session",
-          "init": {"model": model, "permission_mode": "strict"}})
-    if case == "native-event":
-        emit({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "fixture-rejected"}})
-    emit({"event": "result", "result": {"conversation_id":"test-session", "status": "SUCCESS",
-          "num_turns": 1, "usage": {"input_tokens": 9, "output_tokens": 2, "cache_read_tokens": 4},
-          "structured_output": candidate}})
 else:
     assert args == ["app-server", "--listen", "stdio://"]
     for line in sys.stdin:

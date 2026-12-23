@@ -125,105 +125,101 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
     ensure!(driver == "codex" || !tool_network, "Package network access requires a Codex workspace profile");
     let gateway = gateway.to_owned();
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
-    tokio::time::timeout(Duration::from_secs(job.timeout), async {
-        if !matches!(
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                cli_inference::preflight(&invocation)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            cli_inference::preflight(&invocation)
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+    }
+    match driver {
+        "codex" if direct => {
+            let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
+            args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
+                "--skip-git-repo-check", "--ephemeral", "--model", &job.model, PROMPT]);
+            invocation.capture(&args, b"").await?;
         }
-        match driver {
-            "codex" if direct => {
-                let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
-                args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
-                    "--skip-git-repo-check", "--ephemeral", "--model", &job.model, PROMPT]);
+        "codex" => {
+            let native = async {
+                let help = invocation.capture(&["sandbox", "--help"], b"").await?;
+                let args = codex_sandbox_probe_args(std::str::from_utf8(&help)?);
                 invocation.capture(&args, b"").await?;
-            }
-            "codex" => {
-                let native = async {
-                    let help = invocation.capture(&["sandbox", "--help"], b"").await?;
-                    let args = codex_sandbox_probe_args(std::str::from_utf8(&help)?);
-                    invocation.capture(&args, b"").await?;
-                    Ok::<(), anyhow::Error>(())
-                };
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(15), native).await,
-                    Ok(Ok(()))
-                ) {
-                    return Ok(
-                        json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
-                    );
-                }
-                let mut args = vec![
-                    "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
-                    "--skip-git-repo-check", "--ephemeral", "--model", &job.model,
-                ];
-                let codex_options = codex_gateway_options(&gateway, tool_network);
-                for option in &codex_options {
-                    args.extend(["-c", option]);
-                }
-                args.push(PROMPT);
-                invocation.capture(&args, b"").await?;
-            }
-            "claude" => {
-                if !claude_version_supports_required_sandbox(profile.version.trim()) {
-                    return Ok(
-                        json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
-                    );
-                }
-                let settings = claude_settings().to_string();
-                let bytes = invocation
-                    .capture(
-                        &[
-                            "--print",
-                            "--safe-mode",
-                            "--no-chrome",
-                            "--no-session-persistence",
-                            "--tools",
-                            "Read,Write,Edit,Glob,Grep,Bash",
-                            "--strict-mcp-config",
-                            "--disallowedTools",
-                            "mcp__*",
-                            "--mcp-config",
-                            r#"{"mcpServers":{}}"#,
-                            "--setting-sources",
-                            "",
-                            "--permission-mode",
-                            "acceptEdits",
-                            "--settings",
-                            &settings,
-                            "--model",
-                            &job.model,
-                            "--output-format",
-                            "json",
-                        ],
-                        PROMPT.as_bytes(),
-                    )
-                    .await?;
-                let response = parse_unique(std::str::from_utf8(&bytes)?)?;
-                ensure!(
-                    response["type"] == "result"
-                        && response["subtype"] == "success"
-                        && response["is_error"] == false
-                        && response["modelUsage"]
-                            .as_object()
-                            .is_some_and(|m| m.len() == 1 && m.contains_key(&job.model)),
-                    "workspace agent outcome uncertain"
+                Ok::<(), anyhow::Error>(())
+            };
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(15), native).await,
+                Ok(Ok(()))
+            ) {
+                return Ok(
+                    json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
                 );
             }
-            _ => unreachable!("provider admission checked above"),
+            let mut args = vec![
+                "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
+                "--skip-git-repo-check", "--ephemeral", "--model", &job.model,
+            ];
+            let codex_options = codex_gateway_options(&gateway, tool_network);
+            for option in &codex_options {
+                args.extend(["-c", option]);
+            }
+            args.push(PROMPT);
+            invocation.capture(&args, b"").await?;
         }
-        match read_result(&scratch.path().join("result.json")) {
-            Ok(text) => Ok(json!({"outcome":"completed","text":text})),
-            Err(_) => Ok(json!({"outcome":"failed","agent_error":"invalid_workspace_result"})),
+        "claude" => {
+            if !claude_version_supports_required_sandbox(profile.version.trim()) {
+                return Ok(
+                    json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}),
+                );
+            }
+            let settings = claude_settings().to_string();
+            let bytes = invocation
+                .capture(
+                    &[
+                        "--print",
+                        "--safe-mode",
+                        "--no-chrome",
+                        "--no-session-persistence",
+                        "--tools",
+                        "Read,Write,Edit,Glob,Grep,Bash",
+                        "--strict-mcp-config",
+                        "--disallowedTools",
+                        "mcp__*",
+                        "--mcp-config",
+                        r#"{"mcpServers":{}}"#,
+                        "--setting-sources",
+                        "",
+                        "--permission-mode",
+                        "acceptEdits",
+                        "--settings",
+                        &settings,
+                        "--model",
+                        &job.model,
+                        "--output-format",
+                        "json",
+                    ],
+                    PROMPT.as_bytes(),
+                )
+                .await?;
+            let response = parse_unique(std::str::from_utf8(&bytes)?)?;
+            ensure!(
+                response["type"] == "result"
+                    && response["subtype"] == "success"
+                    && response["is_error"] == false
+                    && response["modelUsage"]
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.contains_key(&job.model)),
+                "workspace agent outcome uncertain"
+            );
         }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("workspace agent outcome uncertain"))?
+        _ => unreachable!("provider admission checked above"),
+    }
+    match read_result(&scratch.path().join("result.json")) {
+        Ok(text) => Ok(json!({"outcome":"completed","text":text})),
+        Err(_) => Ok(json!({"outcome":"failed","agent_error":"invalid_workspace_result"})),
+    }
 }
 
 #[cfg(test)]

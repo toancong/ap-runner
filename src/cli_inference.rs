@@ -323,12 +323,6 @@ pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
             let data = decode(&p.capture(&["auth", "status", "--json"], b"").await?)?;
             data["loggedIn"] == true && data["authMethod"] == "claude.ai"
         }
-        "agy" => {
-            let data = decode(&p.capture(&["usage", "--json"], b"").await?)?;
-            data["status"] == "SUCCESS"
-                && data["command"]["name"] == "usage"
-                && data["command"]["data"]["groups"].is_array()
-        }
         "codex" => {
             if p.is_managed() {
                 codex::prove_credential_boundary(p).await?;
@@ -492,28 +486,23 @@ async fn execute_with(
             && !job.model.chars().any(char::is_control),
         "invalid CLI model"
     );
-    let mut result = tokio::time::timeout(Duration::from_secs(job.timeout), async {
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(15), preflight(invocation)).await,
-            Ok(Ok(()))
-        ) {
-            return Ok(json!({"outcome":"failed","meta":{"model":job.model}}));
-        }
-        let prompt = format!(
-            "{}\n\n{}\n\nKeep the JSON response within approximately {} output tokens.",
-            job.instructions,
-            job.input,
-            job.max_tokens.unwrap_or(8192)
-        );
-        match driver {
-            "claude" => headless::claude(invocation, job, schema, &prompt).await,
-            "agy" => headless::agy(invocation, job, schema, &prompt).await,
-            "codex" => codex::codex(invocation, job, schema, &prompt).await,
-            _ => anyhow::bail!("unsupported CLI"),
-        }
-    })
-    .await
-    .context("CLI timed out")??;
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(15), preflight(invocation)).await,
+        Ok(Ok(()))
+    ) {
+        return Ok(json!({"outcome":"failed","meta":{"model":job.model}}));
+    }
+    let prompt = format!(
+        "{}\n\n{}\n\nKeep the JSON response within approximately {} output tokens.",
+        job.instructions,
+        job.input,
+        job.max_tokens.unwrap_or(8192)
+    );
+    let mut result = match driver {
+        "claude" => headless::claude(invocation, job, schema, &prompt).await,
+        "codex" => codex::codex(invocation, job, schema, &prompt).await,
+        _ => anyhow::bail!("unsupported CLI"),
+    }?;
     result["duration_ms"] = json!(start.elapsed().as_millis() as u64);
     Ok(result)
 }

@@ -23,12 +23,7 @@ async fn scenario_with_transport(
         version: "fixture 1".into(),
     };
     let root = base.path().join("state");
-    let model = if driver == "agy" {
-        "gemini-fixture"
-    } else {
-        "fixture-model"
-    };
-    let job: Job = serde_json::from_value(json!({"provider":"fixture","model":model,
+    let job: Job = serde_json::from_value(json!({"provider":"fixture","model":"fixture-model",
         "input":"fixture prompt","instructions":"","timeout":15,"max_steps":1,"max_tokens":128}))
     .unwrap();
     let schema = json!({"type":"object"});
@@ -65,18 +60,15 @@ async fn scenario(driver: &str, case: &str) -> (Result<Value>, tempfile::TempDir
 }
 
 #[tokio::test]
-async fn three_restricted_cli_protocols_return_structured_json_and_usage() {
-    for driver in ["claude", "agy", "codex"] {
-        let (result, tmp) = scenario(driver, "positive").await;
+async fn restricted_codex_and_claude_protocols_return_structured_json_and_usage() {
+    for driver in ["claude", "codex"] {
+        let (result, _) = scenario(driver, "positive").await;
         let result = result.unwrap();
         assert_eq!(result["text"], r#"{"answer":"fixture"}"#);
         assert_eq!(
             result["usage"]["input_tokens"],
             if driver == "claude" { 15 } else { 9 }
         );
-        if driver == "agy" {
-            assert!(tmp.path().join("home/cleaned").is_file());
-        }
     }
 }
 
@@ -89,13 +81,20 @@ async fn rejects_api_session_without_starting_inference() {
 
 #[tokio::test]
 async fn refuses_native_activity_even_if_json_candidate_follows() {
-    for driver in ["agy", "codex"] {
-        let (result, tmp) = scenario(driver, "native-event").await;
-        assert!(result.is_err());
-        if driver == "agy" {
-            assert!(tmp.path().join("home/cleaned").is_file());
-        }
-    }
+    let (result, _) = scenario("codex", "native-event").await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn agy_wire_mode_does_not_enable_remote_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let job = serde_json::from_value(json!({
+        "provider":"fixture","model":"fixture-model","input":"test","instructions":"","timeout":15
+    })).unwrap();
+    let schema = json!({"type":"object"});
+    let error = execute(root.path(), &job, "agy", &schema).await.unwrap();
+    assert_eq!(error["agent_error"], "managed_agent_unavailable");
+    assert!(!crate::cli_agent::supports("agy"));
 }
 
 #[tokio::test]

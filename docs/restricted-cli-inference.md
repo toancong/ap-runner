@@ -7,11 +7,10 @@ profile, driver and model must match the operator's command. There is no API
 fallback. This is the tool-free inference route, not the separately provisioned
 workspace agent mode.
 
-1. As the intended dedicated service account, install the CLI from its vendor
-   in the managed jail rootfs and establish a normal subscription login in a
-   dedicated mode-0700 home visible only as provisioned by its local policy.
-   Do not reuse a personal home, enable custom hooks/plugins, or import a
-   different account's keyring. Login and upgrades are operator operations.
+1. Install the CLI using the vendor’s instructions and integrate it with a
+   reviewed managed profile. For Codex subscription inference use its dedicated
+   in-jail session. Claude inference uses an optional gateway, not a subscription
+   session. Do not reuse a personal home or import another account’s keyring.
 2. Create a private local file containing the executable, dedicated home and
    exact output of that executable's `--version` (no token or URL). Paths
    are absolute **inside** the jail, never mounts of host homes/executables:
@@ -41,8 +40,7 @@ child gets a private `/workspace`, a minimal environment and no controller
 credentials or inherited provider API keys; prompts travel on stdin. Its deadline is
 bounded by the existing lease guard. Preflight and protocol mismatches fail
 closed without accepting an artifact. The controller still validates the
-structured candidate against its own schema before promotion. Codex and
-Antigravity treat the requested output token limit as prompt guidance.
+structured candidate against its own schema before promotion. The CLI receives the requested output token limit as prompt guidance, not a billing limit.
 
 Provider flags and event validation govern the tool-free protocol; NsJail
 is the additional outer OS boundary. This pilot is for a trusted installation
