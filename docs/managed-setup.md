@@ -55,3 +55,5 @@ cargo test --locked --lib managed_network::tests::real_ -- --ignored --skip real
 ```
 
 The first three commands include synthetic provider, lifecycle and controller fixtures. The last two exercise real Linux isolation with synthetic workload data. Run them on a non-root Linux account with trusted NsJail, static BusyBox at `/usr/bin/busybox`, nftables, slirp4netns, iproute2, dig, curl, public Internet and user namespaces. The separately ignored egress packet test expects a disposable outer network namespace with only loopback and the synthetic addresses declared by the test.
+
+The Rust checks workflow can also run the existing offline hardware-bound checks on a fresh hosted Linux VM. Dispatch it manually with `managed_host_offline=true`; the namespace preflight reports an unsupported host as blocked instead of bypassing host policy. This is separate from normal PR checks and does not validate Internet access or provider credentials.
