@@ -1,16 +1,15 @@
-# Restricted CLI JSON inference pilot
+# Restricted CLI JSON inference
 
 The authenticated HTTPS JSON job/lease/receipt path recognizes a single
 `cli_inference` job via Codex (`codex`), Claude Code (`claude`), or Antigravity
-(`agy`). Codex inference is experimental, Claude requires a gateway and AGY execution remains unavailable. The selected mode,
+(`agy`). Codex uses its reviewed restricted profile; Claude supports the restricted tool-free direct invocation where the operator profile and native compatibility checks permit it, or an optional gateway. AGY tool-free inference is not claimed because its documented headless controls do not guarantee that all native tools are disabled. This adapter fails closed rather than promoting an inference request into an agent job. The selected mode,
 profile, driver and model must match the operator's command. There is no API
 fallback. This is the tool-free inference route, not the separately provisioned
 workspace agent mode.
 
 1. Install the CLI using the vendor’s instructions and integrate it with a
    reviewed managed profile. For Codex subscription inference use its dedicated
-   in-jail session. Claude inference uses an optional gateway, not a subscription
-   session. Do not reuse a personal home or import another account’s keyring.
+   in-jail session. Claude can use its dedicated managed session with the supported tool-free invocation, or an explicitly selected gateway. Do not reuse a personal home or import another account’s keyring.
 2. Create a private local file containing the executable, dedicated home and
    exact output of that executable's `--version` (no token or URL). Paths
    are absolute **inside** the jail, never mounts of host homes/executables:

@@ -23,7 +23,7 @@ candidate = {"answer": "fixture"}
 model = "fixture-model"
 if args == ["--version"]:
     print("fixture 1")
-elif args == ["auth", "status", "--json"]:
+elif args == ["auth", "status"]:
     emit({"loggedIn": True, "authMethod": "api_key" if case == "wrong-account" else "claude.ai"})
 elif driver == "claude":
     assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args

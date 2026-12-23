@@ -1,86 +1,75 @@
 #!/usr/bin/env python3
-"""Offline tests: dispatch and isolation checks; no install, device login or vendor calls."""
+"""Offline command and trust-boundary tests; no vendor calls."""
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
-
 import managed_cli as cli
 
 
 class ManagedCliTests(TestCase):
-    home = Path("/var/lib/ap-runner-cli/codex")
+    def test_all_provider_lifecycle_actions_use_same_managed_entry_point(self):
+        for driver in cli.VENDOR_DOCS:
+            for action in ("login", "logout", "status"):
+                self.assertEqual(cli.command(driver, action, "reviewed", "/private/state", Path("/usr/bin/ap-runner")),
+                                 ["/usr/bin/ap-runner", "cli-auth", "--state", "/private/state",
+                                  "--profile", "reviewed", "--driver", driver, "--action", action])
 
-    def assert_manual_only(self, driver, action):
-        with patch.object(cli.subprocess, "run") as run, self.assertRaisesRegex(ValueError, "official vendor"):
-            cli.command(driver, action, self.home)
-        run.assert_not_called()
+    def test_install_update_are_always_manual(self):
+        for driver in cli.VENDOR_DOCS:
+            for action in ("install", "update", "--registry"):
+                with self.subTest(driver=driver, action=action), patch.object(cli.subprocess, "run") as run, self.assertRaisesRegex(ValueError, "official vendor"):
+                    cli.command(driver, action, driver, "/private/state", Path("/usr/bin/ap-runner"))
+                run.assert_not_called()
 
-    def test_codex_install_is_never_dispatched(self):
-        self.assert_manual_only("codex", "install")
-
-    def test_codex_update_does_not_implicitly_unpin(self):
-        self.assert_manual_only("codex", "update")
-
-    def test_claude_update_is_vendor_managed(self):
-        self.assert_manual_only("claude", "update")
-
-    def test_vendor_auth_uses_interactive_supported_argv(self):
-        for provider, login, logout in [
-            ("codex", ["login", "--device-auth"], ["logout"]),
-            ("agy", ["login", "--no-browser"], ["logout"]),
-            ("claude", ["auth", "login"], ["auth", "logout"]),
-        ]:
-            with self.subTest(provider=provider):
-                binary = str(self.home / ".local/bin" / provider)
-                self.assertEqual(cli.command(provider, "login", self.home), [binary, *login])
-                self.assertEqual(cli.command(provider, "logout", self.home), [binary, *logout])
-
-    def test_auth_status_uses_native_provider_commands(self):
-        for provider, status in [
-            ("codex", ["login", "status"]),
-            ("agy", ["login", "--status"]),
-            ("claude", ["auth", "status"]),
-        ]:
-            with self.subTest(provider=provider):
-                self.assertEqual(cli.command(provider, "status", self.home)[1:], status)
-
-    def test_agy_install_and_update_are_manual(self):
-        for action in ("install", "update"):
-            self.assert_manual_only("agy", action)
-
-    def test_no_version_or_registry_override_is_dispatched(self):
-        for action in ("--registry", "file:/tmp/example", "latest", "2.1.0/bin"):
-            self.assert_manual_only("codex", action)
-
-    def test_ambient_credentials_and_session_are_not_inherited(self):
+    def test_ambient_provider_credentials_and_host_sessions_never_forwarded(self):
         with patch.dict("os.environ", {"PATH": "/tmp/evil", "OPENAI_API_KEY": "dummy",
                         "ANTHROPIC_API_KEY": "dummy", "GEMINI_API_KEY": "dummy",
                         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/home/personal/bus",
-                        "CODEX_HOME": "/home/personal/.codex", "HTTP_PROXY": "http://proxy.invalid",
-                        "NPM_CONFIG_REGISTRY": "https://untrusted.invalid"}):
-            env = cli.clean_env(self.home)
-        self.assertEqual(env["HOME"], str(self.home))
+                        "CODEX_HOME": "/home/personal/.codex", "HTTP_PROXY": "http://proxy.invalid"}):
+            env = cli.clean_env()
         self.assertEqual(env["PATH"], "/usr/bin:/bin")
         self.assertTrue({"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                         "DBUS_SESSION_BUS_ADDRESS", "CODEX_HOME", "HTTP_PROXY",
-                         "NPM_CONFIG_REGISTRY"}.isdisjoint(env))
+                         "DBUS_SESSION_BUS_ADDRESS", "CODEX_HOME", "HTTP_PROXY"}.isdisjoint(env))
 
-    def test_account_check_refuses_wrong_uid_and_supplementary_access(self):
-        cli_account = SimpleNamespace(pw_uid=40, pw_gid=41, pw_dir="/var/lib/ap-runner-cli")
-        runner_account = SimpleNamespace(pw_uid=50, pw_gid=51, pw_dir="/var/lib/ap-runner")
-        for identity in [(0, 0, []), (50, 51, [51]), (40, 41, [41, 51])]:
-            with self.subTest(identity=identity), self.assertRaisesRegex(ValueError, "ap-runner-cli"):
-                cli.validate_account(cli_account, runner_account, *identity)
-        self.assertEqual(cli.validate_account(cli_account, runner_account, 40, 41, [41]),
-                         Path("/var/lib/ap-runner-cli"))
+    def test_service_identity_and_groups(self):
+        runner = SimpleNamespace(pw_uid=50, pw_gid=51, pw_dir="/var/lib/ap-runner")
+        for identity in [(0, 0, []), (40, 41, [41]), (50, 51, [41, 51])]:
+            with self.subTest(identity=identity), self.assertRaisesRegex(ValueError, "ap-runner"):
+                cli.validate_account(runner, *identity)
+        cli.validate_account(runner, 50, 51, [51])
 
-    def test_account_check_refuses_shared_runner_uid_or_gid(self):
-        cli_account = SimpleNamespace(pw_uid=40, pw_gid=41, pw_dir="/var/lib/ap-runner-cli")
-        for uid, gid in [(40, 51), (50, 41)]:
-            runner_account = SimpleNamespace(pw_uid=uid, pw_gid=gid)
-            with self.subTest(uid=uid, gid=gid), self.assertRaisesRegex(ValueError, "ap-runner-cli"):
-                cli.validate_account(cli_account, runner_account, 40, 41, [41])
+    def test_refuse_unsafe_profile(self):
+        for name in ("../other", "/tmp/man", "contains space", "a\n"):
+            with self.assertRaises(ValueError):
+                cli.validate_profile(name)
+
+    def test_login_requires_interactive_private_terminal(self):
+        args = SimpleNamespace(provider="codex", action="login", profile=None, state="/private/state", runner=None)
+        with patch.object(cli, "validate_account"), patch.object(cli.pwd, "getpwnam"), \
+             patch.object(cli.sys.stdin, "isatty", return_value=False), patch.object(cli.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "private interactive"):
+                cli.manage(args)
+        run.assert_not_called()
+
+    def test_status_dispatches_inside_managed_runtime_without_host_cli(self):
+        args = SimpleNamespace(provider="claude", action="status", profile=None, state="/private/state", runner=None)
+        with patch.object(cli, "validate_account"), patch.object(cli.pwd, "getpwnam"), \
+             patch.object(cli, "runner_executable", return_value=Path("/opt/ap-runner/current/ap-runner")), \
+             patch.object(cli.subprocess, "run") as run:
+            cli.manage(args)
+        run.assert_called_once_with(["/opt/ap-runner/current/ap-runner", "cli-auth", "--state", "/private/state",
+                                    "--profile", "claude", "--driver", "claude", "--action", "status"],
+                                    cwd="/var/lib/ap-runner", env=cli.clean_env(), check=True)
+
+    def test_version_reports_manifest_not_vendor_process(self):
+        args = SimpleNamespace(provider="agy", action="version", profile="reviewed", state="/private/state", runner=None)
+        with patch.object(cli, "validate_account"), patch.object(cli.pwd, "getpwnam"), \
+             patch.object(cli, "staged_version", return_value="1.6.0"), patch.object(cli.subprocess, "run") as run, \
+             patch("builtins.print") as output:
+            cli.manage(args)
+        output.assert_called_once_with("Staged version: 1.6.0; run Doctor to verify executable compatibility.")
+        run.assert_not_called()
 
     def test_vendor_installation_guidance_uses_official_https_origins(self):
         from urllib.parse import urlsplit
@@ -88,17 +77,6 @@ class ManagedCliTests(TestCase):
                              ("claude", "code.claude.com")]:
             url = urlsplit(cli.VENDOR_DOCS[driver])
             self.assertEqual((url.scheme, url.netloc), ("https", host))
-
-    def test_installer_urls_are_never_opened_or_followed(self):
-        with patch("urllib.request.urlopen") as fetch:
-            for url in ("http://antigravity.google/cli/install.sh", "https://not-vendor.invalid/install.sh"):
-                self.assert_manual_only("agy", url)
-        fetch.assert_not_called()
-
-    def test_agy_auth_does_not_accept_personal_bus(self):
-        with patch("pathlib.Path.lstat", side_effect=FileNotFoundError), \
-                self.assertRaisesRegex(ValueError, "dedicated.*keyring"):
-            cli.agy_bus(1234)
 
 
 if __name__ == "__main__":

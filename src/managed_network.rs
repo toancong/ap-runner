@@ -101,7 +101,7 @@ impl Policy {
 
     fn permits(&self, route: Route) -> bool {
         matches!((self, route),
-            (Self::PublicInternet {}, Route::NativeCli | Route::CodexInference)
+            (Self::PublicInternet {}, Route::Api | Route::NativeCli | Route::CodexInference)
             | (Self::Offline {}, Route::Api | Route::CodexInference)
             | (Self::ProviderProxy { .. }, Route::Api)
             | (Self::CodexInferenceProxy { .. }, Route::CodexInference)
@@ -155,6 +155,16 @@ impl Policy {
             | Self::CliGatewayProxy { address, port, .. } => Some(format!("http://{address}:{port}")),
         }
     }
+}
+
+pub(crate) fn policy_name(profile: &str) -> Result<&'static str> {
+    Ok(match Policy::load(profile)? {
+        Policy::Offline {} => "offline",
+        Policy::PublicInternet {} => "public_internet",
+        Policy::ProviderProxy { .. } => "provider_proxy",
+        Policy::CodexInferenceProxy { .. } => "codex_inference_proxy",
+        Policy::CliGatewayProxy { .. } => "cli_gateway_proxy",
+    })
 }
 
 // Map helper stderr to a fixed vocabulary. No raw diagnostic text is
@@ -491,7 +501,7 @@ mod tests {
         let routes = protected_routes(br#"[{"dst":"default"},{"dst":"8.8.8.8"},{"dst":"9.9.9.0/24"}]"#).unwrap();
         let policy = Policy::PublicInternet {};
         assert!(policy.permits(Route::NativeCli));
-        assert!(!policy.permits(Route::Api));
+        assert!(policy.permits(Route::Api));
         let rules = policy.rules(&routes);
         for target in ["8.8.8.8/32", "9.9.9.0/24", "169.254.0.0/16", "168.63.129.16", "10.0.0.0/8"] {
             assert!(rules.find(target).unwrap() < rules.find("tcp dport { 80").unwrap());

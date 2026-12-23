@@ -381,7 +381,7 @@ impl Client {
         alias: &str,
         policy: &crate::controller_probe::ProbePolicy<'_>,
     ) -> Result<bool> {
-        self.run_bounded_api_job(store, alias, policy, false).await
+        self.run_bounded_api_job(store, alias, policy, false, None).await
     }
 
     /// Execute one bounded API JSON job. The controller owns business/schema acceptance.
@@ -391,7 +391,16 @@ impl Client {
         alias: &str,
         policy: &crate::controller_probe::ProbePolicy<'_>,
     ) -> Result<bool> {
-        self.run_bounded_api_job(store, alias, policy, true).await
+        self.run_bounded_api_job(store, alias, policy, true, None).await
+    }
+
+    /// The service loop may stop admission during heartbeat or refresh while
+    /// retaining any claim already received for durable settlement.
+    pub(crate) async fn run_json_job_until_drain(
+        &self, store: &Store, alias: &str, policy: &crate::controller_probe::ProbePolicy<'_>,
+        draining: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, policy, true, Some(draining)).await
     }
 
     async fn run_bounded_api_job(
@@ -400,8 +409,9 @@ impl Client {
         alias: &str,
         policy: &crate::controller_probe::ProbePolicy<'_>,
         json_output: bool,
+        draining: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool> {
-        use crate::controller_guard::{GuardState, LeaseUpdate, supervise};
+        use crate::controller_guard::{GuardState, LeaseUpdate, attempt, supervise};
         use crate::controller_jobs::{ControllerScope, JobLedger};
         use crate::controller_probe::{
             ProbeOutbox, RestartState, error_receipt, execute_once, from_execution,
@@ -427,6 +437,11 @@ impl Client {
         let claim = if let Some(pending) = outbox.load(alias, &session.registration_id)? {
             pending
         } else {
+            // Do not start a fresh poll once a drain signal was observed.
+            // A poll already issued must finish so its claim can be settled.
+            if draining.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(false);
+            }
             let poll = PollRequest::new(&session.registration_id)?;
             let reply = self
                 .post_bytes(
@@ -474,6 +489,9 @@ impl Client {
                     "outcome_uncertain",
                     "unknown",
                 )
+            } else if claim.lease_expires_at <= SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() {
+                // No durable start: do not repeatedly renew an already expired claim.
+                error_receipt(&claim.offer, "failed", "lease_expired_before_execution", "transport", "never")
             } else {
                 let original_remaining = claim
                     .lease_expires_at
@@ -534,43 +552,24 @@ impl Client {
                                     execute_once(store.state.root(), &job, policy.driver).await
                                 }
                             };
-                            let execution = if let Some((revision, remaining)) = active_lease {
-                                match supervise(
-                                    work,
-                                    revision,
-                                    remaining,
-                                    Duration::from_secs(10),
-                                    |last| {
-                                        self.renew_execution_lease(
-                                            &base,
-                                            &session,
-                                            &claim.offer,
-                                            &claim.lease_token,
-                                            last,
-                                        )
-                                    },
-                                )
-                                .await
-                                {
-                                    GuardState::Finished(result) => result,
-                                    GuardState::Uncertain => {
-                                        Err(anyhow::anyhow!("lease or provider outcome uncertain"))
-                                    }
-                                    GuardState::Stopped => {
-                                        let fenced = error_receipt(
-                                            &claim.offer,
-                                            "unknown",
-                                            "controller_fenced",
-                                            "outcome_uncertain",
-                                            "unknown",
-                                        );
-                                        ledger.commit_receipt(&scope, &fenced)?;
-                                        outbox.clear(alias)?;
-                                        anyhow::bail!("controller fenced the running claim");
-                                    }
+                            let supervised = attempt(Duration::from_secs(job.timeout), async {
+                                if let Some((revision, remaining)) = active_lease {
+                                    supervise(work, revision, remaining, Duration::from_secs(10), |last| {
+                                        self.renew_execution_lease(&base, &session, &claim.offer, &claim.lease_token, last)
+                                    }).await
+                                } else {
+                                    GuardState::Finished(work.await)
                                 }
-                            } else {
-                                work.await
+                            }).await;
+                            let execution = match supervised {
+                                GuardState::Finished(result) => result,
+                                GuardState::Uncertain => Err(anyhow::anyhow!("lease or provider outcome uncertain")),
+                                GuardState::Stopped => {
+                                    let fenced = error_receipt(&claim.offer, "unknown", "controller_fenced", "outcome_uncertain", "unknown");
+                                    ledger.commit_receipt(&scope, &fenced)?;
+                                    outbox.clear(alias)?;
+                                    anyhow::bail!("controller fenced the running claim");
+                                }
                             };
                             match execution {
                                 Ok(response) if response["agent_error"] == "managed_agent_unavailable" =>
@@ -614,15 +613,22 @@ impl Client {
             .receipt()
             .context("missing durable probe receipt")?
             .clone();
+        let receipt_id = receipt["receipt_id"].as_str().context("missing receipt ID")?.to_owned();
         let body = ReceiptRequest::new(&session.registration_id, &claim.lease_token, receipt)?;
-        let ack = self
-            .post_bytes(
-                base.join(RECEIPT_PATH)?,
-                &body,
-                Some(&session.access_token),
-                4096,
-            )
-            .await?;
+        let ack = match self.post_bytes(base.join(RECEIPT_PATH)?, &body, Some(&session.access_token), 4096).await {
+            Ok(ack) => ack,
+            Err(error) => {
+                if let Some(ControllerError::Rejected(status @ (409 | 410))) = error.downcast_ref::<ControllerError>() {
+                    // Exact replay of an uncommitted expired or conflicting
+                    // receipt is non-retryable. Retain local receipt evidence;
+                    // never report it as accepted or execute its job again.
+                    outbox.reject(alias, durable.id(), &receipt_id, *status)?;
+                    eprintln!("Controller rejected receipt (HTTP {status}); local delivery disposition retained for reconciliation.");
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+        };
         ReceiptAck::decode(&ack)?;
         outbox.clear(alias)?;
         Ok(true)

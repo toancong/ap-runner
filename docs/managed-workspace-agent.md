@@ -1,8 +1,8 @@
 # Managed workspace agents
 
-A local operator can opt into the experimental direct Codex profile without a gateway. Codex and Claude can also use optional gateway profiles; these are not proof of direct subscription execution. Direct Claude and all AGY workspace execution remain unavailable. The controller sends the v1 capability selector `{"ref":"job-scratch","access":"read_write"}`. The Runner stages `request.json` in a fresh workspace. The CLI uses its native tools and writes a single bounded JSON object to `result.json`. The controller validates that candidate against its workflow contract and owns artifact promotion. The single-step limit applies to Runner dispatch. The harness may run multiple native tool turns within the job deadline. Native workspace receipts omit provider token usage, so enforce a model budget independently.
+Use the direct native profile where the vendor supports the required account and sandbox boundaries. The controller sends the v1 capability selector `{"ref":"job-scratch","access":"read_write"}`. The Runner stages `request.json` in a fresh workspace. The CLI uses its own native tools, discovers dependencies and writes one bounded JSON object to `result.json`; no Runner tool loop interprets individual native calls. The controller validates the candidate against its workflow contract and owns artifact promotion. The single-step limit applies to Runner dispatch, not internal native tool turns. Native workspace receipts may omit provider token usage; enforce provider budgets independently.
 
-For direct Codex login, follow [managed setup](managed-setup.md#connect-an-operator-installed-cli). The following alternative uses a credential-owning service and an ephemeral CLI home.
+The three provider adapters use the same managed launch and attempt lifecycle. Direct subscription setup uses each unmodified vendor CLI in the dedicated profile and requires its native protection to be effective; [setup and acceptance](managed-setup.md) explain compatibility and readiness. Gateway configuration is optional and is not evidence of direct subscription support.
 
 ## Configure a gateway workspace profile
 

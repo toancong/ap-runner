@@ -186,3 +186,18 @@ fn raw_offer_rejects_duplicate_outer_fields_before_admission() {
     );
     assert!(ledger.accept_wire_offer(&binding, offer.as_bytes()).is_ok());
 }
+
+#[test]
+fn durable_ledger_does_not_stop_at_the_old_lifetime_job_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&temp.path().join("state")).unwrap();
+    let scope = scope("continuous", "registration-continuous");
+    let original = fixtures()["valid"]["api_lease"].clone();
+    let first = ledger.accept_offer(&scope, &original).unwrap();
+    for index in 0..130 {
+        let mut offer = original.clone();
+        offer["job_key"] = json!(format!("continuous-{index}"));
+        assert!(ledger.accept_offer(&scope, &offer).is_ok());
+    }
+    assert_eq!(ledger.accept_offer(&scope, &original).unwrap().id(), first.id());
+}

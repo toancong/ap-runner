@@ -107,24 +107,50 @@ async fn controller_json_once(
 async fn controller_json_loop(
     #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
     #[arg(long)] driver: String, #[arg(long)] model: String, #[arg(long)] max_jobs: Option<u16>,
-    #[arg(long)] idle_polls: Option<u16>, #[arg(long)] interval_seconds: Option<u64>, console: &mut Console,
+    #[arg(long)] idle_polls: Option<u16>, #[arg(long)] interval_seconds: Option<u64>,
+    #[arg(long)] continuous: bool, console: &mut Console,
 ) -> laravel::Result<()> {
     async fn run(
         state: String, alias: &str, policy: &crate::controller_probe::ProbePolicy<'_>,
         max_jobs: u16, idle_polls: u16, interval_seconds: u64,
     ) -> Result<crate::controller_guard::LoopSummary> {
-        ensure!((1..=64).contains(&max_jobs) && (1..=20).contains(&idle_polls)
+        ensure!(((max_jobs == 0 && idle_polls == 0) || ((1..=64).contains(&max_jobs) && (1..=20).contains(&idle_polls)))
             && (5..=120).contains(&interval_seconds), "invalid controller loop bounds");
         let store = crate::controller::Store::open(PathBuf::from(state).as_path())?;
         let client = crate::controller::Client::new()?;
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-        let shutdown = async { tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} } };
+        let draining = std::sync::atomic::AtomicBool::new(false);
+        let shutdown = async {
+            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+            draining.store(true, std::sync::atomic::Ordering::Release);
+        };
+        let mut next_heartbeat = std::time::Instant::now();
         crate::controller_guard::bounded_work_loop(shutdown,max_jobs,idle_polls,
-            Duration::from_secs(interval_seconds), || client.run_json_job(&store,alias,policy)).await
+            Duration::from_secs(interval_seconds), || {
+                let heartbeat_due = max_jobs == 0 && std::time::Instant::now() >= next_heartbeat;
+                if heartbeat_due { next_heartbeat = std::time::Instant::now() + Duration::from_secs(60); }
+                let client = &client;
+                let store = &store;
+                let draining = &draining;
+                async move {
+                    // Registration-only heartbeat keeps the existing v1 wire
+                    // contract. It never advertises unverified capacity.
+                    if heartbeat_due { client.registration_heartbeat(store, alias).await?; }
+                    client.run_json_job_until_drain(store, alias, policy, draining).await
+                }
+            }).await
     }
     let policy=crate::controller_probe::ProbePolicy{profile:&profile,driver:&driver,model:&model};
-    let summary=run(state,&alias,&policy,max_jobs.unwrap_or(8),idle_polls.unwrap_or(3),
+    if continuous && (max_jobs.is_some() || idle_polls.is_some()) {
+        return Err(laravel::Error::msg("--continuous cannot be combined with job or idle caps."));
+    }
+    // A bounded command cannot request the internal zero-cap sentinel.
+    if !continuous && (max_jobs == Some(0) || idle_polls == Some(0)) {
+        return Err(laravel::Error::msg("Controller loop caps must be positive."));
+    }
+    let (max_jobs, idle_polls) = if continuous { (0, 0) } else { (max_jobs.unwrap_or(8), idle_polls.unwrap_or(3)) };
+    let summary=run(state,&alias,&policy,max_jobs,idle_polls,
         interval_seconds.unwrap_or(15)).await.map_err(failure)?;
     console.line(format!("Acknowledged receipts: {}; drained: {}.",summary.completed,summary.drained));
     Ok(())
@@ -151,6 +177,18 @@ async fn codex_auth(
     crate::cli_inference::codex_auth(PathBuf::from(state).as_path(), &profile, &action).await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
     console.line("Codex auth action completed inside the managed jail; inference was not tested.");
+    Ok(())
+}
+
+/// Use the vendor's official auth command in the dedicated managed profile.
+#[command("cli-auth")]
+async fn cli_auth(
+    #[arg(long)] state: String, #[arg(long)] profile: String, #[arg(long)] driver: String,
+    #[arg(long)] action: String, console: &mut Console,
+) -> laravel::Result<()> {
+    crate::cli_inference::cli_auth(PathBuf::from(state).as_path(), &profile, &driver, &action).await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    console.line("Official CLI auth action completed; live execution was not tested.");
     Ok(())
 }
 
@@ -181,7 +219,8 @@ async fn doctor(
     let root = PathBuf::from(state.as_deref().unwrap_or("/var/lib/ap-runner"));
     crate::managed_jail::doctor(profile, route, online).await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    console.line("Runtime verified. NsJail workspace read/write and host marker checks passed.");
+    console.line("Runtime / Sandbox: executable; NsJail workspace read/write and host marker checks passed.");
+    console.line(format!("Network policy: {}", crate::managed_network::policy_name(profile).map_err(failure)?));
     if online {
         console.line("HTTPS probe passed for the configured network route.");
     }
@@ -199,22 +238,29 @@ async fn doctor(
             "input":challenge, "timeout":90, "max_steps":1,
             "instructions":"Use shell commands to read the input and write result.json containing just the input as the string field proof."
         }))?;
-        let authenticated = tokio::time::timeout(Duration::from_secs(30),
+        let preflight = tokio::time::timeout(Duration::from_secs(30),
             crate::cli_inference::doctor_native(&root, &job, driver)).await
             .map_err(|_| laravel::Error::msg("Unavailable: native check timed out."))?
             .map_err(|error| laravel::Error::msg(error.to_string()))?;
-        console.line("Installed and configured. In-jail CLI version verified.");
-        if authenticated {
-            console.line("Authenticated locally. Native sandbox canary passed.");
+        console.line("Installed / Compatible: in-jail CLI version verified.");
+        if preflight.authenticated {
+            console.line("Authenticated locally; official account status verified.");
+            if preflight.local_boundary { console.line("Native sandbox canary passed."); }
+            else { console.line("Nested native boundary requires explicit live acceptance; no readiness claim."); }
+        } else {
+            console.line("Gateway profile; authentication and execution need a live provider check.");
         }
         if live_model.is_some() {
             let schema = json!({"type":"object","properties":{"proof":{"type":"string"}},"required":["proof"],"additionalProperties":false});
-            let result = crate::cli_agent::execute(&root, &job, driver, &schema).await.map_err(failure)?;
+            let result = tokio::time::timeout(Duration::from_secs(job.timeout),
+                crate::cli_agent::execute_acceptance(&root, &job, driver, &schema)).await
+                .map_err(|_| laravel::Error::msg("Live workspace attempt timed out."))?
+                .map_err(failure)?;
             let proof = result["text"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
             if result["outcome"] != "completed" || proof != Some(json!({"proof":challenge})) {
                 return Err(laravel::Error::msg("Unavailable: live workspace result failed. Check model access and native tool permissions."));
             }
-            console.line("Ready for the tested model. Live workspace challenge passed.");
+            console.line("Live Verified / Ready for the tested model. Live workspace challenge passed.");
         } else {
             console.line("Pending acceptance. Add --live-model MODEL to run a billable workspace verification.");
         }

@@ -3,7 +3,7 @@ use std::process::Command;
 #[test]
 fn binary_registers_execution_commands() {
     let dir = tempfile::tempdir().unwrap();
-    for command in ["register", "doctor", "codex-auth", "discover", "summary", "daemon", "worker", "execute-job", "controller-enroll", "controller-refresh", "controller-heartbeat", "controller-probe", "controller-json-once", "controller-json-loop"] {
+    for command in ["register", "doctor", "codex-auth", "cli-auth", "discover", "summary", "daemon", "worker", "execute-job", "controller-enroll", "controller-refresh", "controller-heartbeat", "controller-probe", "controller-json-once", "controller-json-loop"] {
         let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
             .env_clear()
             .current_dir(dir.path())

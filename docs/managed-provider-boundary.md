@@ -47,7 +47,7 @@ controller cannot choose a file, executable, namespace or environment.
   CLI tools, and never mark a provider version as ready from a fixture
   or a successful launcher exit alone.
 
-## Managed rootless networking (experimental)
+## Managed rootless networking
 
 The runner creates a fresh user/network namespace for every remote attempt,
 including CLI preflight and execution. The parent must be the dedicated
@@ -66,8 +66,7 @@ host network privileges or broad AppArmor exceptions. The operator must
 verify the jail uses a **nested user namespace** with no capabilities over
 the network-owning namespace, no inherited socket, no host /proc or
 device mounts, and no replacement executable. Do not use profiles that
-disable these protections. The service manager should terminate the
-entire service control group on restart. Kernel/apparmor incompatibility
+disable these protections. The native service sends termination to the main Runner for drain and forcibly terminates remaining control-group processes only at its stop deadline. Kernel/apparmor incompatibility
 is a hard failure, not a reason to disable the boundary.
 
 Policy lives in root-owned, non-writable
@@ -79,7 +78,9 @@ means offline. Explicit offline policy:
 {"mode":"offline"}
 ```
 
-An experimental API-only profile can specify
+For an API profile, the administrator may explicitly choose `{"mode":"public_internet"}` instead of a proxy. The same default-deny firewall blocks host routes, private, link-local, reserved and metadata destinations; only public IPv4 HTTP/HTTPS and approved DNS are enabled. This is not a provider-domain allowlist. If public upload is inappropriate, retain the restricted proxy mode.
+
+An API-only restricted profile can specify
 `{"mode":"provider_proxy","address":"PUBLIC_IPV4_OF_OPERATOR_PROXY","port":3128}`
 (replace the address with the real fixed public IPv4, not a hostname).
 This is **not** a general internet mode. The runner installs default-deny

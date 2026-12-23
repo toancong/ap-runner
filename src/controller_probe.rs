@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio};
 use tokio::io::AsyncWriteExt;
 
 pub struct ProbePolicy<'a> {
@@ -216,12 +216,7 @@ fn config_for(state: &State, job: &Job, driver: &str) -> Result<Provider> {
 }
 
 pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result<Value> {
-    tokio::time::timeout(Duration::from_secs(job.timeout), execute_once_attempt(root, job, driver))
-        .await
-        .context("managed execution deadline")?
-}
 
-async fn execute_once_attempt(root: &Path, job: &Job, driver: &str) -> Result<Value> {
     let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output", crate::managed_network::Route::Api).await? else {
         return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
     };
@@ -244,7 +239,7 @@ async fn execute_once_attempt(root: &Path, job: &Job, driver: &str) -> Result<Va
 
     // Only these two private per-job directories cross the boundary. No
     // controller binding, outbox, address book, state or inherited environment.
-    let scratch = tempfile::Builder::new().prefix("remote-api-").tempdir_in(state.root())?;
+    let scratch = crate::managed_jail::private_scratch("runner-api-")?;
     let input = scratch.path().join("input");
     let output = scratch.path().join("output");
     use std::os::unix::fs::DirBuilderExt;
@@ -260,18 +255,12 @@ async fn execute_once_attempt(root: &Path, job: &Job, driver: &str) -> Result<Va
     jail.set_env("RUNNER_PROVIDER_STDIN", "1")?;
     let mut command = jail.command(Path::new("/runner-bin"));
     command.stdin(Stdio::piped()).args(["execute-job", "--job", "/runner-input/job.json", "--result", "/runner-output/result.json"]);
-    let mut process = crate::cli_inference::Process::start(&mut command)?;
+    let mut process = crate::managed_jail::Process::start(&mut command)?;
     let mut stdin = process.take_stdin().context("isolated worker stdin unavailable")?;
-    let status = tokio::time::timeout(Duration::from_secs(job.timeout), async {
-        stdin.write_all(&credential).await?;
-        stdin.shutdown().await?;
-        drop(stdin);
-        process.wait().await
-    }).await;
-    match status {
-        Ok(Ok(exit)) if exit.success() => {}
-        _ => anyhow::bail!("API execution outcome is uncertain"),
-    }
+    stdin.write_all(&credential).await?;
+    stdin.shutdown().await?;
+    drop(stdin);
+    ensure!(process.wait().await?.success(), "API execution outcome is uncertain");
     drop(process);
     let result = crate::managed_jail::read_result(&output.join("result.json"), 1024 * 1024)?;
     let value = parse_unique(&result).map_err(|_| anyhow::anyhow!("invalid jailed API result"))?;
@@ -453,6 +442,18 @@ impl ProbeOutbox {
         )
     }
 
+    /// A terminal rejection never becomes an acknowledged receipt. Persist
+    /// the delivery disposition without the lease secret, retain the existing
+    /// durable receipt, and allow the next independent claim.
+    pub(crate) fn reject(&self, alias: &str, id: &str, receipt_id: &str, status: u16) -> Result<()> {
+        State::validate_id(alias)?;
+        uuid::Uuid::parse_str(id).context("invalid durable job ID")?;
+        ensure!(matches!(status, 409 | 410), "not a terminal receipt rejection");
+        let marker = self.0.root().join(format!("probe-rejected-{alias}-{id}.json"));
+        State::write(&marker, &json!({"receipt_id":receipt_id,"http_status":status,"accepted":false}))?;
+        self.clear(alias)
+    }
+
     pub fn clear(&self, alias: &str) -> Result<()> {
         std::fs::remove_file(self.path(alias)?)?;
         std::fs::File::open(self.0.root())?.sync_all()?;
@@ -466,6 +467,22 @@ mod structured_tests {
 
     fn offer() -> Value {
         json!({"job_key":"fixture-a","attempt_id":"fixture-b","request_sha256":"1".repeat(64)})
+    }
+
+    #[test]
+    fn terminal_rejection_preserves_disposition_and_releases_only_its_ticket() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let outbox = ProbeOutbox::open(&state).unwrap();
+        outbox.save("alpha", "registration", &offer(), "secret-proof", 1).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(outbox.reject("alpha", &id, "receipt-1", 503).is_err());
+        assert!(outbox.load("alpha", "registration").unwrap().is_some());
+        outbox.reject("alpha", &id, "receipt-1", 409).unwrap();
+        assert!(outbox.load("alpha", "registration").unwrap().is_none());
+        let record: Value = State::read(&state.join(format!("probe-rejected-alpha-{id}.json"))).unwrap();
+        assert_eq!(record, json!({"receipt_id":"receipt-1","http_status":409,"accepted":false}));
+        assert!(!record.to_string().contains("secret-proof"));
     }
 
     #[test]
@@ -590,8 +607,8 @@ mod cli_policy_tests {
     }
 
     #[test]
-    fn workspace_agent_enables_claude_but_denies_unverified_driver() {
-        for (driver, accepted) in [("claude", true), ("agy", false)] {
+    fn workspace_admission_accepts_supported_driver_selectors_but_not_unknown_driver() {
+        for (driver, accepted) in [("codex", true), ("claude", true), ("agy", true), ("unknown", false)] {
             let p = ProbePolicy { profile:"pilot", driver, model:"fixture-model" };
             let req = json!({
                 "mode":"cli_agent",

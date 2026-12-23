@@ -38,7 +38,7 @@ pub(crate) fn approved_agent(profile: &Profile) -> bool {
 
 pub(super) fn approved_credential_profile(profile: &Profile) -> bool {
     profile.driver == "codex"
-        && profile.version == "codex-cli 0.179.0"
+        && matches!(profile.version.as_str(), "codex-cli 0.179.0" | "codex-cli 0.180.0")
         && profile.home == std::path::Path::new("/home/provider")
         && matches!(profile.executable.to_str(), Some("/usr/local/bin/codex" | "/usr/bin/codex"))
 }
@@ -118,10 +118,11 @@ fn verify_inner(outer: &str, output: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> {
+pub(super) async fn prove_credential_boundary(p: &Invocation<'_>, native: bool) -> Result<()> {
+    ensure!(if native { approved_agent(p.profile) } else { approved_credential_profile(p.profile) },
+        "unapproved Codex execution mode");
     std::fs::write(p.scratch.join(".runner-isolation-marker"), b"workspace")?;
     let mut cmd = boundary_command(p)?;
-    let native = approved_agent(p.profile);
     let (args, profile) = if native {
         (AGENT_ARGS, "runner-agent")
     } else {
@@ -130,7 +131,7 @@ pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> 
     let probe = if native {
         format!("{INNER_PROBE}\nprintf verified > /workspace/.runner-write")
     } else {
-        INNER_PROBE.to_owned()
+        format!("{INNER_PROBE}\nif (printf denied > /workspace/.runner-write) 2>/dev/null; then exit 32; fi")
     };
     cmd.args(args).args([
         "sandbox", "--permission-profile", profile, "--", "/bin/sh", "-c", &probe,
@@ -144,6 +145,7 @@ pub(super) async fn prove_credential_boundary(p: &Invocation<'_>) -> Result<()> 
         ensure!(std::fs::read(p.scratch.join(".runner-write"))? == b"verified", "native workspace write denied");
         std::fs::remove_file(p.scratch.join(".runner-write"))?;
     }
+    ensure!(!p.scratch.join(".runner-write").exists(), "read-only boundary must not leave a workspace write");
     std::fs::remove_file(p.scratch.join(".runner-isolation-marker"))?;
     verify_inner(&outer, evidence)
 }
@@ -215,7 +217,7 @@ impl Rpc {
         };
         cmd.args(["app-server", "--listen", "stdio://"]);
         let mut process = Process::start(&mut cmd)?;
-        let input = process.child.stdin.take().context("missing CLI stdin")?;
+        let input = process.take_stdin().context("missing CLI stdin")?;
         let output = BufReader::new(process.child.stdout.take().context("missing CLI stdout")?);
         Ok(Self {
             _process: process,
@@ -307,12 +309,13 @@ async fn initialized_rpc(p: &Invocation<'_>) -> Result<Rpc> {
     .await?;
     rpc.send(json!({"method":"initialized"})).await?;
     if let Some(outer) = outer {
+        let probe = format!("{INNER_PROBE}\nif (printf denied > /workspace/.runner-rpc-write) 2>/dev/null; then exit 32; fi");
         let result = rpc.call("command/exec", json!({
-            "command":["/bin/sh","-c",INNER_PROBE],
+            "command":["/bin/sh","-c",probe],
             "cwd":p.cwd(),
             "permissionProfile":ISOLATION_PROFILE
         })).await.context("app-server isolation probe unsupported or failed")?;
-        ensure!(result["exitCode"] == 0, "app-server isolation probe failed");
+        ensure!(result["exitCode"] == 0 && !p.scratch.join(".runner-rpc-write").exists(), "app-server read-only isolation probe failed");
         verify_inner(&outer, result["stdout"].as_str().context("missing app-server isolation evidence")?)?;
     }
     Ok(rpc)
@@ -631,9 +634,10 @@ mod credential_tests {
             executable: "/usr/local/bin/codex".into(),
             home: "/home/provider".into(),
             version: "codex-cli 0.180.0".into(),
+            tool_domains: vec![],
         };
         assert!(approved_agent(&profile));
-        assert!(!approved_credential_profile(&profile));
+        assert!(approved_credential_profile(&profile));
         for version in ["codex-cli 0.179.0", "codex-cli 0.180.1", "codex-cli 0.180.0-beta"] {
             profile.version = version.into();
             assert!(!approved_agent(&profile));
@@ -651,6 +655,7 @@ mod credential_tests {
             executable: "/usr/local/bin/codex".into(),
             home: "/home/provider".into(),
             version: "codex-cli 0.179.0".into(),
+            tool_domains: vec![],
         };
         assert!(approved_credential_profile(&profile));
         profile.home = "/workspace".into();
@@ -674,10 +679,11 @@ mod credential_tests {
             executable: "/usr/local/bin/codex".into(),
             home: "/home/provider".into(),
             version: "codex-cli 0.179.0".into(),
+            tool_domains: vec![],
         };
         let scratch = tempfile::tempdir().unwrap();
         let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job).unwrap();
-        super::super::preflight(&invocation).await.expect("standalone credential boundary failed");
+        super::super::preflight(&invocation, false).await.expect("standalone credential boundary failed");
         // No login or model call: verify the actual RPC process path too.
         initialized_rpc(&invocation).await.expect("app-server credential boundary failed");
     }

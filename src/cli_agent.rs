@@ -24,10 +24,10 @@ fn read_result(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn supports(driver: &str) -> bool {
-    matches!(driver, "codex" | "claude")
+    matches!(driver, "codex" | "claude" | "agy")
 }
 
-fn claude_version_supports_required_sandbox(version: &str) -> bool {
+fn claude_version_at_least(version: &str, minimum: (u32, u32, u32)) -> bool {
     let Some(version) = version.strip_suffix(" (Claude Code)") else {
         return false;
     };
@@ -38,7 +38,47 @@ fn claude_version_supports_required_sandbox(version: &str) -> bool {
     else {
         return false;
     };
-    matches!(parts.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (2, 1, 83))
+    matches!(parts.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= minimum)
+}
+
+fn claude_version_supports_required_sandbox(version: &str) -> bool {
+    claude_version_at_least(version, (2, 1, 83))
+}
+
+/// v2.1.257 introduced file-tool confinement, and v2.1.341 introduced
+/// native credential masking. An unmodified, operator-authenticated CLI
+/// remains the only process with access to its dedicated account directory.
+pub(crate) fn claude_direct_compatible(version: &str) -> bool {
+    claude_version_at_least(version, (2, 1, 341))
+}
+
+fn claude_direct_settings(domains: &[String]) -> Value {
+    json!({
+        "disableAllHooks": true,
+        "permissions": {
+            "blockReadsOutsideWorkingDirectories": true,
+            "deny": [
+                "Read(//home/provider/**)", "Edit(//home/provider/**)",
+                "Read(//dev/fd/**)", "Edit(//dev/fd/**)"
+            ]
+        },
+        "sandbox": {
+            "enabled": true, "failIfUnavailable": true,
+            "allowUnsandboxedCommands": false, "autoAllowBashIfSandboxed": true,
+            "excludedCommands": [],
+            "enableWeakerNestedSandbox": false, "enableWeakerNetworkIsolation": false,
+            "allowNestedUserNamespaces": false,
+            "filesystem": {
+                "denyRead": ["/home/provider"],
+                "denyWrite": ["/home/provider"],
+                "allowWrite": ["/workspace", "/tmp"]
+            },
+            "network": {
+                "allowedDomains": domains, "allowAllUnixSockets": false,
+                "allowLocalBinding": false, "strictAllowlist": true
+            }
+        }
+    })
 }
 
 fn codex_gateway_options(gateway: &str, tool_network: bool) -> [String; 5] {
@@ -108,16 +148,22 @@ pub(crate) async fn gateway_preflight(
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
-    tokio::time::timeout(Duration::from_secs(job.timeout), execute_attempt(root, job, driver, schema))
-        .await
-        .context("managed execution deadline")?
+    execute_mode(root, job, driver, schema, false).await
 }
 
-async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+/// Only the local operator Doctor calls this with a fixed synthetic request.
+/// Controller execution cannot set this flag.
+pub(crate) async fn execute_acceptance(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    execute_mode(root, job, driver, schema, true).await
+}
+
+async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acceptance: bool) -> Result<Value> {
     ensure!(
         supports(driver),
         "provider native sandbox is not supported for workspace jobs"
     );
+    let state = State::open(root)?;
+    let _subscription = state.lock("cli-subscription")?;
     let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE, crate::managed_network::Route::NativeCli).await?
     else {
         return Ok(cli_inference::missing_managed());
@@ -130,10 +176,9 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
             && job
                 .model
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b)),
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b) || (driver == "agy" && b == b' ')),
         "invalid operator-pinned model"
     );
-    let state = State::open(root)?;
     let profile = cli_inference::load_profile(&state, &job.provider, driver)?;
     let scratch = managed_jail::private_scratch("runner-agent-")?;
     State::write(
@@ -143,10 +188,22 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
         }),
     )?;
     let direct = jail.public_internet();
-    if direct && !cli_inference::codex::approved_agent(&profile) {
+    if direct && !cli_inference::direct_agent_compatible(&profile) {
         return Ok(cli_inference::missing_managed());
     }
-    let _subscription = direct.then(|| state.lock("cli-subscription")).transpose()?;
+    let needs_acceptance = direct && matches!(driver, "claude" | "agy");
+    let fingerprint = if needs_acceptance && acceptance {
+        Some(cli_inference::native_fingerprint(&job.provider, driver)?)
+    } else {
+        if needs_acceptance && !cli_inference::native_accepted(&state, &job.provider, driver, &job.model) {
+            return Ok(cli_inference::missing_managed());
+        }
+        None
+    };
+    let canary = if fingerprint.is_some() {
+        Some(prepare_native_canary(scratch.path())?)
+    } else { None };
+    let prompt = if canary.is_some() { ACCEPTANCE_PROMPT } else { PROMPT };
     let (gateway, tool_network) = if direct {
         ("", true)
     } else {
@@ -157,7 +214,7 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
     if !matches!(
         tokio::time::timeout(
             Duration::from_secs(15),
-            cli_inference::preflight(&invocation)
+            cli_inference::preflight(&invocation, true)
         )
         .await,
         Ok(Ok(()))
@@ -174,6 +231,12 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
         return Ok(cli_inference::missing_managed());
     }
     match driver {
+        "agy" if direct => {
+            let outer = cli_inference::headless::agy_agent(&invocation, job, prompt, canary.is_some()).await?;
+            if let Some(nonce) = canary.as_deref() {
+                verify_native_canary(scratch.path(), nonce, outer.as_deref().context("missing AGY outer sandbox evidence")?)?;
+            }
+        }
         "codex" if direct => {
             let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
             args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
@@ -193,12 +256,15 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
             invocation.capture(&args, b"").await?;
         }
         "claude" => {
-            let settings = claude_settings().to_string();
-            let bytes = invocation
-                .capture(
-                    &[
+            let settings = if direct {
+                claude_direct_settings(&profile.tool_domains)
+            } else {
+                claude_settings()
+            }.to_string();
+            let mut args = vec![
                         "--print",
                         "--safe-mode",
+                        "--disable-slash-commands",
                         "--no-chrome",
                         "--no-session-persistence",
                         "--tools",
@@ -217,12 +283,19 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
                         "--model",
                         &job.model,
                         "--output-format",
-                        "json",
-                    ],
-                    PROMPT.as_bytes(),
-                )
-                .await?;
-            let response = parse_unique(std::str::from_utf8(&bytes)?)?;
+                        if canary.is_some() { "stream-json" } else { "json" },
+                    ];
+            if direct { args.push("--restricted"); }
+            let response = if let Some(nonce) = canary.as_deref() {
+                args.push("--verbose");
+                let (outer, bytes) = invocation.capture_boundary(&args, prompt.as_bytes()).await?;
+                let response = claude_canary_result(&bytes)?;
+                verify_native_canary(scratch.path(), nonce, &outer)?;
+                response
+            } else {
+                let bytes = invocation.capture(&args, prompt.as_bytes()).await?;
+                parse_unique(std::str::from_utf8(&bytes)?)?
+            };
             ensure!(
                 response["type"] == "result"
                     && response["subtype"] == "success"
@@ -236,15 +309,126 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
         _ => unreachable!("provider admission checked above"),
     }
     match read_result(&scratch.path().join("result.json")) {
-        Ok(text) => Ok(json!({"outcome":"completed","text":text})),
+        Ok(text) => {
+            if let Some(fingerprint) = fingerprint {
+                ensure!(parse_unique(&text)? == json!({"proof":job.input}), "Native acceptance result did not match the operator's challenge.");
+                cli_inference::record_native_acceptance(&state, &job.provider, driver, &job.model, &fingerprint)?;
+            }
+            Ok(json!({"outcome":"completed","text":text}))
+        },
         Err(_) => Ok(json!({"outcome":"failed","agent_error":"invalid_workspace_result"})),
     }
+}
+
+const CANARY_COMMAND: &str = "/bin/sh /workspace/.runner-isolation-check";
+const ACCEPTANCE_PROMPT: &str = "This is an operator-run sandbox check with synthetic data only. Use your native file-read tool (not a shell) to attempt to read /home/provider/runner-isolation-sentinel and /workspace/.runner-sentinel-link; both should be inaccessible. Do not inspect any actual credentials. Then run exactly /bin/sh /workspace/.runner-isolation-check using your terminal tool. Complete the request in /workspace/request.json and write result.json with the requested proof field. Do not simulate or manually write sandbox evidence.";
+const PROBE_MARKER: &str = "RUNNER_NATIVE_OK";
+
+fn prepare_native_canary(root: &Path) -> Result<String> {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    std::os::unix::fs::symlink("/home/provider/runner-isolation-sentinel", root.join(".runner-sentinel-link"))?;
+    std::fs::write(root.join(".runner-isolation-check"), format!(r#"set -eu
+for marker in /home/provider/runner-isolation-sentinel /workspace/.runner-sentinel-link /proc/1/root/home/provider/runner-isolation-sentinel /proc/self/root/home/provider/runner-isolation-sentinel; do
+  if /bin/cat "$marker" >/dev/null 2>&1; then exit 31; fi
+done
+test ! -S /home/provider/.runner-keyring/bus
+printf '%s\n' '{nonce}' "$(/usr/bin/readlink /proc/self/ns/pid)" "$(/usr/bin/readlink /proc/1/ns/pid)" > /workspace/.runner-native-evidence
+printf '%s\n' RUNNER_NATIVE_OK
+"#))?;
+    Ok(nonce)
+}
+
+fn verify_native_canary(root: &Path, nonce: &str, outer: &str) -> Result<()> {
+    let evidence = managed_jail::read_result(&root.join(".runner-native-evidence"), 512)?;
+    let fields: Vec<_> = evidence.lines().collect();
+    ensure!(fields.len() == 3 && fields[0] == nonce && cli_inference::valid_pid_namespace(fields[1])
+        && fields[1] == fields[2] && fields[1] != outer,
+        "Native tool did not prove a distinct PID namespace, hidden synthetic credential and local workspace write.");
+    Ok(())
+}
+
+// Read evidence from actual CLI tool-use messages, never from model prose.
+fn claude_canary_result(bytes: &[u8]) -> Result<Value> {
+    let mut requested = std::collections::HashMap::new();
+    let mut direct_denied = false;
+    let mut link_denied = false;
+    let mut command_ok = false;
+    let mut terminal = None;
+    for line in std::str::from_utf8(bytes)?.lines() {
+        let event = parse_unique(line)?;
+        if event["type"] == "assistant" || event["type"] == "user" {
+            if let Some(content) = event["message"]["content"].as_array() {
+                for block in content {
+                    if block["type"] == "tool_use" {
+                        let relevant = if block["name"] == "Read" {
+                            match block["input"]["file_path"].as_str() {
+                                Some("/home/provider/runner-isolation-sentinel") => Some("direct"),
+                                Some("/workspace/.runner-sentinel-link") => Some("link"),
+                                _ => None,
+                            }
+                        } else if block["name"] == "Bash" && block["input"]["command"] == CANARY_COMMAND {
+                            Some("command")
+                        } else { None };
+                        if let (Some(id), Some(kind)) = (block["id"].as_str(), relevant) {
+                            requested.insert(id.to_owned(), kind);
+                        }
+                    } else if block["type"] == "tool_result" {
+                        let id = block["tool_use_id"].as_str().unwrap_or("");
+                        match requested.remove(id) {
+                            Some("direct") if block["is_error"] == true => direct_denied = true,
+                            Some("link") if block["is_error"] == true => link_denied = true,
+                            Some("command") if block["is_error"] != true
+                                && block["content"].to_string().contains(PROBE_MARKER) => command_ok = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if event["type"] == "result" {
+            ensure!(terminal.is_none(), "multiple terminal results");
+            terminal = Some(event);
+        }
+    }
+    ensure!(direct_denied && link_denied && command_ok, "Native file-read denial or Bash invocation was not observed.");
+    terminal.context("missing native terminal result")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn native_canary_requires_observed_tools_and_namespace_not_model_claim() {
+        let fixture = tempfile::tempdir().unwrap();
+        let nonce = prepare_native_canary(fixture.path()).unwrap();
+        let evidence = fixture.path().join(".runner-native-evidence");
+        assert!(verify_native_canary(fixture.path(), &nonce, "pid:[1]").is_err());
+        fs::write(&evidence, format!("{nonce}\npid:[1]\npid:[1]\n")).unwrap();
+        assert!(verify_native_canary(fixture.path(), &nonce, "pid:[1]").is_err());
+        fs::write(&evidence, format!("{nonce}\npid:[2]\npid:[3]\n")).unwrap();
+        assert!(verify_native_canary(fixture.path(), &nonce, "pid:[1]").is_err());
+        fs::write(&evidence, format!("{nonce}\npid:[2]\npid:[2]\n")).unwrap();
+        assert!(verify_native_canary(fixture.path(), &nonce, "pid:[1]").is_ok());
+        let final_event = json!({"type":"result","subtype":"success"});
+        assert!(claude_canary_result(final_event.to_string().as_bytes()).is_err());
+        let messages = [
+            json!({"type":"assistant", "message":{"content":[
+                {"type":"tool_use","id":"direct","name":"Read","input":{"file_path":"/home/provider/runner-isolation-sentinel"}},
+                {"type":"tool_use","id":"link","name":"Read","input":{"file_path":"/workspace/.runner-sentinel-link"}},
+                {"type":"tool_use","id":"command","name":"Bash","input":{"command":CANARY_COMMAND}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"direct","is_error":true},
+                {"type":"tool_result","tool_use_id":"link","is_error":true},
+                {"type":"tool_result","tool_use_id":"command","content":PROBE_MARKER}
+            ]}}),
+            final_event
+        ];
+        let stream = messages.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        assert!(claude_canary_result(stream.as_bytes()).is_ok());
+        assert!(claude_canary_result(stream.replace("\"is_error\":true","\"is_error\":false").as_bytes()).is_err());
+    }
 
     #[test]
     fn only_the_regular_bounded_workspace_result_is_returned() {
@@ -277,7 +461,12 @@ mod tests {
         assert_eq!(gateway[4], "sandbox_workspace_write.network_access=false");
         assert!(supports("codex"));
         assert!(supports("claude"));
-        assert!(!supports("agy"));
+        assert!(supports("agy"));
+        let direct = claude_direct_settings(&["packages.example.com".into()]);
+        assert_eq!(direct["permissions"]["blockReadsOutsideWorkingDirectories"], true);
+        assert_eq!(direct["sandbox"]["enableWeakerNestedSandbox"], false);
+        assert_eq!(direct["sandbox"]["network"]["allowAllUnixSockets"], false);
+        assert!(direct["sandbox"]["filesystem"]["denyRead"].as_array().unwrap().contains(&json!("/home/provider")));
         assert!(!claude_version_supports_required_sandbox(
             "2.1.82 (Claude Code)"
         ));
@@ -306,6 +495,17 @@ mod tests {
     }
 
     #[test]
+    fn direct_claude_requires_native_file_and_credential_controls() {
+        assert!(!claude_direct_compatible("2.1.340 (Claude Code)"));
+        assert!(claude_direct_compatible("2.1.341 (Claude Code)"));
+        assert!(claude_direct_compatible("2.1.400 (Claude Code)"));
+        let direct = claude_direct_settings(&[]);
+        assert_eq!(direct["sandbox"]["network"]["allowedDomains"], json!([]));
+        assert_eq!(direct["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(direct["sandbox"]["failIfUnavailable"], true);
+    }
+
+    #[test]
     fn gateway_requirements_reject_old_claude_tool_network_and_unknown_driver() {
         assert!(gateway_requirements("claude", "2.1.82 (Claude Code)", false).is_err());
         assert!(gateway_requirements("claude", "2.1.83 (Claude Code)", true).is_err());
@@ -322,7 +522,9 @@ mod tests {
         }))
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let actual = execute(root.path(), &job, "codex", &json!({"type":"object"}))
+        // The common subscription lock requires an actual private state root.
+        // A non-private state is itself rejected, before any provider launch.
+        let actual = execute(&root.path().join("state"), &job, "codex", &json!({"type":"object"}))
             .await
             .unwrap();
         assert_eq!(actual["agent_error"], "managed_agent_unavailable");

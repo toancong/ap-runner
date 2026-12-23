@@ -83,6 +83,80 @@ class ManagedSetupTest(unittest.TestCase):
             self.assertEqual(setup.main(['apply', '--allow-internet']), 1)
             apply.assert_not_called()
 
+    def test_api_public_internet_is_explicit_on_named_profile(self):
+        with patch.object(setup, 'apply', return_value=0) as apply:
+            self.assertEqual(setup.main(['apply', '--profile', 'api', '--allow-internet']), 0)
+            apply.assert_called_once_with('api', None, None, packages=[], allow_internet=True)
+        with patch.object(setup, 'apply') as apply, patch('sys.stderr'):
+            self.assertEqual(setup.main(['apply', '--allow-internet']), 1)
+            apply.assert_not_called()
+
+    def test_default_discovery_resolves_native_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            binary = path / 'vendor-native'
+            binary.write_bytes(b'\x7fELFfixture')
+            binary.chmod(0o755)
+            wrapper = path / 'codex'
+            wrapper.symlink_to(binary)
+            with patch.object(setup.shutil, 'which', return_value=str(wrapper)):
+                self.assertEqual(setup.resolve_cli('codex', None), binary)
+
+    def test_codex_official_npm_wrapper_resolves_platform_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / 'node_modules/@openai'
+            package = root / 'codex'
+            wrapper = package / 'bin/codex.js'
+            wrapper.parent.mkdir(parents=True)
+            (package / 'package.json').write_text('{"name":"@openai/codex"}')
+            wrapper.write_bytes(b'#!/usr/bin/env node\n')
+            wrapper.chmod(0o755)
+            native = root / 'codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b'\x7fELFfixture')
+            native.chmod(0o755)
+            with patch.object(setup.platform, 'machine', return_value='x86_64'):
+                self.assertEqual(setup.resolve_cli('codex', wrapper), native)
+            native.unlink()
+            with self.assertRaisesRegex(ValueError, 'official'):
+                setup.resolve_cli('codex', wrapper)
+
+    def test_unrelated_script_is_not_executed_or_staged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = pathlib.Path(directory) / 'codex'
+            script.write_bytes(b'#!/bin/sh\nexit 0\n')
+            script.chmod(0o755)
+            with patch.object(setup.subprocess, 'run') as run, self.assertRaisesRegex(ValueError, 'official'):
+                setup.resolve_cli('codex', script)
+            run.assert_not_called()
+
+    def test_claude_official_npm_wrapper_and_native_symlink_resolve(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / 'node_modules/@anthropic-ai'
+            package = root / 'claude-code'
+            wrapper = package / 'cli-wrapper.cjs'
+            wrapper.parent.mkdir(parents=True)
+            (package / 'package.json').write_text('{"name":"@anthropic-ai/claude-code"}')
+            wrapper.write_bytes(b'#!/usr/bin/env node\n')
+            wrapper.chmod(0o755)
+            native = root / 'claude-code-linux-arm64/claude'
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b'\x7fELFfixture')
+            native.chmod(0o755)
+            with patch.object(setup.platform, 'machine', return_value='aarch64'):
+                self.assertEqual(setup.resolve_cli('claude', wrapper), native)
+
+    def test_tool_domains_are_explicit_and_advanced_config(self):
+        self.assertEqual(setup.tool_domain('*.Example.com'), '*.example.com')
+        self.assertEqual(setup.tool_domain('registry.npmjs.org'), 'registry.npmjs.org')
+        for bad in ('*', 'http://host.example', '127.0.0.1', '*.local', 'foo bar.com'):
+            with self.subTest(domain=bad), self.assertRaises(setup.argparse.ArgumentTypeError):
+                setup.tool_domain(bad)
+        with patch.object(setup, 'apply', return_value=0) as apply:
+            self.assertEqual(setup.main(['apply', '--cli', 'claude', '--cli-version', '2.1.357',
+                                         '--tool-domain', '*.example.com']), 0)
+        self.assertEqual(apply.call_args.kwargs['tool_domains'], ['*.example.com'])
+
     def test_runtime_package_arguments_are_data_and_deduplicated(self):
         distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
         args = setup.bootstrap_command(distro, pathlib.Path('/tmp/rootfs'), ['ffmpeg', 'python3'])
@@ -180,20 +254,20 @@ class IntegrationTest(unittest.TestCase):
                     for path in (jail, network):
                         path.parent.mkdir(exist_ok=True)
                     args = (driver, driver, binary, '1.2.3', user)
-                    setup.integrate_cli(*args)
+                    setup.integrate_cli(*args, tool_domains=['registry.npmjs.org'])
                     stage = root / 'providers' / driver
                     self.assertEqual(json.loads((stage / 'profile.json').read_text())['driver'], driver)
+                    self.assertEqual(json.loads((stage / 'profile.json').read_text())['tool_domains'], ['registry.npmjs.org'])
                     self.assertEqual(json.loads(network.read_text()), {'mode': 'offline'})
-                    self.assertEqual((stage / 'account').exists(), driver == 'codex')
-                    if driver == 'codex':
-                        (stage / 'account/session').write_text('synthetic')
+                    self.assertTrue((stage / 'account').exists())
+                    if driver == 'agy':
+                        self.assertEqual((stage / 'account/.runner-keyring').stat().st_mode & 0o777, 0o700)
+                    (stage / 'account/session').write_text('synthetic')
                     setup.integrate_cli(*args)
                     self.assertIn('fstype: "proc" rw: true', jail.read_text())
                     self.assertNotIn(str(binary), jail.read_text())
-                    if driver == 'codex':
-                        self.assertEqual((stage / 'account/session').read_text(), 'synthetic')
-                    else:
-                        self.assertNotIn('/home/provider', jail.read_text())
+                    self.assertEqual((stage / 'account/session').read_text(), 'synthetic')
+                    self.assertIn('/home/provider', jail.read_text())
                     custom = b'{"mode":"cli_gateway_proxy","address":"8.8.8.8","port":3128,"gateway":"https://models.example.net/"}\n'
                     network.write_bytes(custom)
                     with patch('sys.stdout'):
@@ -207,6 +281,25 @@ class IntegrationTest(unittest.TestCase):
                 binary.write_bytes(b'\x7fELFchanged')
                 with self.assertRaisesRegex(ValueError, 'binary changed'):
                     setup.integrate_cli(*args)
+                setup.integrate_cli(*args, revalidate=True)
+                self.assertEqual(json.loads((root / 'providers/agy/profile.json').read_text())['tool_domains'], ['registry.npmjs.org'])
+                self.assertEqual((root / 'providers/agy/agy').read_bytes(), binary.read_bytes())
+                self.assertEqual((root / 'providers/agy/account/session').read_text(), 'synthetic')
+                marker = root / 'providers/agy/account/.runner-keyring'
+                marker.rmdir()
+                marker.symlink_to(root)
+                with self.assertRaises(OSError):
+                    setup.integrate_cli(*args)
+                marker.unlink()
+                marker.mkdir(mode=0o700)
+                jail, _ = setup.paths('agy')
+                operator_policy = jail.read_bytes() + b'# explicit operator edit\n'
+                jail.write_bytes(operator_policy)
+                binary.write_bytes(b'\x7fELFchanged-again')
+                with self.assertRaisesRegex(ValueError, 'operator jail policy preserved'):
+                    setup.integrate_cli(*args, revalidate=True)
+                self.assertEqual(jail.read_bytes(), operator_policy)
+                self.assertEqual((root / 'providers/agy/agy').read_bytes(), b'\x7fELFchanged')
                 binary.write_bytes(b'#!/bin/sh')
                 with self.assertRaisesRegex(ValueError, 'ELF'):
                     setup.integrate_cli(*args)

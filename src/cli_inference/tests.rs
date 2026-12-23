@@ -21,6 +21,7 @@ async fn scenario_with_transport(
         executable,
         home,
         version: "fixture 1".into(),
+        tool_domains: vec![],
     };
     let root = base.path().join("state");
     let job: Job = serde_json::from_value(json!({"provider":"fixture","model":"fixture-model",
@@ -35,6 +36,7 @@ async fn scenario_with_transport(
             profile: &profile,
             scratch: &scratch,
             transport: Transport::Fixture,
+            _agy_config_guard: None,
         };
         execute_with(&invocation, &job, driver, &schema).await
     } else {
@@ -46,6 +48,7 @@ async fn scenario_with_transport(
                 executable: PathBuf::from("/usr/bin/claude"),
                 home: PathBuf::from("/home/provider"),
                 version: "2.1.83 (Claude Code)".into(),
+                tool_domains: vec![],
             },
         )
         .unwrap();
@@ -94,7 +97,7 @@ async fn agy_wire_mode_does_not_enable_remote_execution() {
     let schema = json!({"type":"object"});
     let error = execute(root.path(), &job, "agy", &schema).await.unwrap();
     assert_eq!(error["agent_error"], "managed_agent_unavailable");
-    assert!(!crate::cli_agent::supports("agy"));
+    assert!(crate::cli_agent::supports("agy"));
 }
 
 #[tokio::test]
@@ -128,4 +131,13 @@ async fn codex_remote_control_and_unknown_notifications_fail_closed() {
     let (result, tmp) = scenario("codex", "remote-connected-during-turn").await;
     assert!(result.is_err());
     assert!(tmp.path().join("home/called").exists());
+}
+
+#[test]
+fn native_acceptance_is_exact_profile_model_and_driver() {
+    let accepted = json!({"fingerprint":"original","driver":"agy","model":"fixture"});
+    assert!(acceptance_matches(&accepted, "original", "agy", "fixture"));
+    assert!(!acceptance_matches(&accepted, "updated", "agy", "fixture"));
+    assert!(!acceptance_matches(&accepted, "original", "claude", "fixture"));
+    assert!(!acceptance_matches(&accepted, "original", "agy", "other"));
 }

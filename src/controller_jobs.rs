@@ -10,7 +10,6 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const MAX_JOBS: usize = 128;
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const LOCK: &str = "controller-jobs";
@@ -143,15 +142,10 @@ impl JobLedger {
             ensure!(existing.offer == offer, "conflicting job offer");
             return Ok(existing);
         }
-        // No implicit eviction of keys or receipts: a retry must never be mistaken for new work.
-        let mut count = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if entry.path().extension().is_some_and(|x| x == "json") {
-                count += 1;
-                ensure!(count < MAX_JOBS, "controller job ledger is full");
-            }
-        }
+        // Each record is bounded by the wire size. Keep durable identities
+        // indefinitely; avoid both the former 128-job lifetime limit and a
+        // full-directory scan on every admission. Operators size/monitor the
+        // private state filesystem. Never evict a receipt and replay its job.
         let record = JobRecord {
             scope: scope.clone(),
             id: Uuid::new_v4().to_string(),

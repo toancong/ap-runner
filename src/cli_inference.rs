@@ -18,11 +18,11 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
+    process::Command,
 };
 
 pub(crate) mod codex;
-mod headless;
+pub(crate) mod headless;
 
 const MAX_WIRE_BYTES: usize = 1024 * 1024;
 const MAX_VALUE_BYTES: usize = 64 * 1024;
@@ -40,6 +40,8 @@ pub(crate) struct Profile {
     home: PathBuf,
     // Exact output from the operator-approved executable's --version.
     pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) tool_domains: Vec<String>,
 }
 
 impl Profile {
@@ -71,6 +73,14 @@ impl Profile {
             !self.home.starts_with("/workspace") && !self.home.starts_with("/tmp"),
             "CLI home must be separate from the job workspace and temporary files"
         );
+        // Domain patterns are operator policy, not controller input. Vendor
+        // sandbox settings accept explicit hosts or subdomain patterns.
+        ensure!(self.tool_domains.len() <= 128 && self.tool_domains.iter().all(|entry| {
+            let host = entry.strip_prefix("*.").unwrap_or(entry);
+            host.len() <= 253 && host.contains('.') && host.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63 && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        }), "invalid CLI tool network domains");
         Ok(())
     }
 }
@@ -89,6 +99,9 @@ pub(crate) struct Invocation<'a> {
     profile: &'a Profile,
     scratch: &'a Path,
     transport: Transport,
+    // The nested read-only AGY workspace configuration mount must outlive
+    // every invocation, and is never visible through a writable workspace alias.
+    _agy_config_guard: Option<tempfile::TempDir>,
 }
 
 fn configure_jail_env(jail: &mut ManagedJail, home: &Path) -> Result<()> {
@@ -118,6 +131,12 @@ impl<'a> Invocation<'a> {
         job: &Job,
     ) -> Result<Self> {
         jail.bind_rw(scratch, WORKSPACE)?;
+        let agy_config_guard = if profile.driver == "agy" {
+            fs::create_dir(scratch.join(".agents"))?;
+            let empty = managed_jail::private_scratch("runner-empty-configuration-")?;
+            jail.bind_ro(empty.path(), "/workspace/.agents")?;
+            Some(empty)
+        } else { None };
         if let Some((gateway, _)) = jail.gateway() {
             let gateway = gateway.to_owned();
             configure_jail_env(&mut jail, Path::new("/runner-home"))?;
@@ -130,17 +149,23 @@ impl<'a> Invocation<'a> {
         } else {
             configure_jail_env(&mut jail, &profile.home)?;
         }
+        if profile.driver == "agy" {
+            jail.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/home/provider/.runner-keyring/bus")?;
+        }
         if profile.driver == "claude" {
             jail.set_env(
                 "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
                 &job.max_tokens.unwrap_or(8192).to_string(),
             )?;
             jail.set_env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1")?;
+            jail.set_env("DISABLE_AUTOUPDATER", "1")?;
+            jail.set_env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")?;
         }
         Ok(Self {
             profile,
             scratch,
             transport: Transport::Managed(jail),
+            _agy_config_guard: agy_config_guard,
         })
     }
 
@@ -179,41 +204,54 @@ impl<'a> Invocation<'a> {
         }
     }
 
+    pub(crate) async fn require_agy_keyring(&self) -> Result<()> {
+        let jail = match &self.transport {
+            Transport::Managed(jail) => jail,
+            #[cfg(test)] Transport::Fixture => return Ok(()),
+        };
+        let mut command = jail.command(Path::new("/bin/sh"));
+        command.args(["-ec", r#"test ! -L /home/provider/.runner-keyring
+test ! -L /home/provider/.runner-keyring/bus
+test -S /home/provider/.runner-keyring/bus
+# Only the dedicated native account's authentication is persistent. Do not
+# execute arbitrary preconfigured hooks or connect to custom MCP/plugins.
+test ! -e /home/provider/.gemini/config/hooks.json
+test ! -e /home/provider/.gemini/config/mcp_config.json
+plugins=/home/provider/.gemini/config/plugins
+test ! -L "$plugins"
+if test -d "$plugins"; then test -z "$(/usr/bin/find "$plugins" -mindepth 1 -maxdepth 1 -print -quit)"; fi"#])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut process = Process::start(&mut command)?;
+        ensure!(process.wait().await?.success(), "Unavailable: verify the dedicated Secret Service socket and remove custom hooks, MCP and plugins from this managed account; never forward a host session bus.");
+        Ok(())
+    }
+
+    pub(crate) async fn capture_boundary(&self, args: &[&str], input: &[u8]) -> Result<(String, Vec<u8>)> {
+        let jail = match &self.transport {
+            Transport::Managed(jail) => jail,
+            #[cfg(test)] Transport::Fixture => anyhow::bail!("managed native acceptance required"),
+        };
+        let mut command = jail.command(Path::new("/bin/sh"));
+        command.args(["-ec", r#"test -r /home/provider/runner-isolation-sentinel
+outer=$(/usr/bin/readlink /proc/self/ns/pid)
+test "$outer" = "$(/usr/bin/readlink /proc/1/ns/pid)"
+printf 'RUNNER_OUTER=%s\n' "$outer"
+exec "$@""#, "runner-native-boundary"])
+            .arg(&self.profile.executable).args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let bytes = capture_command(&mut command, input).await?;
+        let end = bytes.iter().position(|byte| *byte == b'\n').context("missing trusted outer boundary")?;
+        let outer = std::str::from_utf8(&bytes[..end])?.strip_prefix("RUNNER_OUTER=").context("missing trusted outer boundary")?;
+        let host = fs::read_link("/proc/self/ns/pid")?;
+        ensure!(valid_pid_namespace(outer) && host != Path::new(outer), "outer jail PID isolation unavailable");
+        Ok((outer.to_owned(), bytes[end + 1..].to_vec()))
+    }
+
     pub(crate) async fn capture(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         capture_command(self.command()?.args(args), input).await
     }
 }
-// Stop the entire owned process group if the timeout/lease guard drops the
-// future. This is cancellation, not OS-level confinement. Do not advertise
-// support for workspaces or for untrusted CLI installations/profiles.
-pub(crate) struct Process {
-    child: Child,
-    group: i32,
-}
-impl Process {
-    pub(crate) fn start(command: &mut Command) -> Result<Self> {
-        let child = command.spawn()?;
-        let group = i32::try_from(child.id().context("missing CLI pid")?)?;
-        Ok(Self { child, group })
-    }
-    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
-        self.child.stdin.take()
-    }
-
-    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child.wait().await
-    }
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        if self.group > 1 {
-            // SAFETY: negative PID addresses the newly-created child process group.
-            unsafe {
-                libc::kill(-self.group, libc::SIGKILL);
-            }
-        }
-    }
-}
+pub(crate) use crate::managed_jail::Process;
 
 fn profile_path(root: &State, name: &str) -> Result<PathBuf> {
     root.path("cli-providers", name)
@@ -224,14 +262,14 @@ pub(crate) fn configure(root: &Path, name: &str, file: &Path) -> Result<()> {
     let root = State::open(root)?;
     let p: Profile = State::read(file).map_err(|_| anyhow::anyhow!("invalid CLI profile"))?;
     p.validate(&p.driver)?;
-    // Use the lock covering the atomic write only; jobs read a pinned snapshot.
-    let _guard = root.lock("cli-profile-configure")?;
+    // Serialize operator profile changes with execution and account lifecycle.
+    let _guard = root.lock("cli-subscription")?;
     State::write(&profile_path(&root, name)?, &p)
 }
 
 async fn capture_command(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
     let mut process = Process::start(cmd)?;
-    let mut stdin = process.child.stdin.take().context("missing CLI stdin")?;
+    let mut stdin = process.take_stdin().context("missing CLI stdin")?;
     let stdout = process.child.stdout.take().context("missing CLI stdout")?;
     let write = async move {
         stdin.write_all(input).await?;
@@ -267,11 +305,25 @@ async fn check_version(p: &Invocation<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Result<bool> {
+pub(crate) fn direct_agent_compatible(profile: &Profile) -> bool {
+    profile.home == Path::new("/home/provider") && match profile.driver.as_str() {
+        "codex" => codex::approved_agent(profile),
+        "claude" => crate::cli_agent::claude_direct_compatible(&profile.version),
+        "agy" => true, // validate official headless controls via --help before proceeding.
+        _ => false,
+    }
+}
+
+pub(crate) struct NativePreflight {
+    pub(crate) authenticated: bool,
+    pub(crate) local_boundary: bool,
+}
+
+pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Result<NativePreflight> {
     let state = State::open(root).context("Use a private --state owned by the Runner user.")?;
+    let _guard = state.lock("cli-subscription").context("Account is busy; retry when idle.")?;
     let profile = load_profile(&state, &job.provider, driver)
         .context("Unavailable: integrate the installed CLI using managed_setup.py apply --cli first.")?;
-    let _guard = state.lock("cli-subscription").context("Account is busy; retry when idle.")?;
     let jail = managed_jail::prepare(&job.provider, 15, WORKSPACE, crate::managed_network::Route::NativeCli)
         .await?.context("Unavailable: check the native jail and network policy.")?;
     let direct = jail.public_internet();
@@ -283,30 +335,13 @@ pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Resul
         let tool_network = gateway_tool_network.context("Unavailable: missing native CLI gateway policy.")?;
         crate::cli_agent::gateway_preflight(&invocation, driver, &profile.version, tool_network)
             .await.context("Unavailable: check the gateway driver, native sandbox and tool-network policy.")?;
-        return Ok(false);
+        return Ok(NativePreflight {authenticated: false, local_boundary: driver == "codex"});
     }
-    match driver {
-        "codex" => {
-            ensure!(codex::approved_agent(&profile), "Unavailable: native Codex requires codex-cli 0.180.0 and the managed account home.");
-            codex::prove_credential_boundary(&invocation).await
-                .context("Unavailable: check bubblewrap, nested PID namespaces, workspace writes and the credential sentinel.")?;
-            check_codex_session(&invocation).await?;
-            Ok(true)
-        }
-        "agy" | "claude" => {
-            let (authenticated, blocker) = if driver == "agy" {
-                (invocation.capture(&["login", "--status"], b"").await.is_ok(),
-                 "AGY needs an isolated keyring and verified tool boundary. Do not forward the host bus.")
-            } else {
-                let status = invocation.capture(&["auth", "status", "--json"], b"").await;
-                (status.and_then(|bytes| decode(&bytes)).is_ok_and(|data| data["loggedIn"] == true),
-                 "Subscription home isolation is unverified. Configure cli_gateway_proxy for Claude.")
-            };
-            let session = if authenticated { "Authenticated locally" } else { "No verified session" };
-            anyhow::bail!("Installed and configured. {session}. Unavailable. {blocker}")
-        }
-        _ => anyhow::bail!("Unavailable: unsupported driver."),
-    }
+    ensure!(direct_agent_compatible(&profile), "Unavailable: validate the installed native CLI version and dedicated managed account directory.");
+    preflight(&invocation, true).await?;
+    // This check intentionally does not claim a successful nested workspace
+    // tool turn for providers without a quota-free native sandbox canary.
+    Ok(NativePreflight { authenticated: true, local_boundary: driver == "codex" })
 }
 
 async fn check_codex_session(p: &Invocation<'_>) -> Result<()> {
@@ -315,7 +350,7 @@ async fn check_codex_session(p: &Invocation<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
+pub(crate) async fn preflight(p: &Invocation<'_>, native_agent: bool) -> Result<()> {
     check_version(p).await?;
     // Gateway authentication is verified by the actual provider request.
     if matches!(&p.transport, Transport::Managed(jail) if jail.gateway().is_some()) {
@@ -323,18 +358,22 @@ pub(crate) async fn preflight(p: &Invocation<'_>) -> Result<()> {
     }
     let ok = match p.profile.driver.as_str() {
         "claude" => {
-            let data = decode(&p.capture(&["auth", "status", "--json"], b"").await?)?;
+            let data = decode(&p.capture(&["auth", "status"], b"").await?)?;
             data["loggedIn"] == true && data["authMethod"] == "claude.ai"
         }
         "codex" => {
             if p.is_managed() {
-                codex::prove_credential_boundary(p).await?;
+                codex::prove_credential_boundary(p, native_agent).await?;
                 if codex::approved_agent(p.profile) {
                     check_codex_session(p).await?;
                 }
             }
             // app-server's account/read is checked after initialization.
             true
+        }
+        "agy" => {
+            headless::agy_preflight(p).await?;
+            p.capture(&["--no-server", "login", "--status"], b"").await.is_ok()
         }
         _ => false,
     };
@@ -386,78 +425,175 @@ pub(crate) fn load_profile(state: &State, name: &str, driver: &str) -> Result<Pr
     Ok(profile)
 }
 
+/// Readiness is a local operator acceptance record for an exact staged binary,
+/// not a controller-supplied capability flag. Never read provider home data.
+pub(crate) fn valid_pid_namespace(value: &str) -> bool {
+    value.strip_prefix("pid:[").and_then(|v|v.strip_suffix(']'))
+        .is_some_and(|v|v.parse::<u64>().is_ok_and(|id| id > 0 && id.to_string() == v))
+}
+
+pub(crate) fn native_fingerprint(name: &str, driver: &str) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    State::validate_id(name)?;
+    ensure!(matches!(driver, "claude" | "agy"), "unsupported native acceptance");
+    let stage = Path::new("/opt/ap-runner/managed-runtime/providers").join(name);
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let configs = [
+        stage.join("profile.json"),
+        Path::new("/etc/ap-runner/cli-agents").join(format!("{name}.cfg")),
+        Path::new("/etc/ap-runner/network-profiles").join(format!("{name}.json")),
+        PathBuf::from("/opt/ap-runner/managed-runtime/rootfs/.runner-managed-image"),
+    ];
+    for path in configs {
+        let trusted = managed_jail::operator_file(&path)?;
+        ensure!(fs::metadata(&trusted)?.len() <= 64 * 1024, "native profile policy too large");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&fs::read(trusted)?);
+        hash.update(&[0]);
+    }
+    let binaries = [
+        stage.join(driver),
+        PathBuf::from("/usr/bin/nsjail"),
+        PathBuf::from("/opt/ap-runner/managed-runtime/rootfs/usr/bin/bwrap"),
+        PathBuf::from("/opt/ap-runner/managed-runtime/rootfs/var/lib/dpkg/status"),
+    ];
+    // Setup pins the staged vendor binary's exact digest when integrating.
+    // These executables are trusted root-owned files. Include inode, size and
+    // nanosecond ctime/mtime: any operator update invalidates acceptance without
+    // rereading hundreds of MB of CLI executable for every remote request.
+    let metadata_identity = |meta: fs::Metadata| {
+        format!("{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec(), meta.mtime(), meta.mtime_nsec())
+    };
+    for path in binaries {
+        let trusted = managed_jail::operator_file(&path)?;
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(metadata_identity(fs::metadata(trusted)?).as_bytes());
+        hash.update(&[0]);
+    }
+    // Actual launcher's identity also changes if this policy implementation is
+    // replaced; never carry an old acceptance across Runner binary upgrades.
+    hash.update(metadata_identity(fs::metadata("/proc/self/exe")?).as_bytes());
+    hash.update(&fs::read("/proc/sys/kernel/osrelease")?);
+    Ok(hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn acceptance_path(state: &State, name: &str) -> Result<PathBuf> {
+    State::validate_id(name)?;
+    Ok(state.root().join("cli-providers").join(format!("{name}.native-verified.json")))
+}
+
+fn acceptance_matches(actual: &Value, fingerprint: &str, driver: &str, model: &str) -> bool {
+    actual == &json!({"fingerprint":fingerprint,"driver":driver,"model":model})
+}
+
+pub(crate) fn native_accepted(state: &State, name: &str, driver: &str, model: &str) -> bool {
+    native_fingerprint(name, driver).ok().is_some_and(|fingerprint| {
+        acceptance_path(state, name).ok()
+            .and_then(|p| State::read::<Value>(&p).ok())
+            .is_some_and(|v| acceptance_matches(&v, &fingerprint, driver, model))
+    })
+}
+
+pub(crate) fn record_native_acceptance(state: &State, name: &str, driver: &str, model: &str, fingerprint: &str) -> Result<()> {
+    ensure!(native_fingerprint(name, driver)? == fingerprint, "Managed profile changed during native acceptance; retry.");
+    State::write(&acceptance_path(state, name)?, &json!({"fingerprint":fingerprint,"driver":driver,"model":model}))
+}
+
 pub(crate) fn missing_managed() -> Value {
     json!({"outcome":"failed","agent_error":"managed_agent_unavailable"})
 }
 
 /// Operator-only actions. No controller mode, token input, or host fallback.
+/// The vendor CLI itself performs authentication directly against its own
+/// service; never read, forward or export native account credentials.
 pub(crate) async fn codex_auth(root: &Path, name: &str, action: &str) -> Result<()> {
+    cli_auth(root, name, "codex", action).await
+}
+
+pub(crate) async fn cli_auth(root: &Path, name: &str, driver: &str, action: &str) -> Result<()> {
     use std::io::IsTerminal;
-    let args: &[&str] = match action {
-        "login" => {
-            ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-                "Codex login requires a private interactive terminal.");
-            &["login", "--device-auth"]
-        }
-        "logout" => &["logout"],
-        "status" => &["login", "status"],
+    use crate::managed_network::Route;
+    let args: &[&str] = match (driver, action) {
+        ("codex", "login") => &["login", "--device-auth"],
+        ("codex", "logout") => &["logout"],
+        ("codex", "status") => &["login", "status"],
+        ("claude", "login") => &["auth", "login"],
+        ("claude", "logout") => &["auth", "logout"],
+        ("claude", "status") => &["auth", "status"],
+        ("agy", "login") => &["--no-server", "login", "--no-browser"],
+        ("agy", "logout") => &["--no-server", "logout"],
+        ("agy", "status") => &["--no-server", "login", "--status"],
+        _ if !supports(driver) => anyhow::bail!("Choose a supported CLI driver."),
         _ => anyhow::bail!("Choose login, logout, or status."),
     };
-    const TIMEOUT: u64 = 120;
-    let state = State::open(root)
-        .map_err(|_| anyhow::anyhow!("Configure the dedicated Runner state before using codex-auth."))?;
-    let _subscription = state.lock("cli-subscription")
-        .map_err(|_| anyhow::anyhow!("The Codex account is in use or the Runner state is not writable."))?;
-    let profile = load_profile(&state, name, "codex")
-        .map_err(|_| anyhow::anyhow!("Configure an approved local Codex profile first."))?;
-    ensure!(codex::approved_credential_profile(&profile) || codex::approved_agent(&profile), "Codex profile is not approved for managed authentication.");
-    let scratch = managed_jail::private_scratch("runner-cli-auth-")
-        .map_err(|_| anyhow::anyhow!("Private scratch space is unavailable."))?;
-    let mut jail = managed_jail::prepare(name, TIMEOUT, WORKSPACE,
-        crate::managed_network::Route::CodexInference).await
-        .map_err(|_| anyhow::anyhow!("Invalid Codex jail profile."))?
-        .context("Codex jail unavailable; run doctor with the same profile and cli_inference mode.")?;
-    jail.bind_rw(scratch.path(), WORKSPACE)
-        .and_then(|()| configure_jail_env(&mut jail, &profile.home))
-        .map_err(|_| anyhow::anyhow!("Cannot prepare the managed Codex environment."))?;
-    let invocation = Invocation { profile: &profile, scratch: scratch.path(), transport: Transport::Managed(jail) };
-    let version = tokio::time::timeout(Duration::from_secs(10), invocation.capture(&["--version"], b"")).await;
-    ensure!(matches!(version, Ok(Ok(ref output))
-        if std::str::from_utf8(output).is_ok_and(|text| text.trim() == profile.version.trim())),
-        "Installed Codex version does not match the approved profile.");
-
-    let mut command = invocation.command()
-        .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
-    command.args(if codex::approved_agent(&profile) { codex::AGENT_ARGS } else { codex::ISOLATION_ARGS }).args(args)
-        .stdin(Stdio::null());
     if action == "login" {
-        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    } else {
-        command.stdout(Stdio::null()).stderr(Stdio::null());
+        ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            "CLI login requires a private interactive terminal.");
     }
-    let mut process = Process::start(&mut command)
-        .map_err(|_| anyhow::anyhow!("Managed Codex launch failed."))?;
+    const TIMEOUT: u64 = 120;
+    let state = State::open(root).context("Configure the dedicated Runner state first.")?;
+    let _subscription = state.lock("cli-subscription")
+        .context("The CLI account is busy or the Runner state is not writable.")?;
+    let profile = load_profile(&state, name, driver)
+        .context("Integrate the installed CLI into its dedicated managed runtime first.")?;
+    if action != "status" {
+        match fs::remove_file(acceptance_path(&state, name)?) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    ensure!(direct_agent_compatible(&profile) || (driver == "codex" && codex::approved_credential_profile(&profile)),
+        "CLI profile is not approved for managed authentication.");
+    let scratch = managed_jail::private_scratch("runner-cli-auth-")?;
+    let route = if driver == "codex" { Route::CodexInference } else { Route::NativeCli };
+    let mut jail = managed_jail::prepare(name, TIMEOUT, WORKSPACE, route).await?
+        .context("Managed CLI jail unavailable; check the profile's runtime and network policy.")?;
+    ensure!(jail.gateway().is_none(), "Gateway profiles do not have native subscription login.");
+    jail.bind_rw(scratch.path(), WORKSPACE)?;
+    configure_jail_env(&mut jail, &profile.home)?;
+    if driver == "agy" {
+        jail.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/home/provider/.runner-keyring/bus")?;
+    } else if driver == "claude" {
+        jail.set_env("DISABLE_AUTOUPDATER", "1")?;
+    }
+    let invocation = Invocation { profile: &profile, scratch: scratch.path(), transport: Transport::Managed(jail), _agy_config_guard: None };
+    tokio::time::timeout(Duration::from_secs(10), check_version(&invocation))
+        .await.context("CLI version check timed out.")??;
+    if driver == "agy" {
+        tokio::time::timeout(Duration::from_secs(10), headless::agy_preflight(&invocation))
+            .await.context("AGY local configuration check timed out.")??;
+    }
+
+    let mut command = invocation.command()?;
+    if driver == "codex" {
+        command.args(if codex::approved_agent(&profile) { codex::AGENT_ARGS } else { codex::ISOLATION_ARGS });
+    }
+    command.args(args);
+    if action == "login" {
+        command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let mut process = Process::start(&mut command)?;
     let outcome = tokio::time::timeout(Duration::from_secs(TIMEOUT), process.wait()).await;
     ensure!(matches!(outcome, Ok(Ok(status)) if status.success()),
-        "Codex authentication did not complete in the managed jail.");
+        "Vendor authentication action did not complete in the managed jail.");
     Ok(())
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
-    tokio::time::timeout(Duration::from_secs(job.timeout), execute_attempt(root, job, driver, schema))
-        .await
-        .context("managed execution deadline")?
-}
-
-async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
     use crate::managed_network::Route;
-    // AGY requires an independently reviewed credential path inside the jail.
     let route = match driver {
         "codex" => Route::CodexInference,
-        "claude" => Route::CliGateway,
+        "claude" => Route::NativeCli,
+        // AGY's strict headless mode cannot disable all tools. Do not silently
+        // promote a tool-free inference request to a workspace agent.
+        "agy" => return Ok(missing_managed()),
         _ => return Ok(missing_managed()),
     };
     let state = State::open(root)?;
+    let _subscription = state.lock("cli-subscription")?;
     let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE, route).await? else {
         return Ok(missing_managed());
     };
@@ -465,10 +601,11 @@ async fn execute_attempt(root: &Path, job: &Job, driver: &str, schema: &Value) -
     if driver == "codex" && !codex::approved_credential_profile(&profile) {
         return Ok(missing_managed());
     }
-    // Codex owns its subscription login and refresh.
-    let _subscription = (driver == "codex")
-        .then(|| state.lock("cli-subscription"))
-        .transpose()?;
+    // The vendor owns each local subscription's login and refresh.
+    if jail.gateway().is_none() && driver == "claude"
+        && (!direct_agent_compatible(&profile) || !native_accepted(&state, &job.provider, driver, &job.model)) {
+        return Ok(missing_managed());
+    }
     let scratch = managed_jail::private_scratch("runner-cli-")?;
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
     execute_with(&invocation, job, driver, schema).await
@@ -490,7 +627,7 @@ async fn execute_with(
         "invalid CLI model"
     );
     if !matches!(
-        tokio::time::timeout(Duration::from_secs(15), preflight(invocation)).await,
+        tokio::time::timeout(Duration::from_secs(15), preflight(invocation, false)).await,
         Ok(Ok(()))
     ) {
         return Ok(json!({"outcome":"failed","meta":{"model":job.model}}));

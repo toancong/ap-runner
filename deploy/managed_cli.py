@@ -1,143 +1,123 @@
 #!/usr/bin/env python3
-"""Operator-only session management for manually installed vendor CLIs."""
+"""Compatibility entry point for the Runner's managed CLI auth lifecycle.
 
+Vendor installation and updates are always operator actions. This wrapper no
+longer authenticates a second host session: it uses the same managed profile
+and subscription lock as the Runner's jobs.
+"""
 import argparse
-import fcntl
+import json
 import os
 from pathlib import Path
 import pwd
+import re
 import stat
 import subprocess
 import sys
 
-CLI_USER = "ap-runner-cli"
-CLI_HOME = Path("/var/lib/ap-runner-cli")
+RUNNER_HOME = Path("/var/lib/ap-runner")
+PROFILE_ROOT = Path("/opt/ap-runner/managed-runtime/providers")
 VENDOR_DOCS = {
     "codex": "https://developers.openai.com/codex/cli/",
     "agy": "https://antigravity.google/docs/cli/",
     "claude": "https://code.claude.com/docs/en/setup",
 }
-VENDOR_AUTH = {
-    "codex": {"login": ["login", "--device-auth"], "logout": ["logout"], "status": ["login", "status"]},
-    "agy": {"login": ["login", "--no-browser"], "logout": ["logout"], "status": ["login", "--status"]},
-    "claude": {"login": ["auth", "login"], "logout": ["auth", "logout"], "status": ["auth", "status"]},
-}
 
 
-def command(provider, action, home):
-    binary = str(home / ".local/bin" / provider)
-    if action == "version":
-        return [binary, "--version"]
-    if action in VENDOR_AUTH[provider]:
-        return [binary, *VENDOR_AUTH[provider][action]]
-    raise ValueError(f"Manage the CLI with the official vendor instructions at {VENDOR_DOCS[provider]}")
+def validate_profile(profile):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile):
+        raise ValueError("invalid managed profile name")
+    return profile
 
 
-def validate_account(account, runner, uid, gid, groups):
-    if (
-        uid == 0 or gid == 0 or uid != account.pw_uid or gid != account.pw_gid
-        or uid == runner.pw_uid or gid == runner.pw_gid or set(groups) - {gid}
-        or Path(account.pw_dir) != CLI_HOME
-    ):
-        raise ValueError("run as the separate ap-runner-cli service account without supplementary groups")
-    return CLI_HOME
+def command(provider, action, profile, state, binary):
+    if action not in ("login", "logout", "status"):
+        raise ValueError(f"Manage this CLI with the official vendor instructions at {VENDOR_DOCS[provider]}")
+    return [str(binary), "cli-auth", "--state", str(state), "--profile", validate_profile(profile),
+            "--driver", provider, "--action", action]
 
 
-def verify_private_dir(path, uid):
-    metadata = path.lstat()
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != uid or metadata.st_mode & 0o077:
-        raise ValueError("the dedicated CLI home and profile directory must be real private directories owned by ap-runner-cli")
+def validate_account(account, uid, gid, groups):
+    if uid == 0 or gid == 0 or uid != account.pw_uid or gid != account.pw_gid or set(groups) - {gid}:
+        raise ValueError("run as the dedicated ap-runner service identity without supplementary groups")
 
 
-def clean_env(home):
-    # Never forward inherited provider keys, agent config, proxy, or the operator's keyring.
-    return {
-        "HOME": str(home),
-        "USER": CLI_USER,
-        "LOGNAME": CLI_USER,
-        "PATH": "/usr/bin:/bin",
-        "TERM": "xterm-256color" if sys.stdout.isatty() else "dumb",
-        "LANG": "C.UTF-8",
-        "NPM_CONFIG_USERCONFIG": "/dev/null",
-        "NPM_CONFIG_GLOBALCONFIG": "/dev/null",
-        "DISABLE_AUTOUPDATER": "1",
-    }
+def clean_env():
+    return {"HOME": str(RUNNER_HOME), "USER": "ap-runner", "LOGNAME": "ap-runner",
+            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+            "TERM": "xterm-256color" if sys.stdout.isatty() else "dumb"}
 
 
-def agy_bus(uid):
-    runtime = Path("/run/user") / str(uid)
-    bus = runtime / "bus"
-    try:
-        verify_private_dir(runtime, uid)
-        metadata = bus.lstat()
-        if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != uid:
-            raise ValueError("incorrect D-Bus socket")
-    except (OSError, ValueError):
-        raise ValueError(
-            "AGY authentication needs an active, dedicated ap-runner-cli D-Bus session and unlocked keyring; "
-            "do not forward your personal keyring"
-        ) from None
-    return {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"}
+def trusted_file(path, *, executable=False):
+    resolved = path.resolve(strict=True)
+    info = resolved.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o6022:
+        raise ValueError("managed Runner executable or manifest is untrusted")
+    if executable and not info.st_mode & 0o111:
+        raise ValueError("managed Runner is not executable")
+    for parent in resolved.parents:
+        info = parent.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("managed Runner installation path is untrusted")
+    return resolved
 
 
-def run_command(args, home, env):
-    path = Path(args[0])
-    if path.is_relative_to(home):
-        try:
-            resolved = path.resolve(strict=True)
-            if not resolved.is_relative_to(home) or not resolved.is_file() or not os.access(resolved, os.X_OK):
-                raise ValueError("unusable local provider executable")
-        except (OSError, RuntimeError, ValueError):
-            raise ValueError("provider executable missing or outside the dedicated profile: follow the official vendor installation instructions") from None
-    elif not path.is_file():
-        raise ValueError(f"missing system prerequisite: {path.name}")
-    subprocess.run(args, cwd=home, env=env, check=True)
+def runner_executable(explicit):
+    if explicit:
+        if not explicit.is_absolute():
+            raise ValueError("use an absolute installed Runner path")
+        return trusted_file(explicit, executable=True)
+    for path in (Path("/opt/ap-runner/current/ap-runner"), Path("/usr/local/bin/ap-runner")):
+        if path.exists():
+            return trusted_file(path, executable=True)
+    raise ValueError("install the reviewed native Runner binary before managing CLI authentication")
+
+
+def staged_version(profile, provider):
+    path = PROFILE_ROOT / validate_profile(profile) / "profile.json"
+    manifest = trusted_file(path)
+    if manifest != path:
+        raise ValueError("managed CLI manifest must not be a symlink")
+    with manifest.open("rb") as source:
+        metadata = json.loads(source.read(65536))
+    if not isinstance(metadata, dict) or metadata.get("driver") != provider or not isinstance(metadata.get("version"), str):
+        raise ValueError("managed CLI manifest has no staged provider version")
+    return metadata["version"]
 
 
 def manage(args):
-    uid = os.geteuid()
-    root = validate_account(pwd.getpwnam(CLI_USER), pwd.getpwnam("ap-runner"), uid, os.getegid(), os.getgroups())
+    validate_account(pwd.getpwnam("ap-runner"), os.geteuid(), os.getegid(), os.getgroups())
+    profile = validate_profile(args.profile or args.provider)
+    if args.action == "version":
+        print(f"Staged version: {staged_version(profile, args.provider)}; run Doctor to verify executable compatibility.")
+        return
     if args.action == "login" and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("login must run in the operator's private interactive terminal")
-    os.umask(0o077)
-    verify_private_dir(root, uid)
-    home = root / args.provider
-    home.mkdir(mode=0o700, exist_ok=True)
-    verify_private_dir(home, uid)
-    for directory in (home / ".local", home / ".local/bin"):
-        directory.mkdir(mode=0o700, exist_ok=True)
-        verify_private_dir(directory, uid)
-    env = clean_env(home)
-    if args.provider == "agy" and args.action in VENDOR_AUTH["agy"]:
-        env.update(agy_bus(uid))
-
-    fd = os.open(home / ".runner-cli.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_command(command(args.provider, args.action, home), home, env)
+    binary = runner_executable(args.runner)
+    subprocess.run(command(args.provider, args.action, profile, args.state, binary),
+                   cwd=str(RUNNER_HOME), env=clean_env(), check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("provider", choices=VENDOR_AUTH)
+    parser.add_argument("provider", choices=VENDOR_DOCS)
     parser.add_argument("action", choices=["login", "logout", "status", "version"])
+    parser.add_argument("--state", default=str(RUNNER_HOME))
+    parser.add_argument("--profile")
+    parser.add_argument("--runner", type=Path)
     args = parser.parse_args()
     try:
         manage(args)
     except KeyError:
-        print("Provision the dedicated Runner accounts with the managed setup first.", file=sys.stderr)
+        print("Provision the dedicated Runner account with managed setup first.", file=sys.stderr)
         return 2
     except subprocess.CalledProcessError as exc:
-        print(f"Vendor command failed (exit {exc.returncode}); see its terminal output.", file=sys.stderr)
-        return 1
-    except BlockingIOError:
-        print("Another lifecycle command is already active for this provider.", file=sys.stderr)
-        return 1
+        return exc.returncode or 1
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     except OSError:
-        print("Lifecycle operation could not access its local profile or vendor HTTPS endpoint.", file=sys.stderr)
+        print("Cannot access the managed Runner installation or profile.", file=sys.stderr)
         return 1
     return 0
 

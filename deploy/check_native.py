@@ -48,6 +48,11 @@ def certificate(root):
     return context
 
 
+class FixtureHttpError(Exception):
+    def __init__(self, status):
+        self.status = status
+
+
 @contextmanager
 def endpoint(routes, context=None, *, address="127.0.0.1"):
     class Handler(BaseHTTPRequestHandler):
@@ -59,6 +64,9 @@ def endpoint(routes, context=None, *, address="127.0.0.1"):
                 data = json.loads(self.rfile.read(size))
                 action = routes[self.path]
                 body = json.dumps(action(data, self.headers.get("Authorization"))).encode()
+            except FixtureHttpError as error:
+                self.send_error(error.status)
+                return
             except (AssertionError, KeyError, TypeError, ValueError):
                 self.send_error(400)
                 return
@@ -116,6 +124,10 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
     offer = {"version": 1, "type": "job_offer", "request_json": raw, **correlation}
     observed = {"heartbeat": 0, "calls": 0, "receipt": None, "renewal": None}
     in_flight, finish = Event(), Event()
+    heartbeat_in_flight, release_heartbeat = Event(), Event()
+    pause_heartbeat = Event()
+    receipt_statuses, receipt_attempts = [], []
+    terminal_conflict = Event()
     polls = []
     registration, proof = "fixture-registration", "fixture-proof"
     session = {"generation": 0}
@@ -151,13 +163,16 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
         assert data["version"] == 1 and data["registration_id"] == registration
         assert data["capacity"] == 0 and data["active"] == 0 and data["providers"] == []
         observed["heartbeat"] += 1
+        if pause_heartbeat.is_set():
+            heartbeat_in_flight.set()
+            assert release_heartbeat.wait(timeout=10)
         return {"version": 1, "registration_id": registration, "poll_after_seconds": 15}
 
     def poll(data, auth):
         authorized(auth)
         polls.append(data)
         assert data == {"version": 1, "registration_id": registration}
-        claim = None if observed["receipt"] else {
+        claim = None if observed["receipt"] or terminal_conflict.is_set() else {
             "offer": offer, "lease_token": proof, "lease_expires_at": int(time()) + 90,
         }
         return {"version": 1, "claim": claim}
@@ -197,6 +212,12 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
             assert receipt["result"] == {"json_value": {"choice": "A"}}
         assert all(receipt[key] == value for key, value in correlation.items())
         assert observed["receipt"] is None
+        receipt_attempts.append(receipt)
+        if receipt_statuses:
+            status = receipt_statuses.pop(0)
+            if status == 409:
+                terminal_conflict.set()
+            raise FixtureHttpError(status)
         observed["receipt"] = receipt
         return {"version": 1, "accepted": True}
 
@@ -248,12 +269,55 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
         args = (*alias, "--profile", profile_name, "--driver", "openai-compatible",
                 "--model", "fixture-model")
         if expect_no_policy:
+            # Continuous service draining during registration heartbeat must not
+            # initiate a new poll after the signal, even if no job was claimed.
+            pause_heartbeat.set()
+            with subprocess.Popen([str(binary), "controller-json-loop", "--state", str(private), *args, "--continuous"],
+                    cwd=root, env={"SSL_CERT_FILE": str(root / "ca.pem"), "HOME": str(root)},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
+                try:
+                    assert heartbeat_in_flight.wait(timeout=10), "continuous loop did not heartbeat"
+                    worker.terminate()
+                    # Give the worker's signal select a chance to observe TERM
+                    # before completing the deliberately stalled heartbeat.
+                    from time import sleep
+                    sleep(0.15)
+                    release_heartbeat.set()
+                    stdout, stderr = worker.communicate(timeout=15)
+                    assert worker.returncode == 0, stderr
+                    assert "Acknowledged receipts: 0; drained: true." in stdout.splitlines(), stdout
+                    assert not polls, "new poll started after the drain signal"
+                finally:
+                    release_heartbeat.set()
+                    if worker.poll() is None:
+                        worker.kill()
+            pause_heartbeat.clear()
             cli("controller-json-once", *args)
             assert len(polls) == 1
             assert stat.S_IMODE(private.stat().st_mode) == 0o700
-            assert observed["heartbeat"] == 1 and observed["renewal"]
+            assert observed["heartbeat"] == 2 and observed["renewal"]
             assert observed["receipt"] and observed["calls"] == 0
-            print("Pass: TLS enrollment, heartbeat, lease renewal, and a correlated managed-policy refusal with zero provider calls.")
+            # New independent offer. First exact receipt delivery is transiently
+            # unavailable, then the controller declares a terminal conflict.
+            correlation["job_key"] = "job-rejected"
+            offer["job_key"] = correlation["job_key"]
+            observed["receipt"] = observed["renewal"] = None
+            receipt_attempts.clear()
+            receipt_statuses[:] = [503, 409]
+            rejected = subprocess.run([str(binary), "controller-json-once", "--state", str(private), *args],
+                cwd=root, env={"SSL_CERT_FILE": str(root / "ca.pem"), "HOME": str(root)},
+                capture_output=True, text=True, timeout=25)
+            assert rejected.returncode != 0
+            assert (private / "probe-outbox-fixture-alias.json").is_file()
+            cli("controller-json-once", *args)
+            assert len(receipt_attempts) == 2 and receipt_attempts[0] == receipt_attempts[1]
+            assert not (private / "probe-outbox-fixture-alias.json").exists()
+            dispositions = list(private.glob("probe-rejected-fixture-alias-*.json"))
+            assert len(dispositions) == 1
+            assert json.loads(dispositions[0].read_text()) == {"receipt_id":receipt_attempts[0]["receipt_id"], "http_status":409, "accepted":False}
+            cli("controller-json-once", *args)
+            assert len(polls) == 3 and observed["calls"] == 0
+            print("Pass: TLS enrollment, heartbeat, lease renewal, managed-policy refusal, drain before claim, exact receipt retry and terminal conflict recovery; zero provider calls.")
             return
         with subprocess.Popen(
             [str(binary), "controller-json-loop", "--state", str(private), *args],

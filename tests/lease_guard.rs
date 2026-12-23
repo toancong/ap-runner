@@ -144,3 +144,35 @@ async fn shutdown_already_pending_does_not_admit_a_job() {
         (0, true, 0)
     );
 }
+
+#[tokio::test]
+async fn attempt_deadline_cancels_work_even_during_a_stalled_lease_renewal() {
+    use ap_runner::controller_guard::attempt;
+    use std::{rc::Rc, cell::Cell};
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag { fn drop(&mut self) { self.0.set(true); } }
+    let dropped = Rc::new(Cell::new(false));
+    let flag = DropFlag(dropped.clone());
+    let work = async move { let _flag = flag; std::future::pending::<()>().await };
+    let result = attempt(Duration::from_millis(30), supervise(
+        work, 1, Duration::from_secs(10), Duration::from_millis(5),
+        |_| std::future::pending::<LeaseUpdate>()
+    )).await;
+    assert_eq!(result, GuardState::Uncertain);
+    assert!(dropped.get());
+}
+
+#[tokio::test]
+async fn continuous_service_survives_empty_polls_then_drains() {
+    use ap_runner::controller_guard::bounded_work_loop;
+    let calls = Cell::new(0u32);
+    let result = bounded_work_loop(async { sleep(Duration::from_millis(35)).await },
+        0, 0, Duration::from_millis(1), || {
+            let call = calls.get() + 1;
+            calls.set(call);
+            async move { Ok::<_, ()>(call == 3) }
+        }).await.unwrap();
+    assert!(calls.get() > 3);
+    assert_eq!(result.completed, 1);
+    assert!(result.drained);
+}

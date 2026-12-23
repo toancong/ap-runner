@@ -11,11 +11,13 @@ import os
 import platform
 import pwd
 import re
+import shutil
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 from urllib import request
@@ -25,10 +27,10 @@ RUNTIME = Path('/opt/ap-runner/managed-runtime')
 NSJAIL = Path('/usr/bin/nsjail')
 OFFLINE = b'{"mode":"offline"}\n'
 PUBLIC_INTERNET = b'{"mode":"public_internet"}\n'
-USERS = ('ap-runner', 'ap-runner-cli')
+USERS = ('ap-runner',)
 RUNTIME_PACKAGES = ('ca-certificates', 'curl', 'git', 'nodejs', 'npm', 'python3', 'python3-venv',
-                    'bubblewrap', 'socat')
-PREREQUISITES = ('ca-certificates', 'curl', 'debootstrap', 'iproute2', 'nftables', 'slirp4netns', 'util-linux')
+                    'bubblewrap', 'socat', 'ripgrep', 'dbus', 'gnome-keyring')
+PREREQUISITES = ('ca-certificates', 'curl', 'debootstrap', 'iproute2', 'nftables', 'slirp4netns', 'util-linux', 'dbus', 'gnome-keyring')
 BUILD_USER = 'ap-runner-build'
 BUILD_PACKAGES = ('bison', 'flex', 'g++', 'libnl-route-3-dev', 'libprotobuf-dev',
                   'make', 'pkg-config', 'protobuf-compiler', 'tar')
@@ -396,72 +398,226 @@ def ensure_nsjail(distribution, candidate, digest, build):
         raise ValueError('installed NsJail does not match the expected digest')
 
 
-def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False):
-    """Stage one local executable as data. Root never executes a vendor command."""
-    if driver not in ('codex', 'agy', 'claude') or not binary or not version or not re.fullmatch(
-            r'[A-Za-z0-9. ()_+-]{1,128}', version):
-        raise ValueError('supply --cli, --binary and the exact --cli-version')
+def resolve_cli(driver, binary=None):
+    """Resolve an operator-installed native executable or official npm launcher.
+
+    Never execute a launcher, package script or vendor code as root, invoke npm,
+    scan a home directory or copy an installation's data/credentials.
+    """
+    if driver not in ('codex', 'agy', 'claude'):
+        raise ValueError('unknown CLI driver')
+    if binary is None:
+        discovered = shutil.which(driver, path='/usr/local/bin:/usr/bin:/bin')
+        if not discovered:
+            raise ValueError('CLI not discovered in system PATH; install using official vendor instructions and pass --binary')
+        binary = Path(discovered)
     if not binary.is_absolute():
         raise ValueError('use the absolute vendor executable path')
-    with os.fdopen(os.open(binary.resolve(strict=True), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+    resolved = binary.resolve(strict=True)
+    if is_native(resolved):
+        return resolved
+    # Official npm launchers are symlinks into these specific packages. Resolve
+    # the native platform package used by the launcher instead of copying or
+    # executing JavaScript. Older Codex wrappers ship vendor/ in the same tree.
+    names = {'codex': '@openai/codex', 'claude': '@anthropic-ai/claude-code'}
+    if driver in names:
+        arch = {'x86_64': 'x64', 'aarch64': 'arm64'}.get(platform.machine())
+        triple = {'x64': 'x86_64-unknown-linux-musl', 'arm64': 'aarch64-unknown-linux-musl'}.get(arch)
+        if arch:
+            for package in resolved.parents:
+                if package.name != names[driver].split('/')[1] or package.parent.name != names[driver].split('/')[0]:
+                    continue
+                metadata = package / 'package.json'
+                try:
+                    with os.fdopen(os.open(metadata, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as file:
+                        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                            break
+                        info = json.loads(file.read(65536))
+                except (OSError, ValueError):
+                    break
+                if not isinstance(info, dict) or info.get('name') != names[driver]:
+                    break
+                vendor = package.parent / f'{package.name}-linux-{arch}'
+                nested = package / 'node_modules' / names[driver].split('/')[0] / f'{package.name}-linux-{arch}'
+                if driver == 'codex':
+                    candidates = [root / 'vendor' / triple / subdir / 'codex'
+                                  for root in (nested, vendor, package) for subdir in ('bin', 'codex')]
+                else:
+                    candidates = [root / subdir / 'claude' for root in (nested, vendor, package)
+                                  for subdir in ('', 'bin')]
+                for candidate in candidates:
+                    if candidate.exists() and is_native(candidate.resolve(strict=True)):
+                        return candidate.resolve(strict=True)
+                break
+    raise ValueError('use an official native Linux ELF or an installed official npm launcher with its native platform executable')
+
+
+def is_native(path):
+    # Open once and validate before reading. Never open FIFO/device as root.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        info = os.fstat(src.fileno())
+        return (stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o111)
+                and not info.st_mode & 0o6002 and src.read(4) == b'\x7fELF')
+
+
+def update_managed_file(path, data, mode):
+    """Administrator-approved same-profile revalidation; no in-place writes."""
+    trusted_file(path, executable=bool(mode & 0o111))
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        candidate = Path(tmp.name)
+        try:
+            os.fchmod(tmp.fileno(), mode)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(candidate, path)
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+@contextmanager
+def idle_subscription(user):
+    """Prevent concurrent service-state account work during explicit revalidation.
+
+    Operators using other --state directories must drain those workers first.
+    """
+    lock = Path(user.pw_dir) / 'cli-subscription.lock'
+    fd = os.open(lock, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'rb+') as guard:
+        info = os.fstat(guard.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, user.pw_uid) or info.st_mode & 0o077:
+            raise ValueError('invalid subscription lifecycle lock')
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.fchown(guard.fileno(), user.pw_uid, user.pw_gid)
+        yield
+
+
+def tool_domain(value):
+    if len(value) > 253 or not re.fullmatch(
+            r'(?:\*\.)?(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', value):
+        raise argparse.ArgumentTypeError('use an explicit DNS host or subdomain pattern (*.example.com), not a global wildcard')
+    return value.lower()
+
+
+def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False, revalidate=False, tool_domains=()):
+    """Stage only an operator-installed executable; preserve account and policies."""
+    if driver not in ('codex', 'agy', 'claude') or not version or not re.fullmatch(
+            r'[A-Za-z0-9. ()_+-]{1,128}', version):
+        raise ValueError('supply --cli and the exact locally observed --cli-version')
+    binary = resolve_cli(driver, binary)
+    with os.fdopen(os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
         info = os.fstat(src.fileno())
         if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or info.st_mode & 0o6002:
             raise ValueError('expected a regular vendor executable without set-id or world write')
         data = src.read(512 * 1024 * 1024 + 1)
     if not data.startswith(b'\x7fELF') or len(data) > 512 * 1024 * 1024:
-        raise ValueError('select the standalone Linux ELF from the official vendor installation')
+        raise ValueError('select a bounded native executable from the official vendor installation')
     stage = RUNTIME / 'providers' / profile
     trusted_dir(stage, create=True)
     image = RUNTIME / 'rootfs'
     executable = f'/usr/local/bin/{driver}'
     trusted_dir(image / 'usr/local/bin', create=True)
     install_new(image / executable[1:], b'', 0o644)
-    install_new(stage / driver, data, 0o755)
-    with (stage / driver).open('rb') as staged:
-        digest = hashlib.file_digest(staged, 'sha256').digest()
-    if digest != hashlib.sha256(data).digest():
-        raise ValueError('CLI binary changed; select a fresh --profile and revalidate')
+    manifest = stage / 'profile.json'
+    previous = None
+    if os.path.lexists(manifest):
+        trusted_file(manifest)
+        previous = json.loads(manifest.read_text())
+        if not isinstance(previous, dict) or previous.get('driver') != driver or previous.get('executable') != executable or previous.get('home') not in ('/runner-home', '/home/provider'):
+            raise ValueError('profile is already configured for a different CLI or custom layout')
+    # Previously configured gateway layouts keep their ephemeral home. New
+    # direct profiles have an independent managed account, never a host home.
+    home = previous['home'] if previous else '/home/provider'
+    fields = dict(previous or {}, driver=driver, executable=executable, home=home, version=version)
+    if tool_domains:
+        domains = list(dict.fromkeys(map(tool_domain, tool_domains)))
+        if previous and domains != previous.get('tool_domains', []):
+            raise ValueError('existing operator tool domains preserved; review and edit the local profile explicitly')
+        fields['tool_domains'] = domains
+    spec = json.dumps(fields).encode()
+    staged = stage / driver
+    binary_changed = False
+    if os.path.lexists(staged):
+        trusted_file(staged, executable=True)
+        with staged.open('rb') as source:
+            binary_changed = hashlib.file_digest(source, 'sha256').digest() != hashlib.sha256(data).digest()
+    version_changed = previous is not None and previous.get('version') != version
+    if (binary_changed or version_changed) and not revalidate:
+        raise ValueError('CLI binary changed or version changed; drain jobs, use --revalidate on this profile and run Doctor')
     install_new(stage / 'dns', b'nameserver 1.1.1.1\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n', 0o644)
     trusted_file(image / 'etc/resolv.conf')
-    mounts = f'mount {{ src: "{stage / driver}" dst: "{executable}" is_bind: true rw: false nosuid: true nodev: true }}\n'
+    mounts = f'mount {{ src: "{staged}" dst: "{executable}" is_bind: true rw: false nosuid: true nodev: true }}\n'
     mounts += f'mount {{ src: "{stage / "dns"}" dst: "/etc/resolv.conf" is_bind: true rw: false nosuid: true nodev: true }}\n'
-    home = '/runner-home'
-    if driver == 'codex':
-        home = '/home/provider'
-        trusted_dir(image / 'home/provider/.codex', create=True)
+    if home == '/home/provider':
+        destination = '/home/provider/.codex' if driver == 'codex' else '/home/provider'
+        trusted_dir(image / destination[1:], create=True)
         account_dir = stage / 'account'
         if not os.path.lexists(account_dir):
             with tempfile.TemporaryDirectory(dir=stage) as tmp:
                 new = Path(tmp) / 'account'
                 new.mkdir(mode=0o700)
                 (new / 'runner-isolation-sentinel').write_bytes(b'boundary')
+                if driver == 'agy':
+                    bus_dir = new / '.runner-keyring'
+                    bus_dir.mkdir(mode=0o700)
+                    os.chown(bus_dir, user.pw_uid, user.pw_gid)
                 os.chown(new, user.pw_uid, user.pw_gid)
                 new.rename(account_dir)
         info = account_dir.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != user.pw_uid or stat.S_IMODE(info.st_mode) != 0o700:
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != user.pw_uid or info.st_gid != user.pw_gid or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError('unsafe provider account directory')
-        mounts += f'mount {{ src: "{account_dir}" dst: "/home/provider/.codex" is_bind: true rw: true nosuid: true nodev: true }}\n'
+        if driver == 'agy':
+            # Existing service-owned account is writable by a running CLI; use
+            # directory FDs and never follow a user-controlled symlink as root.
+            fd = os.open(account_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                created = False
+                try:
+                    os.mkdir('.runner-keyring', mode=0o700, dir_fd=fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                child = os.open('.runner-keyring', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if created:
+                        os.fchown(child, user.pw_uid, user.pw_gid)
+                    metadata = os.fstat(child)
+                    if metadata.st_uid != user.pw_uid or metadata.st_gid != user.pw_gid or stat.S_IMODE(metadata.st_mode) != 0o700:
+                        raise ValueError('AGY keyring socket directory must be private and service-owned')
+                finally:
+                    os.close(child)
+            finally:
+                os.close(fd)
+        mounts += f'mount {{ src: "{account_dir}" dst: "{destination}" is_bind: true rw: true nosuid: true nodev: true }}\n'
     # Bubblewrap must write the UID map of its own child. Mount a fresh
     # procfs after the image, scoped to the jail PID namespace.
     policy = jail_policy(user.pw_uid, user.pw_gid).replace(b'mount_proc: true', b'mount_proc: false')
     policy += b'mount { dst: "/proc" fstype: "proc" rw: true nosuid: true nodev: true }\n'
     policy += mounts.encode()
     jail, network = paths(profile)
-    manifest = stage / 'profile.json'
-    spec = json.dumps(dict(driver=driver, executable=executable, home=home, version=version)).encode()
-    for path, content in [(jail, policy), (manifest, spec)]:
-        if os.path.lexists(path):
-            trusted_file(path)
-            if path.read_bytes() != content:
-                raise ValueError('profile already configured differently; select a fresh --profile')
+    if os.path.lexists(jail):
+        trusted_file(jail)
+        if jail.read_bytes() != policy:
+            raise ValueError('existing operator jail policy preserved; review the profile manually before integration')
+    # Updating the executable and version is atomic per file. A crash between
+    # the two leaves a version mismatch, rejected by Doctor and job preflight.
+    if binary_changed:
+        update_managed_file(staged, data, 0o755)
+    else:
+        install_new(staged, data, 0o755)
     install_new(jail, policy, 0o644)
     install_new(network, PUBLIC_INTERNET if allow_internet else OFFLINE, 0o644)
     if allow_internet and network.read_bytes() != PUBLIC_INTERNET:
         print(f'Existing network policy preserved: {network}. Review it before enabling public web access.')
-    install_new(manifest, spec, 0o644)
+    if version_changed:
+        update_managed_file(manifest, spec, 0o644)
+    else:
+        install_new(manifest, spec, 0o644)
+    if binary_changed or version_changed:
+        print(f'CLI profile {profile} revalidated locally; run Doctor before accepting jobs.')
 
 
-def apply(profile, source, digest, build=True, packages=(), cli=None, allow_internet=False):
+def apply(profile, source, digest, build=True, packages=(), cli=None, allow_internet=False, revalidate=False, tool_domains=()):
     if os.geteuid() != 0:
         raise ValueError('apply must run as root; use plan or check without root')
     distribution = distro(Path('/etc/os-release').read_text(), platform.machine())
@@ -481,13 +637,27 @@ def apply(profile, source, digest, build=True, packages=(), cli=None, allow_inte
         for directory in (RUNTIME, jail.parent, network.parent):
             trusted_dir(directory, create=True)
         ensure_nsjail(distribution, candidate, digest, build)
-        user, _ = (account(name, create=True) for name in USERS)
+        user = account('ap-runner', create=True)
         rootfs(distribution, create=True, packages=packages)
         if cli:
-            integrate_cli(profile, *cli, user, allow_internet=allow_internet)
+            if revalidate:
+                with idle_subscription(user):
+                    integrate_cli(profile, *cli, user, allow_internet=allow_internet, revalidate=True, tool_domains=tool_domains)
+            else:
+                integrate_cli(profile, *cli, user, allow_internet=allow_internet, tool_domains=tool_domains)
         else:
-            install_new(network, OFFLINE, 0o644)
-            install_new(jail, jail_policy(user.pw_uid, user.pw_gid), 0o644)
+            policy = jail_policy(user.pw_uid, user.pw_gid)
+            if allow_internet:
+                # Same public DNS as native CLI profiles; never copy host resolver state.
+                stage = RUNTIME / 'providers' / profile
+                trusted_dir(stage, create=True)
+                dns = stage / 'dns'
+                install_new(dns, b'nameserver 1.1.1.1\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n', 0o644)
+                policy += f'mount {{ src: "{dns}" dst: "/etc/resolv.conf" is_bind: true rw: false nosuid: true nodev: true }}\n'.encode()
+            install_new(jail, policy, 0o644)
+            install_new(network, PUBLIC_INTERNET if allow_internet else OFFLINE, 0o644)
+            if allow_internet and (network.read_bytes() != PUBLIC_INTERNET or jail.read_bytes() != policy):
+                raise ValueError('existing operator API policy preserved; review network and DNS mounts before enabling Internet')
     return inspect(profile)
 
 
@@ -497,8 +667,10 @@ def main(argv=None):
     parser.add_argument('--cli', choices=('codex', 'agy', 'claude'))
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--cli-version')
+    parser.add_argument('--revalidate', action='store_true', help='after draining jobs, update an existing staged CLI without changing its account or policy')
+    parser.add_argument('--tool-domain', action='append', type=tool_domain, default=[], help='explicit native tool HTTPS host or subdomain pattern (repeatable; outer network policy still applies)')
     parser.add_argument('--allow-internet', action='store_true',
-                        help='opt in to public web access when creating a CLI profile; does not change an existing policy')
+                        help='opt in to public web access when creating a named profile; does not change an existing policy')
     parser.add_argument('--profile', help='defaults to the driver for CLI integration, otherwise default')
     parser.add_argument('--nsjail-binary', type=Path)
     parser.add_argument('--nsjail-sha256')
@@ -509,10 +681,12 @@ def main(argv=None):
     try:
         cli = (args.cli, args.binary, args.cli_version)
         profile = args.profile if args.profile is not None else args.cli or 'default'
-        if any(cli) and (not all(cli) or args.action != 'apply' or profile == 'default'):
-            raise ValueError('CLI integration requires apply --cli DRIVER --binary PATH --cli-version VERSION and a non-default profile')
-        if args.allow_internet and not args.cli:
-            raise ValueError('--allow-internet only applies to CLI integration')
+        if any(cli) and (not args.cli or not args.cli_version or args.action != 'apply' or profile == 'default'):
+            raise ValueError('CLI integration requires apply --cli DRIVER --cli-version VERSION and a non-default profile; --binary PATH if not in system PATH')
+        if (args.revalidate or args.tool_domain) and not args.cli:
+            raise ValueError('--revalidate and --tool-domain apply only to CLI integration')
+        if args.allow_internet and (args.action != 'apply' or profile == 'default'):
+            raise ValueError('--allow-internet requires apply with a named non-default profile')
         if args.build_nsjail and (args.nsjail_binary is not None or args.nsjail_sha256 is not None):
             raise ValueError('choose --build-nsjail or the pinned binary options, not both')
         if args.build_nsjail and args.action != 'apply':
@@ -531,7 +705,9 @@ def main(argv=None):
         if args.action == 'check':
             return inspect(profile)
         return apply(profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
-                     **({"cli": cli, "allow_internet": args.allow_internet} if args.cli else {}))
+                     **({"cli": cli, "allow_internet": args.allow_internet} if args.cli else {"allow_internet": True} if args.allow_internet else {}),
+                     **({"revalidate": True} if args.revalidate else {}),
+                     **({"tool_domains": args.tool_domain} if args.tool_domain else {}))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'managed setup: {error}', file=sys.stderr)
         return 1

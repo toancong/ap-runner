@@ -12,6 +12,38 @@ use std::{
 };
 use tokio::process::Command;
 
+// Stop the entire owned process group if the timeout/lease guard drops the
+// future. NsJail provides isolation; this guard manages the owned launcher.
+pub(crate) struct Process {
+    pub(crate) child: tokio::process::Child,
+    group: i32,
+}
+impl Process {
+    pub(crate) fn start(command: &mut Command) -> Result<Self> {
+        let child = command.spawn()?;
+        let group = i32::try_from(child.id().context("missing CLI pid")?)?;
+        Ok(Self { child, group })
+    }
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.group > 1 {
+            // SAFETY: negative PID addresses the newly-created child process group.
+            unsafe {
+                libc::kill(-self.group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+
 const JAIL: &str = "/usr/bin/nsjail";
 const PROFILES: &str = "/etc/ap-runner/cli-agents";
 
@@ -159,10 +191,11 @@ impl ManagedJail {
         ensure!(
             matches!(
                 dest,
-                "/workspace" | "/runner-bin" | "/runner-input" | "/runner-output"
+                "/workspace" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output"
             ),
             "unexpected jail binding"
         );
+        ensure!(dest != "/workspace/.agents" || read_only, "native configuration boundary must be read-only");
         let source = source.canonicalize()?;
         let source = source.to_str().context("unsupported mount path encoding")?;
         ensure!(
@@ -214,8 +247,18 @@ impl ManagedJail {
                     | "DISABLE_AUTOUPDATER"
                     | "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
                     | "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+                    | "CLAUDE_CODE_DISABLE_FILE_MENTIONS"
+                    | "DBUS_SESSION_BUS_ADDRESS"
             ),
             "environment is not an approved non-secret setting"
+        );
+        ensure!(
+            match name {
+                "ANTHROPIC_API_KEY" => value == "ap-runner-gateway",
+                "DBUS_SESSION_BUS_ADDRESS" => value == "unix:path=/home/provider/.runner-keyring/bus",
+                "CLAUDE_CODE_DISABLE_FILE_MENTIONS" => value == "1",
+                _ => true,
+            }, "unapproved managed environment value"
         );
         ensure!(
             value.len() <= 4096 && !value.chars().any(char::is_control),
@@ -256,6 +299,21 @@ impl ManagedJail {
         }
         for (option, value) in &self.options {
             child.arg(option).arg(value);
+        }
+        // The native service also owns the whole cgroup. A parent-death signal
+        // covers the direct launcher on abrupt exit; NsJail owns its PID namespace.
+        // SAFETY: the pre-exec hook uses only Linux async-signal-safe syscalls.
+        let parent = unsafe { libc::getpid() };
+        unsafe {
+            child.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
         }
         child
             .arg("--exec_file")
@@ -403,6 +461,9 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
         jail.bind_ro(root.path(), "/runner-input").unwrap();
         assert!(jail.bind_rw(root.path(), "/etc").is_err());
         assert!(jail.set_env("OPENAI_API_KEY", "fixture-key").is_err());
+        assert!(jail.set_env("ANTHROPIC_API_KEY", "fixture-key").is_err());
+        assert!(jail.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus").is_err());
+        assert!(jail.set_env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "0").is_err());
         jail.set_env("RUNNER_PROVIDER_STDIN", "1").unwrap();
         let command = jail.command(Path::new("/runner-bin"));
         assert_eq!(command.as_std().get_program(), JAIL);
@@ -419,3 +480,7 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/runtime/managed_lifecycle.rs"]
+mod lifecycle_runtime;
