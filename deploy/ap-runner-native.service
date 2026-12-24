@@ -1,5 +1,5 @@
 [Unit]
-Description=Runner native bounded API staging probe
+Description=Runner managed native execution
 Wants=network-online.target
 After=network-online.target
 
@@ -12,15 +12,20 @@ StateDirectoryMode=0700
 UMask=0077
 EnvironmentFile=/etc/ap-runner/native.env
 ExecStartPre=/opt/ap-runner/current/ap-runner controller-heartbeat --state /var/lib/ap-runner --alias ${RUNNER_ALIAS}
-ExecStart=/opt/ap-runner/current/ap-runner controller-json-loop --state /var/lib/ap-runner --alias ${RUNNER_ALIAS} --profile ${RUNNER_PROFILE} --driver ${RUNNER_DRIVER} --model ${RUNNER_MODEL} --max-jobs 64 --idle-polls 20 --interval-seconds 15
-Restart=no
+ExecStart=/opt/ap-runner/current/ap-runner controller-json-loop --state /var/lib/ap-runner --alias ${RUNNER_ALIAS} --profile ${RUNNER_PROFILE} --driver ${RUNNER_DRIVER} --model ${RUNNER_MODEL} --continuous --interval-seconds 15
+Restart=on-failure
+RestartSec=15s
 RemainAfterExit=yes
 TimeoutStartSec=55s
-TimeoutStopSec=180s
+TimeoutStopSec=3720s
+KillMode=mixed
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-PrivateTmp=yes
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=1G,mode=1777
+TasksMax=512
+MemoryMax=6G
 ProtectSystem=strict
+ReadWritePaths=-/opt/ap-runner/managed-runtime/providers
 ProtectHome=yes
 StandardOutput=journal
 StandardError=journal

@@ -119,7 +119,7 @@ controller-json-loop and append --max-jobs 2 --idle-polls 2
 SIGTERM/SIGINT stops further claims and permits bounded settlement of
 current work. If the engine forces termination, reconcile the pending
 attempt after restart; do not replay an uncertain call as new work.
-The Compose service allows up to 180 seconds to drain.
+The Compose service allows up to 3720 seconds to drain (one-hour job deadline plus settlement margin). An operator may lower the job and drain limits together.
 
 An image rollback replaces code, not state or credential identity. Stop
 and drain before replacing it. If a pending outbox or state format cannot

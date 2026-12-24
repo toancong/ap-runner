@@ -381,7 +381,7 @@ impl Client {
         alias: &str,
         policy: &crate::controller_probe::ProbePolicy<'_>,
     ) -> Result<bool> {
-        self.run_bounded_api_job(store, alias, policy, false).await
+        self.run_bounded_api_job(store, alias, std::slice::from_ref(policy), false, 15, None).await
     }
 
     /// Execute one bounded API JSON job. The controller owns business/schema acceptance.
@@ -391,17 +391,33 @@ impl Client {
         alias: &str,
         policy: &crate::controller_probe::ProbePolicy<'_>,
     ) -> Result<bool> {
-        self.run_bounded_api_job(store, alias, policy, true).await
+        self.run_json_job_with_limit(store, alias, policy, crate::execution::MAX_JOB_SECONDS).await
+    }
+
+    pub(crate) async fn run_json_job_with_limit(&self, store: &Store, alias: &str,
+        policy: &crate::controller_probe::ProbePolicy<'_>, max_seconds: u64) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, std::slice::from_ref(policy), true, max_seconds, None).await
+    }
+
+    /// The service loop may stop admission during heartbeat or refresh while
+    /// retaining any claim already received for durable settlement.
+    pub(crate) async fn run_json_job_until_drain(
+        &self, store: &Store, alias: &str, policies: &[crate::controller_probe::ProbePolicy<'_>], max_seconds: u64,
+        draining: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        self.run_bounded_api_job(store, alias, policies, true, max_seconds, Some(draining)).await
     }
 
     async fn run_bounded_api_job(
         &self,
         store: &Store,
         alias: &str,
-        policy: &crate::controller_probe::ProbePolicy<'_>,
+        policies: &[crate::controller_probe::ProbePolicy<'_>],
         json_output: bool,
+        max_seconds: u64,
+        draining: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool> {
-        use crate::controller_guard::{GuardState, LeaseUpdate, supervise};
+        use crate::controller_guard::{GuardState, LeaseUpdate, attempt, supervise};
         use crate::controller_jobs::{ControllerScope, JobLedger};
         use crate::controller_probe::{
             ProbeOutbox, RestartState, error_receipt, execute_once, from_execution,
@@ -410,6 +426,7 @@ impl Client {
         use crate::controller_transport::{
             POLL_PATH, PollRequest, PollResponse, RECEIPT_PATH, ReceiptAck, ReceiptRequest,
         };
+        ensure!((1..=crate::execution::MAX_JOB_SECONDS).contains(&max_seconds), "invalid operator deadline");
         Store::key(alias)?;
         let _single = store.state.lock(&format!("probe-run-{alias}"))?;
         let session = self.refresh(store, alias).await?;
@@ -427,6 +444,11 @@ impl Client {
         let claim = if let Some(pending) = outbox.load(alias, &session.registration_id)? {
             pending
         } else {
+            // Do not start a fresh poll once a drain signal was observed.
+            // A poll already issued must finish so its claim can be settled.
+            if draining.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(false);
+            }
             let poll = PollRequest::new(&session.registration_id)?;
             let reply = self
                 .post_bytes(
@@ -454,6 +476,8 @@ impl Client {
         let scope = ControllerScope::new(alias, &session.registration_id)?;
         let ledger = JobLedger::open(store.state.root())?;
         let record = ledger.accept_offer(&scope, &claim.offer)?;
+        let registration = session.registration_id.clone();
+        let session = tokio::sync::Mutex::new(session);
         let durable = if record.receipt().is_some() {
             record
         } else {
@@ -474,6 +498,9 @@ impl Client {
                     "outcome_uncertain",
                     "unknown",
                 )
+            } else if claim.lease_expires_at <= SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() {
+                // No durable start: do not repeatedly renew an already expired claim.
+                error_receipt(&claim.offer, "failed", "lease_expired_before_execution", "transport", "never")
             } else {
                 let original_remaining = claim
                     .lease_expires_at
@@ -481,11 +508,10 @@ impl Client {
                 let active_lease = if json_output {
                     let renewal = tokio::time::timeout(
                         Duration::from_secs(original_remaining),
-                        self.renew_execution_lease(
-                            &base,
+                        self.renew_active_lease(
+                            store, alias, &base,
                             &session,
-                            &claim.offer,
-                            &claim.lease_token,
+                            &claim,
                             0,
                         ),
                     )
@@ -507,13 +533,16 @@ impl Client {
                 } else {
                     None
                 };
-                let prepared = if let Some((_, remaining)) = active_lease {
-                    policy.prepare_json(&claim.offer, remaining.as_secs())
-                } else {
-                    policy.prepare(&claim.offer, original_remaining)
-                };
+                let prepared = crate::controller_probe::select_policy(policies, &request)
+                    .context("no operator-approved profile, driver and model")
+                    .and_then(|policy| {
+                        let job = if let Some((_, remaining)) = active_lease {
+                            policy.prepare_renewable_json(&claim.offer, remaining.as_secs(), max_seconds)
+                        } else { policy.prepare(&claim.offer, original_remaining) }?;
+                        Ok((job, policy))
+                    });
                 match prepared {
-                    Ok(job) => match reserve_probe(store.state.root(), record.id())? {
+                    Ok((job, policy)) => match reserve_probe(store.state.root(), record.id())? {
                         RestartState::Uncertain => error_receipt(
                             &claim.offer,
                             "unknown",
@@ -534,43 +563,24 @@ impl Client {
                                     execute_once(store.state.root(), &job, policy.driver).await
                                 }
                             };
-                            let execution = if let Some((revision, remaining)) = active_lease {
-                                match supervise(
-                                    work,
-                                    revision,
-                                    remaining,
-                                    Duration::from_secs(10),
-                                    |last| {
-                                        self.renew_execution_lease(
-                                            &base,
-                                            &session,
-                                            &claim.offer,
-                                            &claim.lease_token,
-                                            last,
-                                        )
-                                    },
-                                )
-                                .await
-                                {
-                                    GuardState::Finished(result) => result,
-                                    GuardState::Uncertain => {
-                                        Err(anyhow::anyhow!("lease or provider outcome uncertain"))
-                                    }
-                                    GuardState::Stopped => {
-                                        let fenced = error_receipt(
-                                            &claim.offer,
-                                            "unknown",
-                                            "controller_fenced",
-                                            "outcome_uncertain",
-                                            "unknown",
-                                        );
-                                        ledger.commit_receipt(&scope, &fenced)?;
-                                        outbox.clear(alias)?;
-                                        anyhow::bail!("controller fenced the running claim");
-                                    }
+                            let supervised = attempt(Duration::from_secs(job.timeout), async {
+                                if let Some((revision, remaining)) = active_lease {
+                                    supervise(work, revision, remaining, Duration::from_secs(10), |last| {
+                                        self.renew_active_lease(store, alias, &base, &session, &claim, last)
+                                    }).await
+                                } else {
+                                    GuardState::Finished(work.await)
                                 }
-                            } else {
-                                work.await
+                            }).await;
+                            let execution = match supervised {
+                                GuardState::Finished(result) => result,
+                                GuardState::Uncertain => Err(anyhow::anyhow!("lease or provider outcome uncertain")),
+                                GuardState::Stopped => {
+                                    let fenced = error_receipt(&claim.offer, "unknown", "controller_fenced", "outcome_uncertain", "unknown");
+                                    ledger.commit_receipt(&scope, &fenced)?;
+                                    outbox.clear(alias)?;
+                                    anyhow::bail!("controller fenced the running claim");
+                                }
                             };
                             match execution {
                                 Ok(response) if response["agent_error"] == "managed_agent_unavailable" =>
@@ -614,28 +624,62 @@ impl Client {
             .receipt()
             .context("missing durable probe receipt")?
             .clone();
-        let body = ReceiptRequest::new(&session.registration_id, &claim.lease_token, receipt)?;
-        let ack = self
-            .post_bytes(
-                base.join(RECEIPT_PATH)?,
-                &body,
-                Some(&session.access_token),
-                4096,
-            )
-            .await?;
+        let receipt_id = receipt["receipt_id"].as_str().context("missing receipt ID")?.to_owned();
+        let mut session = session.into_inner();
+        self.refresh_if_due(store, alias, &base, &mut session).await?;
+        let body = ReceiptRequest::new(&registration, &claim.lease_token, receipt)?;
+        let ack = match self.post_bytes(base.join(RECEIPT_PATH)?, &body, Some(&session.access_token), 4096).await {
+            Ok(ack) => ack,
+            Err(error) => {
+                if let Some(ControllerError::Rejected(status @ (409 | 410))) = error.downcast_ref::<ControllerError>() {
+                    // Exact replay of an uncommitted expired or conflicting
+                    // receipt is non-retryable. Retain local receipt evidence;
+                    // never report it as accepted or execute its job again.
+                    outbox.reject(alias, durable.id(), &receipt_id, *status)?;
+                    eprintln!("Controller rejected receipt (HTTP {status}); local delivery disposition retained for reconciliation.");
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+        };
         ReceiptAck::decode(&ack)?;
         outbox.clear(alias)?;
         Ok(true)
     }
 
-    async fn renew_execution_lease(
-        &self,
-        base: &Url,
-        session: &Session,
-        offer: &serde_json::Value,
-        proof: &str,
-        previous: u64,
-    ) -> crate::controller_guard::LeaseUpdate {
+    /// Rotate before expiry without changing the registration or lease identity.
+    async fn refresh_if_due(&self, store: &Store, alias: &str, base: &Url, session: &mut Session) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        if session.access_expires_at <= now.saturating_add(30) {
+            // Do not use an alias that was removed/re-enrolled at another
+            // controller or with a different registration during this claim.
+            let check = |generation: Option<u64>| -> Result<()> {
+                let (_lock, path) = store.locked(alias)?;
+                let binding: Binding = State::read(&path)?;
+                ensure!(controller_url(&binding.controller_url)? == *base
+                    && binding.registration_id == session.registration_id
+                    && generation.is_none_or(|g| binding.credential_generation == g),
+                    "controller binding changed during execution");
+                Ok(())
+            };
+            check(None)?;
+            let next = self.refresh(store, alias).await?;
+            ensure!(next.registration_id == session.registration_id, "registration changed during execution");
+            check(Some(next.credential_generation))?;
+            *session = next;
+        }
+        Ok(())
+    }
+
+    async fn renew_active_lease(&self, store: &Store, alias: &str, base: &Url,
+        session: &tokio::sync::Mutex<Session>, claim: &crate::controller_probe::PendingProbe, previous: u64)
+        -> crate::controller_guard::LeaseUpdate {
+        let mut session = session.lock().await;
+        if self.refresh_if_due(store, alias, base, &mut session).await.is_err() {
+            return crate::controller_guard::LeaseUpdate::Unavailable;
+        }
+        let offer = &claim.offer;
+        let proof = &claim.lease_token;
         use crate::controller_guard::LeaseUpdate;
         use crate::controller_transport::{LeaseAction, LeaseControl, RENEW_PATH, RenewRequest};
         let now = || {
@@ -809,4 +853,81 @@ mod url_tests {
         let error = client.post_bytes(external, &body, None, 16).await.unwrap_err();
         assert!(matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::InsecureUrl)));
     }
+
+    #[tokio::test]
+    async fn active_lease_renews_with_rotated_bearer_before_expiry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use serde_json::json;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = controller_url(&format!("http://127.0.0.1:{}/runner/v1/", listener.local_addr().unwrap().port())).unwrap();
+        let offer = json!({"version":1,"type":"job_offer","job_key":"fixture","attempt_id":"attempt","request_sha256":"a".repeat(64),"request_json":"{}"});
+        let old = Session { version:1, registration_id:"registration-a".into(), credential_generation:1,
+            token_type:"Bearer".into(), access_token:"fixture-old-access".into(), refresh_token:"fixture-old-refresh".into(),
+            access_expires_at:now+10, refresh_expires_at:now+3600 };
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("private")).unwrap();
+        store.enroll("test", base.as_str(), &old).unwrap();
+        let server = tokio::spawn(async move {
+            for (endpoint, response) in [
+                ("session", json!({"version":1,"registration_id":"registration-a","credential_generation":2,"token_type":"Bearer",
+                    "access_token":"fixture-new-access","refresh_token":"fixture-new-refresh","access_expires_at":now+600,"refresh_expires_at":now+3600})),
+                ("renew", json!({"version":1,"type":"job_control","job_key":"fixture","attempt_id":"attempt","request_sha256":"a".repeat(64),"revision":1,"action":"continue","lease_expires_at":now+60})),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0;1]; stream.read_exact(&mut byte).await.unwrap(); headers.push(byte[0]);
+                    assert!(headers.len() < 8192);
+                }
+                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with(&format!("post /runner/v1/{endpoint} ")));
+                let len: usize = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                let mut bytes = vec![0; len]; stream.read_exact(&mut bytes).await.unwrap();
+                let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if endpoint == "session" {
+                    assert_eq!(message["refresh_token"], "fixture-old-refresh");
+                    assert!(!headers.contains("authorization:"));
+                } else {
+                    assert!(headers.contains("authorization: bearer fixture-new-access"));
+                    assert_eq!(message["lease_token"], "fixture-lease");
+                    assert_eq!(message["revision"], 0);
+                }
+                let body = response.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::new().unwrap();
+        let outbox = crate::controller_probe::ProbeOutbox::open(&temp.path().join("private")).unwrap();
+        outbox.save("test", "registration-a", &offer, "fixture-lease", now+60).unwrap();
+        let claim = outbox.load("test", "registration-a").unwrap().unwrap();
+        let session = tokio::sync::Mutex::new(old);
+        let result = client.renew_active_lease(&store,"test", &base, &session, &claim,0).await;
+        assert!(matches!(result, crate::controller_guard::LeaseUpdate::Continue {revision:1,..}));
+        assert_eq!(session.into_inner().credential_generation, 2);
+        server.await.unwrap();
+        assert_eq!(store.begin_refresh("test").unwrap().refresh_token,"fixture-new-refresh");
+    }
+
+
+    #[tokio::test]
+    async fn renewal_refuses_alias_rebound_to_another_controller_even_with_same_registration() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("private")).unwrap();
+        let mut old = Session { version:1, registration_id:"registration-a".into(), credential_generation:1,
+            token_type:"Bearer".into(), access_token:"fixture-old-access".into(), refresh_token:"fixture-old-refresh".into(),
+            access_expires_at:now+10, refresh_expires_at:now+3600 };
+        // The current alias belongs to another origin; no refresh request may
+        // be issued or new credentials attached to the old claim's origin.
+        store.enroll("test", "http://127.0.0.1:23457/runner/v1/", &old).unwrap();
+        let client = Client::new().unwrap();
+        let previous = controller_url("http://127.0.0.1:23456/runner/v1/").unwrap();
+        let error = client.refresh_if_due(&store,"test",&previous,&mut old).await.unwrap_err();
+        assert!(error.to_string().contains("controller binding changed"));
+        let (_guard, path) = store.locked("test").unwrap();
+        let binding: Binding = State::read(&path).unwrap();
+        assert!(binding.pending.is_none());
+    }
+
 }

@@ -9,6 +9,13 @@ pub enum GuardState<T> {
     Uncertain,
 }
 
+/// One absolute deadline for setup, provider execution and lease supervision.
+/// The timeout encloses renewal as well as work so a hung controller request
+/// cannot extend the attempt budget. Dropping work releases its owned resources.
+pub async fn attempt<T>(budget: Duration, work: impl Future<Output = GuardState<T>>) -> GuardState<T> {
+    tokio::time::timeout(budget, work).await.unwrap_or(GuardState::Uncertain)
+}
+
 pub enum LeaseUpdate {
     Continue { revision: u64, remaining: Duration },
     Stop,
@@ -70,7 +77,7 @@ where
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoopSummary {
-    pub completed: u16,
+    pub completed: u64,
     pub drained: bool,
 }
 
@@ -88,9 +95,12 @@ where
     W: Future<Output = Result<bool, E>>,
 {
     tokio::pin!(shutdown);
-    let mut completed = 0;
-    let mut idle = 0;
-    while completed < max_jobs && idle < idle_limit {
+    // Zero caps are used only for the explicit continuous-service option.
+    let mut completed = 0u64;
+    let mut idle = 0u16;
+    let within_bounds = |completed, idle| (max_jobs == 0 || completed < u64::from(max_jobs))
+        && (idle_limit == 0 || idle < idle_limit);
+    while within_bounds(completed, idle) {
         let work = async { poll_one().await };
         tokio::pin!(work);
         let begun = std::sync::atomic::AtomicBool::new(false);
@@ -102,18 +112,18 @@ where
         let claimed = tokio::select! {
             biased;
             _ = &mut shutdown => {
-                if begun.load(std::sync::atomic::Ordering::Relaxed) && (&mut tracked).await? { completed += 1; }
+                if begun.load(std::sync::atomic::Ordering::Relaxed) && (&mut tracked).await? { completed = completed.saturating_add(1); }
                 return Ok(LoopSummary { completed, drained: true });
             }
             claimed = &mut tracked => claimed?,
         };
         if claimed {
-            completed += 1;
+            completed = completed.saturating_add(1);
             idle = 0;
         } else {
-            idle += 1;
+            idle = idle.saturating_add(1);
         }
-        if completed == max_jobs || idle == idle_limit {
+        if !within_bounds(completed, idle) {
             break;
         }
         tokio::select! {

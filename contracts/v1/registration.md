@@ -13,4 +13,4 @@ The controller consumes a one-use, expiring enrollment token atomically. An init
 
 Before refreshing, the Runner persists the request ID. The controller rotates credentials atomically; an exact retransmission may return the same successor only while that successor is still current and valid. The Runner saves the successor before exposing the access token. One binding's revocation must not invalidate another binding. APIs do not authorize work by alias or by untrusted payload IDs.
 
-This slice does not implement remote heartbeat, leasing, or execution. Enrollment is not evidence of provider readiness or a completed run. See [the execution contract](execution.md) for separate envelope and artifact rules.
+Enrollment and session rotation alone do not grant work or prove provider readiness. The registration-only heartbeat and authenticated lease/receipt exchange are separate from registration; see [transport](transport.md) and [execution](execution.md). The current heartbeat shape does not advertise worker capacity or ready providers.

@@ -5,6 +5,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      managed_host_offline:
+        description: Attempt real offline runtime tests on an unchanged Ubuntu 24.04 host
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +24,11 @@ jobs:
           toolchain: '1.100.1'
           components: clippy
       - run: cargo test --locked --all-targets
+      - name: Validate execution and registration wire fixtures
+        run: |
+          python3 -m venv /tmp/ap-runner-contract-tests
+          /tmp/ap-runner-contract-tests/bin/pip install jsonschema==4.23.0
+          /tmp/ap-runner-contract-tests/bin/python -m unittest discover -s tests -p 'test_*.py'
       - run: cargo build --locked --release
       - run: cargo doc --locked --no-deps
       - run: cargo clippy --locked --all-targets
@@ -44,3 +54,56 @@ jobs:
           dc build runner
           dc run -T --rm --no-deps runner register --state /var/lib/runner/state
           dc run -T --rm --no-deps runner summary --state /var/lib/runner/state
+
+  managed-host-offline:
+    if: github.event_name == 'workflow_dispatch' && inputs.managed_host_offline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check unprivileged namespaces without changing host policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(id -u)" == 0 ]] || ! /usr/bin/unshare --user --map-root-user --net -- /bin/true; then
+            echo "::error::BLOCKED: this host cannot start the Runner's unprivileged namespace. No kernel or AppArmor policy was changed."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+      - name: Provision the real offline runtime and static test fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo /usr/bin/python3 -I deploy/managed_setup.py apply
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static
+      - name: Exercise real namespace and NsJail boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_one() {
+            cargo test --locked --lib "$1" -- --ignored --exact | tee "$RUNNER_TEMP/managed-host-test.log"
+            grep -Fq '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/managed-host-test.log"
+          }
+          run_one managed_network::tests::real_offline_namespaces_are_distinct
+          run_one managed_jail::tests::real_nsjail_workspace_and_host_boundary
+          cargo build --locked --bin ap-runner
+          sudo install -m 0755 target/debug/ap-runner /usr/local/bin/ap-runner-ci
+          sudo -u ap-runner -- /usr/local/bin/ap-runner-ci doctor
+          # The production default policy maps the dedicated service user.
+          # Copy the exact test executable to a service-readable disposable location.
+          cargo test --locked --lib --no-run --message-format=json > "$RUNNER_TEMP/managed-build.jsonl"
+          test_bin=$(python3 -c 'import json,sys; print(next(x["executable"] for x in map(json.loads,sys.stdin) if x.get("reason")=="compiler-artifact" and x.get("executable") and x["profile"]["test"]))' < "$RUNNER_TEMP/managed-build.jsonl")
+          acceptance_dir=$(mktemp -d /var/tmp/runner-acceptance.XXXXXX)
+          chmod 0755 "$acceptance_dir"
+          trap 'rm -rf -- "$acceptance_dir"' EXIT
+          install -m 0755 "$test_bin" "$acceptance_dir/managed-runtime-tests"
+          for case in real_managed_deadline_stops_descendants real_managed_lease_stop_cancels_descendants real_managed_shell_failure_and_kernel_deadline real_managed_runner_crash_recovery; do
+            sudo -u ap-runner -- "$acceptance_dir/managed-runtime-tests" --ignored --exact "managed_jail::lifecycle_runtime::$case" | tee "$RUNNER_TEMP/managed-host-test.log"
+            grep -Fq '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/managed-host-test.log"
+          done
+          echo 'Offline NsJail, workspace and lifecycle verified. Egress and providers were not tested.' >> "$GITHUB_STEP_SUMMARY"

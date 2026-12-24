@@ -164,3 +164,42 @@ fn text_probe_also_rejects_current_wire_grant_field() {
             .is_err()
     );
 }
+
+#[test]
+fn renewable_json_job_uses_operator_deadline_not_single_lease_length() {
+    let policy = ProbePolicy { profile: "work", driver: "codex", model: "fixture-model" };
+    let mut request = json!({
+        "mode":"cli_agent",
+        "provider":{"driver":"codex","model":"fixture-model","resolution":{"type":"local_profile","ref":"work"}},
+        "input":"Long running workspace job.", "workspace":{"ref":"job-scratch","access":"read_write"},
+        "limits":{"timeout_ms":900000,"max_steps":1,"max_output_tokens":1024},
+        "output":{"kind":"json","json_schema":{"type":"object"}}
+    });
+    let offer = |r: &serde_json::Value| json!({"request_json":r.to_string()});
+    let job = policy.prepare_renewable_json(&offer(&request), 30, 1200).unwrap();
+    assert_eq!(job.timeout, 900);
+    assert!(policy.prepare_renewable_json(&offer(&request), 30, 899).is_err());
+    assert!(policy.prepare_renewable_json(&offer(&request), 5, 1200).is_err());
+    request["limits"]["timeout_ms"] = json!(3601000);
+    assert!(policy.prepare_renewable_json(&offer(&request), 30, 3600).is_err());
+}
+
+#[test]
+fn dispatch_selects_only_an_exact_operator_approved_profile_driver_model() {
+    use ap_runner::controller_probe::select_policy;
+    let choices = [
+        ProbePolicy { profile: "api", driver: "openai-compatible", model: "api-model" },
+        ProbePolicy { profile: "workspace", driver: "codex", model: "cli-model" },
+    ];
+    let mut request = json!({"provider":{"driver":"codex","model":"cli-model","resolution":{"type":"local_profile","ref":"workspace"}}});
+    assert_eq!(select_policy(&choices, &request).unwrap().profile, "workspace");
+    request["provider"]["model"] = json!("api-model");
+    assert!(select_policy(&choices, &request).is_none());
+    request["provider"] = json!({"driver":"openai-compatible","model":"api-model","resolution":{"type":"local_profile","ref":"api"}});
+    assert_eq!(select_policy(&choices, &request).unwrap().profile, "api");
+    request["provider"]["resolution"]["type"] = json!("lease_reference");
+    assert!(select_policy(&choices, &request).is_none());
+    request["provider"]["resolution"]["type"] = json!("local_profile");
+    request["provider"]["resolution"]["ref"] = json!("external");
+    assert!(select_policy(&choices, &request).is_none());
+}

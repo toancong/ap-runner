@@ -80,5 +80,10 @@ needs operator review.
 - Exercise drain timeout and reviewed rollback with disposable state and no provider secrets.
 - Coolify Server Terminal can invoke this procedure without packaging the Runner
   into a Coolify Application. The experimental automated host-command path is
-  not enabled by default. This release does not implement a production daemon
-  or certify NsJail, CLI sandboxing, or multi-job execution.
+  not enabled by default. The native unit uses the same continuous single-registration polling loop; a failed process restarts without replaying a started uncertain attempt. Runtime sandbox and provider acceptance remain separate; this does not certify multi-job or multi-controller execution.
+
+The shipped service waits up to 3720 seconds for stop and upgrade drain,
+covering the maximum 3600-second renewable JSON job plus settlement time.
+For a shorter operational window, set `--max-timeout-seconds` in a reviewed
+service override and adjust the stop/drain budgets together. An updater that
+cannot verify drain still aborts without replacing the selected binary.

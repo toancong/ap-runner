@@ -1,16 +1,48 @@
 //! A root-provisioned, per-profile NsJail boundary for remote execution.
 //! A controller can never choose an executable, host mount, or jail flags.
-use crate::state::State;
+use crate::{managed_network::Route, state::State};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::process::Command;
+
+// Stop the entire owned process group if the timeout/lease guard drops the
+// future. NsJail provides isolation; this guard manages the owned launcher.
+pub(crate) struct Process {
+    pub(crate) child: tokio::process::Child,
+    group: i32,
+}
+impl Process {
+    pub(crate) fn start(command: &mut Command) -> Result<Self> {
+        let child = command.spawn()?;
+        let group = i32::try_from(child.id().context("missing CLI pid")?)?;
+        Ok(Self { child, group })
+    }
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.group > 1 {
+            // SAFETY: negative PID addresses the newly-created child process group.
+            unsafe {
+                libc::kill(-self.group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 
 const JAIL: &str = "/usr/bin/nsjail";
 const PROFILES: &str = "/etc/ap-runner/cli-agents";
@@ -21,9 +53,10 @@ pub(crate) struct ManagedJail {
     cwd: String,
     timeout: u64,
     options: Vec<(OsString, OsString)>,
+    network: Option<crate::managed_network::NetworkSession>,
 }
 
-fn operator_file(path: &Path) -> Result<PathBuf> {
+pub(crate) fn operator_file(path: &Path) -> Result<PathBuf> {
     let canonical = path.canonicalize()?;
     let meta = fs::metadata(&canonical)?;
     ensure!(
@@ -40,28 +73,117 @@ fn operator_file(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-pub(crate) fn prepare(profile: &str, timeout: u64, cwd: &str) -> Result<Option<ManagedJail>> {
-    State::validate_id(profile)?;
-    ensure!(
-        matches!(cwd, "/runner-output" | "/workspace"),
-        "unknown jail cwd"
-    );
-    ensure!((1..=120).contains(&timeout), "invalid jail deadline");
-    let profile = Path::new(PROFILES).join(format!("{profile}.cfg"));
-    let (Ok(jail), Ok(config)) = (operator_file(Path::new(JAIL)), operator_file(&profile)) else {
-        return Ok(None);
-    };
+fn operator_config(profile: &str) -> Result<(PathBuf, PathBuf)> {
+    State::validate_id(profile).map_err(|_| anyhow::anyhow!("Invalid managed profile identifier."))?;
     // SAFETY: geteuid has no arguments or memory requirements.
-    if config != profile || unsafe { libc::geteuid() } == 0 {
-        return Ok(None);
-    }
-    Ok(Some(ManagedJail {
+    ensure!(unsafe { libc::geteuid() } != 0, "Run doctor as the dedicated non-root Runner user.");
+    let jail = operator_file(Path::new(JAIL))
+        .map_err(|_| anyhow::anyhow!("NsJail is missing or untrusted; run the host setup check."))?;
+    let profile = Path::new(PROFILES).join(format!("{profile}.cfg"));
+    let config = operator_file(&profile)
+        .map_err(|_| anyhow::anyhow!("Jail profile is missing or untrusted; run the host setup check."))?;
+    ensure!(config == profile, "Jail profile must be an administrator-owned regular file at its configured path.");
+    Ok((jail, config))
+}
+
+async fn build_jail(profile: &str, timeout: u64, cwd: &str, route: Route) -> Result<ManagedJail> {
+    let (jail, config) = operator_config(profile)?;
+    let network = crate::managed_network::NetworkSession::start(profile, route, timeout).await?;
+    Ok(ManagedJail {
         jail,
         config,
         cwd: cwd.to_owned(),
         timeout,
         options: vec![],
-    }))
+        network: Some(network),
+    })
+}
+
+pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str, route: Route) -> Result<Option<ManagedJail>> {
+    State::validate_id(profile)?;
+    ensure!(
+        matches!(cwd, "/runner-output" | "/workspace"),
+        "unknown jail cwd"
+    );
+    ensure!((1..=crate::execution::MAX_JOB_SECONDS).contains(&timeout), "invalid jail deadline");
+    Ok(build_jail(profile, timeout, cwd, route).await.ok())
+}
+
+pub(crate) fn private_scratch(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+}
+
+async fn doctor_mounts(jail: &mut ManagedJail) -> Result<tempfile::TempDir> {
+    let scratch = private_scratch("runner-doctor-")
+        .context("Cannot create private scratch space; check /tmp permissions.")?;
+    let (input, output, in_jail, out_jail) = if jail.cwd == "/runner-output" {
+        let input = scratch.path().join("input");
+        let output = scratch.path().join("output");
+        fs::create_dir(&input)?;
+        fs::create_dir(&output)?;
+        jail.bind_ro(&input, "/runner-input")?;
+        jail.bind_rw(&output, "/runner-output")?;
+        (input, output, "/runner-input", "/runner-output")
+    } else {
+        jail.bind_rw(scratch.path(), "/workspace")?;
+        let workspace = scratch.path().to_path_buf();
+        (workspace.clone(), workspace, "/workspace", "/workspace")
+    };
+    fs::write(input.join("doctor-input"), b"runner-doctor")?;
+    let host_only = private_scratch("runner-host-only-")?;
+    let mut command = jail.command(Path::new("/bin/sh"));
+    command.args([
+        "-ec",
+        r#"test "$(pwd -P)" = "$2"
+           test ! -e "$4"
+           test ! -e /run/docker.sock
+           test ! -e /var/lib/ap-runner
+           if test "$3" = gateway; then printf smoke > /runner-home/.doctor; fi
+           /bin/cat "$1/doctor-input" > "$2/doctor-output""#,
+        "runner-doctor",
+        in_jail,
+        out_jail,
+        if jail.gateway().is_some() { "gateway" } else { "offline" },
+    ]).arg(host_only.path());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(jail.timeout), command.status()).await;
+    ensure!(
+        matches!(status, Ok(Ok(exit)) if exit.success())
+            && read_result(&output.join("doctor-output"), 64).is_ok_and(|text| text == "runner-doctor"),
+        "NsJail workspace smoke failed; check user namespaces, the profile's mounts and the installed runtime."
+    );
+    Ok(scratch)
+}
+
+fn doctor_endpoint(online: bool, public: bool, configured: Option<&str>) -> Result<Option<&str>> {
+    if !online {
+        return Ok(None);
+    }
+    if public {
+        return Ok(Some("https://example.com/"));
+    }
+    Ok(Some(configured.context("This policy has no HTTPS probe origin. Use Doctor without --online for local checks.")?))
+}
+
+/// Exercise the managed launch path with synthetic data. An HTTPS request
+/// through the configured route is made only on explicit opt-in.
+pub(crate) async fn doctor(profile: &str, route: Route, online: bool) -> Result<()> {
+    const TIMEOUT: u64 = 10;
+    let cwd = if matches!(route, Route::Api) { "/runner-output" } else { "/workspace" };
+    let mut jail = build_jail(profile, TIMEOUT, cwd, route).await?;
+    let endpoint = doctor_endpoint(online, jail.public_internet(), jail.gateway().map(|(url, _)| url))?
+        .map(str::to_owned);
+    let _scratch = doctor_mounts(&mut jail).await?;
+    if let Some(endpoint) = endpoint {
+        let mut curl = jail.command(Path::new("/usr/bin/curl"));
+        curl.args(["--disable", "--silent", "--head", "--max-time", "8", "--", &endpoint]);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(TIMEOUT), curl.status()).await;
+        ensure!(matches!(status, Ok(Ok(exit)) if exit.success()),
+            "HTTPS probe failed; check DNS, allowed destinations and runtime CA certificates.");
+    }
+    Ok(())
 }
 
 impl ManagedJail {
@@ -69,10 +191,11 @@ impl ManagedJail {
         ensure!(
             matches!(
                 dest,
-                "/workspace" | "/runner-bin" | "/runner-input" | "/runner-output"
+                "/workspace" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output"
             ),
             "unexpected jail binding"
         );
+        ensure!(dest != "/workspace/.agents" || read_only, "native configuration boundary must be read-only");
         let source = source.canonicalize()?;
         let source = source.to_str().context("unsupported mount path encoding")?;
         ensure!(
@@ -97,6 +220,14 @@ impl ManagedJail {
         self.bind(source, dest, false)
     }
 
+    pub(crate) fn public_internet(&self) -> bool {
+        self.network.as_ref().is_some_and(|network| network.public_internet())
+    }
+
+    pub(crate) fn gateway(&self) -> Option<(&str, bool)> {
+        self.network.as_ref()?.gateway()
+    }
+
     pub(crate) fn set_env(&mut self, name: &str, value: &str) -> Result<()> {
         ensure!(
             matches!(
@@ -111,10 +242,23 @@ impl ManagedJail {
                     | "XDG_CACHE_HOME"
                     | "LANG"
                     | "TMPDIR"
+                    | "ANTHROPIC_BASE_URL"
+                    | "ANTHROPIC_API_KEY"
+                    | "DISABLE_AUTOUPDATER"
                     | "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
                     | "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+                    | "CLAUDE_CODE_DISABLE_FILE_MENTIONS"
+                    | "DBUS_SESSION_BUS_ADDRESS"
             ),
             "environment is not an approved non-secret setting"
+        );
+        ensure!(
+            match name {
+                "ANTHROPIC_API_KEY" => value == "ap-runner-gateway",
+                "DBUS_SESSION_BUS_ADDRESS" => value == "unix:path=/home/provider/.runner-keyring/bus",
+                "CLAUDE_CODE_DISABLE_FILE_MENTIONS" => value == "1",
+                _ => true,
+            }, "unapproved managed environment value"
         );
         ensure!(
             value.len() <= 4096 && !value.chars().any(char::is_control),
@@ -126,7 +270,15 @@ impl ManagedJail {
     }
 
     pub(crate) fn command(&self, executable: &Path) -> Command {
-        let mut child = Command::new(&self.jail);
+        let mut child = if let Some(network) = &self.network {
+            let mut child = network.enter_command();
+            child.arg(&self.jail);
+            child
+        } else {
+            // Only the command construction unit fixture has no session.
+            assert!(cfg!(test), "managed network session required");
+            Command::new(&self.jail)
+        };
         child.env_clear().arg("--config").arg(&self.config).args([
             "--mode",
             "o",
@@ -135,8 +287,33 @@ impl ManagedJail {
             "--time_limit",
             &self.timeout.to_string(),
         ]);
+        if self.network.is_some() {
+            child.arg("--disable_clone_newnet");
+        }
+        if let Some(proxy) = self.network.as_ref().and_then(|network| network.proxy()) {
+            // No user/controller-provided proxy variables or proxy credentials.
+            child.arg("--env").arg(format!("HTTPS_PROXY={proxy}"));
+            child.arg("--env").arg(format!("HTTP_PROXY={proxy}"));
+            child.arg("--env").arg(format!("https_proxy={proxy}"));
+            child.arg("--env").arg(format!("http_proxy={proxy}"));
+        }
         for (option, value) in &self.options {
             child.arg(option).arg(value);
+        }
+        // The native service also owns the whole cgroup. A parent-death signal
+        // covers the direct launcher on abrupt exit; NsJail owns its PID namespace.
+        // SAFETY: the pre-exec hook uses only Linux async-signal-safe syscalls.
+        let parent = unsafe { libc::getpid() };
+        unsafe {
+            child.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
         }
         child
             .arg("--exec_file")
@@ -171,6 +348,105 @@ pub(crate) fn read_result(path: &Path, limit: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_makes_no_https_request_without_opt_in() {
+        let gateway = "https://models.example.net/";
+        assert_eq!(doctor_endpoint(false, true, None).unwrap(), None);
+        assert_eq!(doctor_endpoint(false, false, Some(gateway)).unwrap(), None);
+        assert_eq!(doctor_endpoint(true, true, None).unwrap(), Some("https://example.com/"));
+        assert_eq!(doctor_endpoint(true, false, Some(gateway)).unwrap(), Some(gateway));
+        assert!(doctor_endpoint(true, false, None).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires trusted NsJail, static BusyBox and non-root Linux user namespaces"]
+    async fn real_nsjail_workspace_and_host_boundary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("rootfs");
+        for dir in ["bin", "dev", "proc", "tmp", "workspace", "runner-home", "runner-input", "runner-output", "root-write-test"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::set_permissions(root.join("root-write-test"), fs::Permissions::from_mode(0o777)).unwrap();
+        let busybox = root.join("bin/busybox");
+        fs::copy("/usr/bin/busybox", &busybox).unwrap();
+        fs::set_permissions(busybox, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["sh", "cat"] {
+            std::os::unix::fs::symlink("busybox", root.join("bin").join(name)).unwrap();
+        }
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("request.json"), b"fixture").unwrap();
+        let marker = fixture.path().join("host-only");
+        fs::write(&marker, b"host").unwrap();
+
+        let config = fixture.path().join("jail.cfg");
+        let generated = std::process::Command::new("/usr/bin/python3")
+            .env_clear()
+            .args(["-I", "-c", r#"
+import os, pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "deploy")
+import managed_setup
+managed_setup.RUNTIME = pathlib.Path(sys.argv[1])
+sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
+"#])
+            .arg(fixture.path())
+            .output().unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+        fs::write(&config, generated.stdout).unwrap();
+        let mut jail = ManagedJail {
+            jail: operator_file(Path::new(JAIL)).unwrap(),
+            config,
+            cwd: "/workspace".to_owned(),
+            timeout: 10,
+            options: vec![],
+            network: Some(crate::managed_network::NetworkSession::start(
+                "runner-test-fixture-never-provision", Route::Api, 10
+            ).await.unwrap()),
+        };
+        for cwd in ["/runner-output", "/workspace"] {
+            jail.cwd = cwd.into();
+            doctor_mounts(&mut jail).await.unwrap();
+            jail.options.clear();
+        }
+        jail.bind_rw(&workspace, "/workspace").unwrap();
+        let output = jail.command(Path::new("/bin/busybox"))
+            .args(["sh", "-ec", r#"
+                test ! -e "$1"
+                test ! -e /run/docker.sock
+                test -z "${AP_RUNNER_TEST_HOST_MARKER:-}"
+                if (echo denied > /root-write-test/value) 2>/dev/null; then exit 1; fi
+                echo ephemeral > /runner-home/jail-state
+                /bin/busybox cat /workspace/request.json > /workspace/result.json
+                /bin/busybox readlink /proc/self/ns/pid
+                /bin/busybox readlink /proc/self/ns/net
+            "#, "smoke"])
+            .arg(&marker)
+            .env("AP_RUNNER_TEST_HOST_MARKER", "must-not-cross-boundary")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output().await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for (actual, name) in stdout.lines().zip(["pid", "net"]) {
+            assert!(actual.starts_with(&format!("{name}:[")));
+            assert_ne!(Path::new(actual), fs::read_link(format!("/proc/self/ns/{name}")).unwrap());
+        }
+        assert_eq!(stdout.lines().count(), 2);
+        assert_eq!(read_result(&workspace.join("result.json"), 64).unwrap(), "fixture");
+        assert_eq!(fs::read(&marker).unwrap(), b"host");
+        assert!(!root.join("runner-home/jail-state").exists());
+    }
+
+    #[test]
+    fn scratch_created_under_host_tmp_is_private() {
+        let scratch = private_scratch("runner-test-").unwrap();
+        assert_eq!(fs::metadata(scratch.path()).unwrap().mode() & 0o077, 0);
+    }
+
     #[test]
     fn builds_only_jail_command_with_scoped_bindings_and_non_secret_env() {
         let root = tempfile::tempdir().unwrap();
@@ -180,10 +456,14 @@ mod tests {
             cwd: "/runner-output".into(),
             timeout: 12,
             options: vec![],
+            network: None,
         };
         jail.bind_ro(root.path(), "/runner-input").unwrap();
         assert!(jail.bind_rw(root.path(), "/etc").is_err());
         assert!(jail.set_env("OPENAI_API_KEY", "fixture-key").is_err());
+        assert!(jail.set_env("ANTHROPIC_API_KEY", "fixture-key").is_err());
+        assert!(jail.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus").is_err());
+        assert!(jail.set_env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "0").is_err());
         jail.set_env("RUNNER_PROVIDER_STDIN", "1").unwrap();
         let command = jail.command(Path::new("/runner-bin"));
         assert_eq!(command.as_std().get_program(), JAIL);
@@ -200,3 +480,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/runtime/managed_lifecycle.rs"]
+mod lifecycle_runtime;

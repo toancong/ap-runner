@@ -33,13 +33,15 @@ jobs:
         run: |
           set -euo pipefail
           rustc --version | grep -E '^rustc 1\.100\.1 '
-          python3 -m unittest discover -s deploy -p test_native_update.py
+          python3 -m unittest discover -s deploy -p "test_*.py"
           cargo build --locked --release --bin ap-runner
           install -D -m 0755 target/release/ap-runner dist/ap-runner-linux-x86_64
+          install -m 0644 deploy/managed_setup.py deploy/managed_cli.py dist/
+          dist/ap-runner-linux-x86_64 doctor --help
           python3 deploy/check_native.py dist/ap-runner-linux-x86_64 --expect-no-policy
           (
             cd dist
-            sha256sum ap-runner-linux-x86_64 > SHA256SUMS
+            sha256sum ap-runner-linux-x86_64 managed_setup.py managed_cli.py > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
       - name: Exercise the separate systemd drain fixture
@@ -69,10 +71,14 @@ jobs:
         run: sha256sum -c SHA256SUMS
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
-          subject-path: dist/ap-runner-linux-x86_64
+          subject-path: |
+            dist/ap-runner-linux-x86_64
+            dist/managed_setup.py
+            dist/managed_cli.py
       - name: Publish once without replacing release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes dist/ap-runner-linux-x86_64 dist/SHA256SUMS
+            --verify-tag --generate-notes dist/ap-runner-linux-x86_64 dist/SHA256SUMS \
+            dist/managed_setup.py dist/managed_cli.py

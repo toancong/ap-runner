@@ -12,6 +12,13 @@ cargo build --release --locked
 
 The `upstream` branch retains a repository-owned snapshot of Laravel AI Rust, including its original license. The runtime on `main` depends on an exact commit of that snapshot, not the moving branch or the original remote repository. This keeps existing builds independent of upstream repository changes or removal. The snapshot is updated only deliberately after review and compatibility testing; existing pinned commits must remain reachable. It is a backup mirror, not a second runtime development branch. Current snapshot `c207b9b8974e0e6bf4154cb8506ab591cab2fe95` preserves the source tree of original revision `2a72ddcfe35dafb71d748ac7cadb5b47ae9717b2` (Laravel AI Rust 0.4.0). Prefer contributing fixes to the original project rather than introducing untracked divergence in the mirror.
 
+## Managed Linux setup
+
+See [managed setup and acceptance](docs/managed-setup.md) for the host setup
+helper, operator CLI lifecycle, and the credential-free `doctor` check.
+Setup does not enable a remote mode, log in to an account, or grant Internet
+access. Those require separate operator-controlled settings and acceptance.
+
 ## Library integration
 
 Add the runtime using an ordinary Cargo Git dependency pinned to a reviewed revision:
@@ -96,7 +103,7 @@ verify workspace execution, production providers, or an application workflow.
 
 ## Status
 
-The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote provider execution requires a local NsJail profile and is limited to the attended pilot modes described below; general remote daemon dispatch and durable external tool receipts are not implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote provider execution requires a local NsJail profile and uses the bounded v1 modes described below. The native polling service supports one registration and one leased attempt at a time; remote tool-grant dispatch, lease-scoped credentials and binary artifact transport are not implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
 
 ## Bounded structured inference
 
@@ -106,7 +113,7 @@ profile, driver and model. Use the one-shot command
 It accepts one bounded API inference without tools or filesystem access and
 returns a strict JSON object candidate. The offered schema guides inference;
 the controller still owns authoritative schema and business validation.
-The local outbox can resend the same receipt after transport interruption.
+The local outbox can resend the same receipt after transport interruption. Terminal HTTP 409/410 rejection preserves a private delivery disposition and the original durable receipt, but does not count as acknowledged; it permits a new independent claim. Size and monitor the private state filesystem; records are not implicitly evicted.
 This command does not enable daemon scheduling.
 
 For a short attended polling session, use the same profile options with
@@ -115,11 +122,10 @@ For a short attended polling session, use the same profile options with
 SIGTERM or SIGINT before exiting rather than claiming more work. JSON jobs
 require an authenticated lease renewal before starting and renew during work;
 a fence stops the local execution and uncertain provider outcomes are never
-replayed automatically. This is a single-controller loop, not a replacement
-for a multi-controller production service.
+replayed automatically. Use `--continuous` instead of job and idle caps for a service-managed polling loop; it keeps the same single-job admission, deadline, outbox and graceful drain. This remains one registration and one job at a time. The local operator can add exact profile/driver/model tuples with `--additional-profiles /path/to/allowlist.json` (a JSON array of objects with `profile`, `driver`, `model` strings); the existing three flags remain the primary tuple. The offer selects only a matching approved tuple, never a new profile or mode privilege. Long renewable JSON jobs honor `--max-timeout-seconds` (default 3600, limited by local policy and active lease).
 
 See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
 
-See [Managed workspace-agent pilot](docs/managed-workspace-agent.md) for the separately provisioned Codex `cli_agent` mode. It is not enabled by registering an inference profile.
+See [Managed Linux setup](docs/managed-setup.md) for Linux bootstrap, local CLI integration and diagnostics. [Managed workspace agents](docs/managed-workspace-agent.md) describes native workspace execution and the optional gateway configuration. [Acceptance](docs/managed-acceptance.md) separates software, Linux runtime and live provider verification.
 
 See [Managed remote provider boundary](docs/managed-provider-boundary.md) for API and CLI jail policy prerequisites. A missing jail never falls back to direct execution.

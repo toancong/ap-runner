@@ -1,3 +1,4 @@
 /target/
 /storage/
 /.env
+__pycache__/

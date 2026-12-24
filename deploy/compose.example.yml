@@ -16,7 +16,7 @@ services:
     restart: "no"
     pids_limit: 64
     mem_limit: 256m
-    stop_grace_period: 180s
+    stop_grace_period: 3720s
     tmpfs:
       - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=0700,uid=65532,gid=65532
     volumes:

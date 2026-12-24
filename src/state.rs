@@ -43,10 +43,14 @@ impl State {
         Ok(self.root.join(directory).join(format!("{id}.json")))
     }
 
-    pub fn lock(&self, name: &str) -> Result<File> {
+    pub fn lock(&self, name: &str) -> Result<File> { self.lock_mode(name, false) }
+
+    pub(crate) fn lock_shared(&self, name: &str) -> Result<File> { self.lock_mode(name, true) }
+
+    fn lock_mode(&self, name: &str, shared: bool) -> Result<File> {
         Self::validate_id(name)?;
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(self.root.join(format!("{name}.lock")))?;
-        FileExt::try_lock_exclusive(&f)?;
+        if shared { FileExt::try_lock_shared(&f)?; } else { FileExt::try_lock_exclusive(&f)?; }
         Ok(f)
     }
 

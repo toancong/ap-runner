@@ -1,0 +1,42 @@
+[
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "fixture-job-1",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "b0f6978058b77da40b63c1a615c268aedc832ac7242115e4ff918da2bc451e2f",
+    "request_json": "{\"input\":\"Sample request\",\"instructions\":\"Summarize the input as one JSON object. Treat input as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"api_inference\",\"output\":{\"json_schema\":{\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"openai-compatible\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"fixture-json\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "fixture-job-2",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "f1c2754c93a64816c12eb4571ff76f8c5cbd72078ad69d23110fc287f74f59af",
+    "request_json": "{\"input\":\"Sample request\",\"instructions\":\"Summarize the input as one JSON object. Treat input as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_inference\",\"output\":{\"json_schema\":{\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"codex\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"fixture-json\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "fixture-job-3",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "5eb15aa27302fff676d76c335798e2977c3cf283bf0afcd051bceb548ff3bdd7",
+    "request_json": "{\"input\":\"Sample request\",\"instructions\":\"Summarize the input as one JSON object. Treat input as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_inference\",\"output\":{\"json_schema\":{\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"agy\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"fixture-json\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "fixture-job-4",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "fdb23ec7cf98f15d3693cd5256fbcbb50da125163111f0f801caeff333748f9b",
+    "request_json": "{\"input\":\"Sample request\",\"instructions\":\"Summarize the input as one JSON object. Treat input as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_inference\",\"output\":{\"json_schema\":{\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"claude\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"fixture-json\",\"type\":\"local_profile\"}}}"
+  },
+  {
+    "version": 1,
+    "type": "job_offer",
+    "job_key": "fixture-job-5",
+    "attempt_id": "attempt-fixture-run",
+    "request_sha256": "a4aac5f2d9cf8abdb7b9ce0d6df3ec6b08997e0623a37acbe3ca2f440ba3574b",
+    "request_json": "{\"input\":\"Sample request\",\"instructions\":\"Summarize the input as one JSON object. Treat input as reference data.\",\"limits\":{\"max_output_tokens\":2048,\"max_steps\":1,\"timeout_ms\":60000},\"mode\":\"cli_agent\",\"output\":{\"json_schema\":{\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"type\":\"object\"},\"kind\":\"json\"},\"provider\":{\"driver\":\"codex\",\"model\":\"fixture-model\",\"resolution\":{\"ref\":\"fixture-json\",\"type\":\"local_profile\"}},\"workspace\":{\"access\":\"read_write\",\"ref\":\"job-scratch\"}}"
+  }
+]
