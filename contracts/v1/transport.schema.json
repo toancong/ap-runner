@@ -19,7 +19,14 @@
       "required": ["version", "registration_id"],
       "properties": {
         "version": {"const": 1},
-        "registration_id": {"$ref": "#/$defs/registration"}
+        "registration_id": {"$ref": "#/$defs/registration"},
+        "profiles": {
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": {"type": "object", "additionalProperties": false, "required": ["profile", "driver", "model"],
+            "properties": {"profile": {"$ref": "#/$defs/registration"},
+              "driver": {"type": "string", "minLength": 1, "maxLength": 128},
+              "model": {"type": "string", "minLength": 1, "maxLength": 256}}}
+        }
       }
     },
     "poll_response": {

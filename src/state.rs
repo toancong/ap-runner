@@ -8,6 +8,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Explicitly unlock on drop rather than relying on the last inherited file
+/// descriptor closing. Concurrent Command::spawn can fork during the tiny
+/// interval between acquiring the lock and dropping it in another worker.
+pub struct StateLock(pub(crate) File);
+impl Drop for StateLock {
+    fn drop(&mut self) { let _ = FileExt::unlock(&self.0); }
+}
+
 #[derive(Clone)]
 pub struct State {
     root: PathBuf,
@@ -43,15 +51,15 @@ impl State {
         Ok(self.root.join(directory).join(format!("{id}.json")))
     }
 
-    pub fn lock(&self, name: &str) -> Result<File> { self.lock_mode(name, false) }
+    pub fn lock(&self, name: &str) -> Result<StateLock> { self.lock_mode(name, false) }
 
-    pub(crate) fn lock_shared(&self, name: &str) -> Result<File> { self.lock_mode(name, true) }
+    pub(crate) fn lock_shared(&self, name: &str) -> Result<StateLock> { self.lock_mode(name, true) }
 
-    fn lock_mode(&self, name: &str, shared: bool) -> Result<File> {
+    fn lock_mode(&self, name: &str, shared: bool) -> Result<StateLock> {
         Self::validate_id(name)?;
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(self.root.join(format!("{name}.lock")))?;
         if shared { FileExt::try_lock_shared(&f)?; } else { FileExt::try_lock_exclusive(&f)?; }
-        Ok(f)
+        Ok(StateLock(f))
     }
 
     pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -116,4 +124,18 @@ mod tests {
         assert_eq!(State::read::<serde_json::Value>(&claimed).unwrap()["input"], "test");
         assert!(state.claim("job-1").is_err());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn lock_drop_releases_even_if_child_temporarily_inherits_descriptor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = State::open(&tmp.path().join("private")).unwrap();
+    let guard = state.lock("binding").unwrap();
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(state.lock("binding").is_err());
+    drop(guard);
+    assert!(state.lock("binding").is_ok());
+    drop(inherited);
 }

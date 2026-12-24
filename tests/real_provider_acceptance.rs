@@ -1,7 +1,7 @@
 //! Opt-in live acceptance; no vendor calls occur in ordinary cargo test.
 //! Execute as dedicated runner identity with provisioned, authenticated profiles.
 //! The supplied model is operator-selected and may incur charges.
-use ap_runner::controller_jobs::{ControllerScope, JobLedger};
+use ap_runner::{controller::Store, controller_jobs::JobLedger};
 use std::{env, path::{Path, PathBuf}, process::{Command, Stdio}};
 
 fn runner() -> PathBuf {
@@ -89,7 +89,9 @@ fn live_api_controller_job() {
     let model = required("RUNNER_ACCEPTANCE_API_MODEL");
     let challenge = required("RUNNER_ACCEPTANCE_API_CHALLENGE");
     let root = state();
-    let scope = ControllerScope::new(&alias, &registration).unwrap();
+    let store = Store::open(&root).unwrap();
+    assert_eq!(store.alias_info(&alias).unwrap().registration_id, registration);
+    let scope = store.job_scope(&alias).unwrap();
     let ledger = JobLedger::open(&root).unwrap();
     assert!(ledger.get(&scope, &key).unwrap().is_none(), "require a fresh job; not a prior receipt");
     let status = Command::new(runner())
@@ -110,4 +112,55 @@ fn live_api_controller_job() {
     let expected = serde_json::json!({"proof":challenge});
     let value = &receipt["result"]["json_value"];
     assert_eq!(value, &expected, "wrong provider proof");
+}
+
+/// Run this observer before starting two dedicated controller canaries. It
+/// never creates or mutates jobs and does not launch provider work by itself.
+#[test]
+#[ignore = "explicit live test: two isolated aliases and six fresh queued provider jobs"]
+fn live_concurrent_controller_jobs() {
+    use serde_json::Value;
+    use std::time::{Duration, Instant};
+    let cases: Vec<Value> = serde_json::from_str(&required("RUNNER_ACCEPTANCE_CONCURRENT_JOBS")).unwrap();
+    assert_eq!(cases.len(),2);
+    assert_eq!(cases[0]["jobs"].as_array().unwrap().len(),4);
+    assert_eq!(cases[1]["jobs"].as_array().unwrap().len(),2);
+    let root=state();
+    let store=Store::open(&root).unwrap();
+    let ledger=JobLedger::open(&root).unwrap();
+    let aliases=cases.iter().map(|c|c["alias"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_ne!(aliases[0],aliases[1]);
+    let scopes=aliases.iter().map(|alias|store.job_scope(alias).unwrap()).collect::<Vec<_>>();
+    let mut keys=std::collections::HashSet::new();
+    for (index,case) in cases.iter().enumerate() {
+        assert_eq!(store.alias_info(aliases[index]).unwrap().config.capacity,if index==0 {4} else {2});
+        for job in case["jobs"].as_array().unwrap() {
+            let key=job["job_key"].as_str().unwrap();
+            assert!(keys.insert((aliases[index],key)),"duplicate expected job");
+            assert!(job["proof"].as_str().is_some_and(|p|!p.is_empty()));
+            assert!(ledger.get(&scopes[index],key).unwrap().is_none(),"require fresh canary jobs");
+        }
+    }
+    let deadline=Instant::now()+Duration::from_secs(300);
+    let mut overlapped=false;
+    loop {
+        let a=store.alias_info(aliases[0]).unwrap();
+        let b=store.alias_info(aliases[1]).unwrap();
+        if a.executing==4 && b.executing==2 { overlapped=true; }
+        assert!(a.executing<=4 && b.executing<=2,"alias executing count exceeds its capacity");
+        let mut completed=0;
+        for (index,case) in cases.iter().enumerate() {
+            for job in case["jobs"].as_array().unwrap() {
+                let Some(record)=ledger.get(&scopes[index],job["job_key"].as_str().unwrap()).unwrap() else {continue;};
+                let Some(receipt)=record.receipt() else {continue;};
+                assert_eq!(receipt["outcome"],"completed","provider attempt did not complete");
+                assert_eq!(receipt["result"]["json_value"]["proof"],job["proof"]);
+                completed+=1;
+            }
+        }
+        if completed==6 {break;}
+        assert!(Instant::now()<deadline,"provider acceptance timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(overlapped,"six provider executions were never observed simultaneously");
 }

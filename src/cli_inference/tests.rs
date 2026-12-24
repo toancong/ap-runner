@@ -53,7 +53,7 @@ async fn scenario_with_transport(
         )
         .unwrap();
         configure(&root, "fixture", &file).unwrap();
-        execute(&root, &job, driver, &schema).await
+        execute(&root, &job, driver, &schema, &lock_execution_groups(&State::open(&root).unwrap(), &[], true).unwrap()).await
     };
     (value, base)
 }
@@ -95,7 +95,7 @@ async fn agy_wire_mode_does_not_enable_remote_execution() {
         "provider":"fixture","model":"fixture-model","input":"test","instructions":"","timeout":15
     })).unwrap();
     let schema = json!({"type":"object"});
-    let error = execute(root.path(), &job, "agy", &schema).await.unwrap();
+    let error = execute(root.path(), &job, "agy", &schema, &lock_execution_groups(&State::open(&root.path().join("private")).unwrap(), &[], true).unwrap()).await.unwrap();
     assert_eq!(error["agent_error"], "managed_agent_unavailable");
     assert!(crate::cli_agent::supports("agy"));
 }
@@ -146,16 +146,79 @@ fn native_acceptance_is_exact_profile_model_and_driver() {
 fn explicit_independent_account_groups_can_overlap_but_shared_or_unknown_accounts_cannot() {
     let root = tempfile::tempdir().unwrap();
     let state = State::open(&root.path().join("private")).unwrap();
-    let a = lock_subscription_group(&state, Some("account-a")).unwrap();
-    let b = lock_subscription_group(&state, Some("account-b")).unwrap();
-    assert!(lock_subscription_group(&state, Some("account-a")).is_err());
-    assert!(lock_subscription_group(&state, None).is_err());
+    let a = lock_execution_groups(&state, &[("codex".into(), Some("account-a".into()))], true).unwrap();
+    let b = lock_execution_groups(&state, &[("codex".into(), Some("account-b".into()))], true).unwrap();
+    assert!(lock_execution_groups(&state, &[("codex".into(), Some("account-a".into()))], true).is_err());
+    assert!(lock_execution_groups(&state, &[("codex".into(), None)], true).is_err());
     assert!(state.lock("cli-subscription").is_err(), "configuration cannot change mid-job");
     drop(a);
     drop(b);
-    let unknown = lock_subscription_group(&state, None).unwrap();
-    assert!(lock_subscription_group(&state, Some("account-b")).is_err());
+    let unknown = lock_execution_groups(&state, &[("codex".into(), None)], true).unwrap();
+    assert!(lock_execution_groups(&state, &[("codex".into(), Some("account-b".into()))], true).is_err());
     drop(unknown);
-    assert!(lock_subscription_group(&state, Some("account-b")).is_ok());
-    assert!(lock_subscription_group(&state, Some("../escape")).is_err());
+    assert!(lock_execution_groups(&state, &[("codex".into(), Some("account-b".into()))], true).is_ok());
+    assert!(lock_execution_groups(&state, &[("codex".into(), Some("../escape".into()))], true).is_err());
+}
+
+#[tokio::test]
+async fn isolated_cli_sessions_overlap_and_exclude_mutation() {
+    // Same credential-free gateway profile, then six independent native
+    // account groups of one driver, sharing the same mutation fence.
+    for distinct_accounts in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::open(&tmp.path().join("private")).unwrap();
+        let mut jobs = tokio::task::JoinSet::new();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(7));
+        for id in 0..6 {
+            let state = state.clone();
+            let barrier = barrier.clone();
+            jobs.spawn(async move {
+                let groups = if distinct_accounts { vec![("codex".into(), Some(format!("account-{id}")))] } else { Vec::new() };
+                let _permit = lock_execution_groups(&state, &groups, true).unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.args(["-ec", "printf '%s' \"$1\" > result; read line; test \"$line\" = release", "fixture", &id.to_string()])
+                    .current_dir(dir.path()).stdin(Stdio::piped()).process_group(0).kill_on_drop(true);
+                let mut process = Process::start(&mut cmd).unwrap();
+                let mut input = process.take_stdin().unwrap();
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while !dir.path().join("result").is_file() { tokio::time::sleep(Duration::from_millis(10)).await; }
+                }).await.unwrap();
+                barrier.wait().await;
+                input.write_all(b"release\n").await.unwrap();
+                input.shutdown().await.unwrap();
+                assert!(process.wait().await.unwrap().success());
+                assert_eq!(fs::read_to_string(dir.path().join("result")).unwrap(), id.to_string());
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(6), barrier.wait()).await.unwrap();
+        // The root operator mutation cannot run while any child owns a guard.
+        // Individual jobs may now begin to exit, so use a second barrier below
+        // in the controller fixture for exact observation during execution.
+        while let Some(result) = jobs.join_next().await { result.unwrap(); }
+        assert!(state.lock("cli-subscription").is_ok());
+    }
+}
+
+#[test]
+fn native_acceptance_supports_multiple_exact_models_and_legacy_receipts() {
+    let legacy = json!({"fingerprint":"f","driver":"agy","model":"one"});
+    assert!(acceptance_matches(&legacy,"f","agy","one"));
+    let many = json!({"fingerprint":"f","driver":"agy","models":["one","two"]});
+    assert!(acceptance_matches(&many,"f","agy","one"));
+    assert!(acceptance_matches(&many,"f","agy","two"));
+    assert!(!acceptance_matches(&many,"changed","agy","two"));
+    assert!(!acceptance_matches(&many,"f","agy","other"));
+    assert!(!acceptance_matches(&json!({"fingerprint":"f","driver":"agy","models":["*"]}),"f","agy","*"));
+}
+
+#[test]
+fn bounded_diagnostic_can_reserve_absent_cli_only_as_serial_never_parallel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = State::open(&tmp.path().join("private")).unwrap();
+    let p = crate::controller_probe::ProbePolicy { profile:"missing-test-cli", driver:"codex", model:"fixture" };
+    assert!(!profile_configured(&state,p.profile,p.driver));
+    assert_eq!(execution_group(&state,p.profile,p.driver).unwrap(),Some(("codex".into(),None)));
+    let _permit=reserve_profiles(&state,&[p]).unwrap();
+    assert!(subscription_lock(&state,"missing-test-cli","codex").is_err());
 }

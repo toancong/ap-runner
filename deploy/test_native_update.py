@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from native_update import NativeUnit, UpdateError, activate, fetch_release, parse_release
+from native_update import DRAIN_LINE, NativeUnit, UpdateError, activate, fetch_release, parse_release
 
 
 class NativeUpdateTest(unittest.TestCase):
@@ -97,3 +97,37 @@ class NativeUpdateTest(unittest.TestCase):
             with self.assertRaisesRegex(UpdateError, "did not exit cleanly"):
                 NativeUnit.require_drained(clean | {"ExecMainStatus": "1"}, invocation, "555")
             command.assert_not_called()
+
+    def test_new_and_previous_drain_markers_are_exact(self):
+        import re
+        self.assertIsNotNone(re.fullmatch(DRAIN_LINE, "Runner drained."))
+        self.assertIsNotNone(re.fullmatch(DRAIN_LINE, "Acknowledged receipts: 42; drained: true."))
+        for marker in ("Runner drained", "Runner drained. failed", "Worker Runner drained.", "Acknowledged receipts: 0; drained: false."):
+            self.assertIsNone(re.fullmatch(DRAIN_LINE, marker))
+
+    def test_migrate_unit_only_after_draining_old_daemon_and_before_selecting_new_binary(self):
+        order = []
+        self.unit.drain.side_effect = lambda: order.append("drain")
+        def migrate(binary, stable):
+            self.assertEqual(self.current.resolve(), self.old)
+            self.assertEqual(binary, self.new / "ap-runner")
+            self.assertEqual(stable, self.current / "ap-runner")
+            self.assertEqual(order, ["drain"])
+            order.append("migrate")
+        self.unit.migrate.side_effect = migrate
+        self.unit.start.side_effect = lambda path: order.append("start")
+        activate(self.current, self.new, self.unit, None, migrate_unit=True)
+        self.assertEqual(order, ["drain", "migrate", "start"])
+        self.assertEqual(self.current.resolve(), self.new)
+
+    def test_failed_unit_migration_does_not_select_new_binary_or_restart_old_worker(self):
+        self.unit.migrate.side_effect = UpdateError("unit migration failed")
+        with self.assertRaisesRegex(UpdateError, "unit migration"):
+            activate(self.current, self.new, self.unit, None, migrate_unit=True)
+        self.assertEqual(self.current.resolve(), self.old)
+        self.unit.start.assert_not_called()
+
+    def test_migration_refuses_automatic_rollback_to_old_entrypoint_before_draining(self):
+        with self.assertRaisesRegex(UpdateError, "rollback"):
+            activate(self.current, self.new, self.unit, self.old.name, migrate_unit=True)
+        self.unit.drain.assert_not_called()

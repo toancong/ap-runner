@@ -82,23 +82,22 @@ Checks that cannot run are acceptance pending, not successful.
 
 ## Controller limits and account concurrency
 
-The current v1 heartbeat intentionally describes registration only (zero
-capacity, zero active, empty providers). The current poll/renew/receipt
-transport admits one leased attempt per registration and JSON/text results;
-manifest references are not binary transfer, tool authorization or credential
-resolution. Do not advertise unsupported capacity or send credentials or
-binary as JSON. A compatible controller contract must define authenticated
-multi-lease admission, capability negotiation, lease-bound input/output artifact
-transfer, per-action grant checks and credential resolution before these remote
-features can be enabled. The local Runner worker capacity is not controller
-capacity. These restrictions do not require changing the native sandbox.
+The daemon's local admission limit is independent per configured alias; a
+capacity-aware controller must honor multi-lease admission and validate the
+authenticated envelope. Legacy controllers rejecting a capacity-aware v1
+heartbeat retain the old zero-capacity registration heartbeat and one
+concurrent poll per alias. Status reports both configured and advertised
+capacity. Source-level and synthetic transport regression tests do not
+prove a particular external controller supports multi-lease admission.
+Manifest references remain distinct from binary transfer, tool authorization,
+and credential resolution.
 
 A JSON polling job may request a whole-second deadline up to 3600 seconds;
 `--max-timeout-seconds` sets a smaller operator cap. A live renewal is required
 before execution, and the job is stopped on cancellation, fencing, expired
 lease or lost authenticated renewal; access credentials rotate before expiry
 while retaining the original registration/lease identity. The original
-15-second text probe and the single-lease API remain bounded. Trusted NsJail
+15-second text probe and legacy controller diagnostic remain bounded. Trusted NsJail
 CPU and filesystem limits still apply independently of elapsed-time limits.
 The service and updater allow the full job cap plus a settlement margin before
 forced stop or aborted update; operators lowering the cap may lower these
@@ -114,8 +113,9 @@ retains the global exclusive lock, including against explicitly grouped profiles
 Use the same private service state for every concurrent worker. Drain all
 workers before changing this trusted file, changing accounts, or revalidation.
 Never infer account identity by extracting vendor credentials. Group locks
-allow separate registrations to execute independently; they do not permit
-parallel leases on one registration or increase wire capacity.
+allow distinct dedicated provider accounts to execute independently. They
+are a provider security boundary, not an alias capacity pool, and do not
+prove controller-side multi-lease admission.
 
 The opt-in `real_codex_native_sandbox` test verifies the locally available
 nested sandbox proof. `real_claude_local_readiness` and

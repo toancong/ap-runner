@@ -3,6 +3,9 @@ use crate::state::State;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+use std::collections::HashSet;
+use tokio::{sync::Mutex, task::JoinSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +16,7 @@ pub const VERSION: u8 = 1;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// A confidential session sent by the controller. Do not log or forward it to workers.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Session {
     pub version: u8,
@@ -83,6 +86,110 @@ struct Binding {
     refresh_token: String,
     refresh_expires_at: u64,
     pending: Option<String>,
+    #[serde(default = "legacy_alias_config")]
+    config: AliasConfig,
+    #[serde(default)]
+    incarnation: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedPolicy {
+    pub profile: String,
+    pub driver: String,
+    pub model: String,
+}
+impl OwnedPolicy {
+    fn borrow(&self) -> crate::controller_probe::ProbePolicy<'_> {
+        crate::controller_probe::ProbePolicy { profile: &self.profile, driver: &self.driver, model: &self.model }
+    }
+}
+/// Operator-owned policy; not part of the wire registration contract.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AliasConfig {
+    pub capacity: usize,
+    pub profiles: Vec<OwnedPolicy>,
+    #[serde(default)]
+    pub inherit_shared: bool,
+    pub interval_seconds: u64,
+    pub max_timeout_seconds: u64,
+}
+impl Default for AliasConfig {
+    fn default() -> Self {
+        Self { capacity: 4, profiles: Vec::new(), inherit_shared: true, interval_seconds: 15, max_timeout_seconds: crate::execution::MAX_JOB_SECONDS }
+    }
+}
+fn legacy_alias_config() -> AliasConfig { AliasConfig { capacity: 1, inherit_shared: false, ..Default::default() } }
+impl AliasConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!((1..=256).contains(&self.capacity) && (5..=120).contains(&self.interval_seconds)
+            && (1..=crate::execution::MAX_JOB_SECONDS).contains(&self.max_timeout_seconds)
+            && self.profiles.len() <= 64, "invalid controller alias configuration");
+        for p in &self.profiles {
+            State::validate_id(&p.profile)?;
+            ensure!(!p.driver.trim().is_empty() && p.driver.len() <= 128
+                && !p.driver.chars().any(char::is_control)
+                && !p.model.trim().is_empty() && p.model.len() <= 256 && !p.model.chars().any(char::is_control), "invalid profile policy");
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AliasInfo {
+    pub alias: String,
+    pub controller_url: String,
+    pub registration_id: String,
+    pub credential_generation: u64,
+    pub refresh_expires_at: u64,
+    pub config: AliasConfig,
+    pub status: String,
+    pub active: usize,
+    pub executing: usize,
+    pub advertised_capacity: Option<usize>,
+    pub effective_capacity: usize,
+}
+#[derive(Serialize, Deserialize)]
+struct AliasStatus {
+    registration_id: String,
+    #[serde(default)]
+    incarnation: Option<String>,
+    status: String,
+    active: usize,
+    #[serde(default)]
+    executing: usize,
+    advertised_capacity: Option<usize>,
+    #[serde(default)]
+    effective_capacity: usize,
+    observed_at: u64,
+}
+
+type AliasSession = Mutex<Option<Session>>;
+struct ActiveJob<'a>(Option<&'a AtomicUsize>);
+impl<'a> ActiveJob<'a> {
+    fn new(count: Option<&'a AtomicUsize>) -> Self {
+        if let Some(count) = count { count.fetch_add(1, Ordering::AcqRel); }
+        Self(count)
+    }
+}
+impl Drop for ActiveJob<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.0 { count.fetch_sub(1, Ordering::AcqRel); }
+    }
+}
+fn alias_key(alias: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, alias.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+fn unix_now() -> Result<u64> { Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()) }
+async fn acquire(state: &State, name: &str) -> Result<crate::state::StateLock> {
+    loop {
+        match state.lock(name) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub struct Store {
@@ -158,7 +265,88 @@ impl Store {
         Ok(format!("binding-{alias}"))
     }
 
-    fn locked(&self, alias: &str) -> Result<(File, PathBuf)> {
+    fn binding_path(&self, alias: &str) -> Result<PathBuf> {
+        Ok(self.state.root().join(format!("{}.json", Self::key(alias)?)))
+    }
+    fn binding(&self, alias: &str) -> Result<Binding> {
+        let binding: Binding = State::read(&self.binding_path(alias)?)?;
+        binding.config.validate()?;
+        if let Some(incarnation) = &binding.incarnation { Uuid::parse_str(incarnation).context("invalid binding incarnation")?; }
+        controller_url(&binding.controller_url)?;
+        Ok(binding)
+    }
+
+    pub fn aliases(&self) -> Result<Vec<String>> {
+        let mut aliases = Vec::new();
+        for entry in fs::read_dir(self.state.root())? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() { continue; }
+            let name = entry.file_name();
+            if let Some(alias) = name.to_str().and_then(|s| s.strip_prefix("binding-")).and_then(|s| s.strip_suffix(".json")) {
+                if Self::key(alias).is_ok() { aliases.push(alias.to_owned()); }
+            }
+        }
+        aliases.sort();
+        Ok(aliases)
+    }
+    pub fn alias_config(&self, alias: &str) -> Result<AliasConfig> { Ok(self.binding(alias)?.config) }
+    pub fn shared_profiles(&self) -> Result<Vec<OwnedPolicy>> {
+        let file = self.state.root().join("controller-profiles.json");
+        if !file.try_exists()? { return Ok(Vec::new()); }
+        let profiles: Vec<OwnedPolicy> = State::read(&file)?;
+        AliasConfig { profiles: profiles.clone(), ..Default::default() }.validate()?;
+        Ok(profiles)
+    }
+    pub fn configure_shared_profiles(&self, profiles: Vec<OwnedPolicy>) -> Result<()> {
+        AliasConfig { profiles: profiles.clone(), ..Default::default() }.validate()?;
+        let _guard = self.state.lock("controller-shared-policy")?;
+        State::write(&self.state.root().join("controller-profiles.json"), &profiles)
+    }
+    pub fn resolved_profiles(&self, config: &AliasConfig) -> Result<Vec<OwnedPolicy>> {
+        if config.inherit_shared && config.profiles.is_empty() { self.shared_profiles() }
+        else { Ok(config.profiles.clone()) }
+    }
+
+    /// Resolve the current durable job namespace without disclosing credentials.
+    pub fn job_scope(&self, alias: &str) -> Result<crate::controller_jobs::ControllerScope> {
+        let binding = self.binding(alias)?;
+        crate::controller_jobs::ControllerScope::with_incarnation(alias, &binding.registration_id, binding.incarnation.as_deref())
+    }
+    pub fn configure_alias(&self, alias: &str, config: AliasConfig) -> Result<()> {
+        config.validate()?;
+        let (_guard, path) = self.locked(alias)?;
+        let mut binding = self.binding(alias)?;
+        binding.config = config;
+        State::write(&path, &binding)
+    }
+    fn status_path(&self, alias: &str) -> Result<PathBuf> {
+        Self::key(alias)?;
+        Ok(self.state.root().join(format!("controller-status-{alias}.json")))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn status(&self, alias: &str, registration_id: &str, incarnation: Option<&str>, status: &str, active: usize, executing: usize, advertised_capacity: Option<usize>, effective_capacity: usize) -> Result<()> {
+        State::write(&self.status_path(alias)?, &AliasStatus { registration_id: registration_id.into(), incarnation: incarnation.map(str::to_owned),
+            status: status.into(), active, executing, advertised_capacity, effective_capacity, observed_at: unix_now()? })
+    }
+    /// Replace the ephemeral observation when a supervisor starts; durable
+    /// job receipts and credentials are not modified.
+    pub(crate) fn mark_connecting(&self, alias: &str) -> Result<()> {
+        let binding = self.binding(alias)?;
+        self.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "connecting", 0, 0, None, 0)
+    }
+    pub fn alias_info(&self, alias: &str) -> Result<AliasInfo> {
+        let binding = self.binding(alias)?;
+        let live = State::read::<AliasStatus>(&self.status_path(alias)?).ok()
+            .filter(|s| s.registration_id == binding.registration_id && s.incarnation == binding.incarnation && unix_now().is_ok_and(|now| now.saturating_sub(s.observed_at) < 180));
+        Ok(AliasInfo { alias: alias.into(), controller_url: binding.controller_url, registration_id: binding.registration_id,
+            credential_generation: binding.credential_generation, refresh_expires_at: binding.refresh_expires_at,
+            config: binding.config, status: live.as_ref().map(|s| s.status.clone()).unwrap_or_else(|| "not_running".into()),
+            active: live.as_ref().map(|s| s.active).unwrap_or(0),
+            executing: live.as_ref().map(|s| s.executing).unwrap_or(0),
+            advertised_capacity: live.as_ref().and_then(|s| s.advertised_capacity), effective_capacity: live.as_ref().map_or(0, |s| s.effective_capacity) })
+    }
+
+    fn locked(&self, alias: &str) -> Result<(crate::state::StateLock, PathBuf)> {
         let key = Self::key(alias)?;
         let lock = self.state.lock(&key)?;
         Ok((lock, self.state.root().join(format!("{key}.json"))))
@@ -166,13 +354,18 @@ impl Store {
 
     /// Install an initial, controller-issued session. Never replace an alias implicitly.
     pub fn enroll(&self, alias: &str, base: &str, session: &Session) -> Result<()> {
+        Self::key(alias)?;
+        let _admit = self.state.lock(&format!("controller-admit-{alias}"))?;
+        let _running = self.state.lock(&format!("controller-run-{alias}"))?;
+        let _rotation = self.state.lock(&format!("session-refresh-{alias}"))?;
         let (_guard, path) = self.locked(alias)?;
         let base = controller_url(base)?;
         ensure!(!path.try_exists()?, "controller alias already enrolled");
-        Self::save_enrollment(&path, base, session)
+        Self::save_enrollment(&path, base, session, AliasConfig::default(), Some(Uuid::new_v4().to_string()))
     }
 
-    fn save_enrollment(path: &Path, base: Url, session: &Session) -> Result<()> {
+    fn save_enrollment(path: &Path, base: Url, session: &Session, config: AliasConfig, incarnation: Option<String>) -> Result<()> {
+        config.validate()?;
         session.validate()?;
         State::write(
             path,
@@ -183,6 +376,8 @@ impl Store {
                 refresh_token: session.refresh_token.clone(),
                 refresh_expires_at: session.refresh_expires_at,
                 pending: None,
+                config,
+                incarnation,
             },
         )
     }
@@ -231,6 +426,21 @@ impl Store {
 
     /// Forget local state only. The caller must handle controller-side revocation independently.
     pub fn forget(&self, alias: &str) -> Result<()> {
+        Self::key(alias)?;
+        let _admit = self.state.lock(&format!("controller-admit-{alias}"))?;
+        let _running = self.state.lock(&format!("controller-run-{alias}"))?;
+        let _rotation = self.state.lock(&format!("session-refresh-{alias}"))?;
+        self.forget_binding(alias)
+    }
+
+    pub async fn forget_drained(&self, alias: &str) -> Result<()> {
+        Self::key(alias)?;
+        let _admit = acquire(&self.state, &format!("controller-admit-{alias}")).await?;
+        let _running = acquire(&self.state, &format!("controller-run-{alias}")).await?;
+        let _rotation = acquire(&self.state, &format!("session-refresh-{alias}")).await?;
+        self.forget_binding(alias)
+    }
+    fn forget_binding(&self, alias: &str) -> Result<()> {
         let (_guard, path) = self.locked(alias)?;
         fs::remove_file(&path)?;
         File::open(self.state.root())?.sync_all()?;
@@ -269,6 +479,14 @@ impl Heartbeat {
             providers: Vec::new(),
         })
     }
+    pub fn runtime(registration_id: &str, runner_version: &str, capacity: usize, active: usize) -> Result<Self> {
+        ensure!(capacity <= 256 && active <= 256, "invalid heartbeat runtime counts");
+        let mut heartbeat = Self::registration_only(registration_id, runner_version)?;
+        heartbeat.capacity = capacity as u16;
+        heartbeat.active = active as u16;
+        Ok(heartbeat)
+    }
+
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,6 +495,8 @@ pub struct HeartbeatAck {
     version: u8,
     registration_id: String,
     pub poll_after_seconds: u16,
+    #[serde(default)]
+    pub scoped_poll: bool,
 }
 
 impl HeartbeatAck {
@@ -292,7 +512,8 @@ impl HeartbeatAck {
 }
 
 /// Direct outbound HTTPS or development loopback HTTP; never forward credentials through redirects or proxies.
-pub struct Client(reqwest::Client);
+#[derive(Clone)]
+pub struct Client(reqwest::Client, #[cfg(test)] Option<Arc<daemon_tests::FixtureProvider>>);
 
 impl Client {
     pub fn new() -> Result<Self> {
@@ -314,7 +535,31 @@ impl Client {
                 .timeout(Duration::from_secs(15))
                 .build()
                 .map_err(|_| anyhow::anyhow!("controller TLS setup failed"))?,
+            #[cfg(test)] None,
         ))
+    }
+
+    fn admissible_profiles(&self, store: &Store, config: &AliasConfig) -> Result<Vec<OwnedPolicy>> {
+        let profiles = store.resolved_profiles(config)?;
+        #[cfg(test)]
+        if self.1.is_some() { return Ok(profiles); }
+        let mut ready = Vec::new();
+        for p in profiles {
+            if !crate::cli_inference::profile_configured(&store.state, &p.profile, &p.driver) { continue; }
+            if matches!(p.driver.as_str(), "claude" | "agy")
+                && crate::managed_network::policy_name(&p.profile).is_ok_and(|mode| mode == "public_internet") {
+                // Direct providers requiring a local boundary acceptance are
+                // eligible only for the tested models, even when operator
+                // policy delegates model choice to the controller.
+                for model in crate::cli_inference::verified_models(&store.state, &p.profile, &p.driver) {
+                    if p.model == "*" || p.model == model {
+                        let policy = OwnedPolicy { profile:p.profile.clone(), driver:p.driver.clone(), model };
+                        if !ready.contains(&policy) && ready.len() < 64 { ready.push(policy); }
+                    }
+                }
+            } else if !ready.contains(&p) && ready.len() < 64 { ready.push(p); }
+        }
+        Ok(ready)
     }
 
     /// Enroll without keeping the one-use token on disk.
@@ -325,26 +570,40 @@ impl Client {
         base: &str,
         token: &str,
     ) -> Result<Session> {
+        self.enroll_configured(store, alias, base, token, AliasConfig::default(), false).await
+    }
+
+    /// Do not stop other aliases. Admission fence blocks new claims while
+    /// already admitted work completes. Commit only after a valid enrollment.
+    pub async fn enroll_configured(&self, store: &Store, alias: &str, base: &str, token: &str,
+        config: AliasConfig, replace: bool) -> Result<Session> {
+        Store::key(alias)?;
+        config.validate()?;
         let url = controller_url(base)?;
         ensure!(valid_secret(token), "invalid enrollment token");
+        let _admit = acquire(&store.state, &format!("controller-admit-{alias}")).await?;
+        let _running = acquire(&store.state, &format!("controller-run-{alias}")).await?;
+        let _rotation = acquire(&store.state, &format!("session-refresh-{alias}")).await?;
         let (_guard, path) = store.locked(alias)?;
-        ensure!(!path.try_exists()?, "controller alias already enrolled");
-        let session: Session = self
-            .post(
-                url.join("enroll")?,
-                &serde_json::json!({
-                    "version": VERSION, "enrollment_token": token,
-                }),
-                None,
-            )
-            .await?;
+        ensure!(replace == path.try_exists()?, "controller alias changed; check registration before retry");
+        let session: Session = self.post(url.join("enroll")?, &serde_json::json!({
+            "version": VERSION, "enrollment_token": token,
+        }), None).await?;
         Self::verify_session(&session)?;
-        Store::save_enrollment(&path, url, &session)?;
+        if replace {
+            let previous = store.binding(alias)?;
+            ensure!(previous.registration_id != session.registration_id || controller_url(&previous.controller_url)? != url,
+                "replacement must have an independent registration identity");
+        }
+        Store::save_enrollment(&path, url, &session, config, Some(Uuid::new_v4().to_string()))?;
         Ok(session)
     }
 
     /// On transport failure, the next invocation sends the same pending request identity.
     pub async fn refresh(&self, store: &Store, alias: &str) -> Result<Session> {
+        Store::key(alias)?;
+        let _rotation = acquire(&store.state, &format!("session-refresh-{alias}")).await?;
+        ensure!(store.binding(alias)?.refresh_expires_at > unix_now()?, "registration refresh credential expired");
         let request = store.begin_refresh(alias)?;
         let url = controller_url(&request.controller_url)?.join("session")?;
         let session: Session = self.post(url, &request, None).await?;
@@ -353,8 +612,33 @@ impl Client {
         Ok(session)
     }
 
+    async fn alias_session(&self, store: &Store, alias: &str, cache: &AliasSession, expected_registration: Option<&str>, expected_base: Option<&Url>) -> Result<Session> {
+        let mut cache = cache.lock().await;
+        let binding = store.binding(alias)?;
+        ensure!(expected_registration.is_none_or(|id| id == binding.registration_id)
+            && expected_base.is_none_or(|base| controller_url(&binding.controller_url).is_ok_and(|current| current == *base)),
+            "controller binding changed during execution");
+        if let Some(session) = cache.as_ref() {
+            if session.registration_id == binding.registration_id
+                && session.credential_generation == binding.credential_generation
+                && session.access_expires_at > unix_now()?.saturating_add(30) {
+                return Ok(session.clone());
+            }
+        }
+        let session = self.refresh(store, alias).await?;
+        ensure!(expected_registration.is_none_or(|id| id == session.registration_id)
+            && expected_base.is_none_or(|base| store.binding(alias).is_ok_and(|binding| controller_url(&binding.controller_url).is_ok_and(|current| current == *base))),
+            "controller binding changed during execution");
+        *cache = Some(session.clone());
+        Ok(session)
+    }
+
     /// Send a zero-capacity heartbeat; never claims discovery or execution readiness.
     pub async fn registration_heartbeat(&self, store: &Store, alias: &str) -> Result<HeartbeatAck> {
+        Store::key(alias)?;
+        let _admit = store.state.lock_shared(&format!("controller-admit-{alias}"))?;
+        let _running = store.state.lock_shared(&format!("controller-run-{alias}"))?;
+        drop(_admit);
         let session = self.refresh(store, alias).await?;
         let (_guard, path) = store.locked(alias)?;
         let binding: Binding = State::read(&path)?;
@@ -371,6 +655,241 @@ impl Client {
             .await?;
         ack.validate(&session.registration_id)?;
         Ok(ack)
+    }
+
+    /// One independently supervised controller. Slot workers share only the
+    /// authenticated session, never another alias's capacity or credentials.
+    pub async fn run_alias(&self, store: &Store, alias: &str, shutdown: Arc<AtomicBool>) -> Result<()> {
+        Store::key(alias)?;
+        let _service = store.state.lock(&format!("alias-service-{alias}"))?;
+        let cache = Arc::new(AliasSession::new(None));
+        let active = Arc::new(AtomicUsize::new(0));
+        let executing = Arc::new(AtomicUsize::new(0));
+        let mut jobs: JoinSet<(usize, Result<bool>)> = JoinSet::new();
+        let mut occupied = HashSet::new();
+        let mut next_admit = std::time::Instant::now();
+        let mut poll_round = 0usize;
+        let mut next_heartbeat = std::time::Instant::now();
+        let mut advertised = None;
+        let mut legacy = false;
+        let mut scoped = false;
+        let mut identity = String::new();
+        let mut blocked = false;
+        let mut auth_rejected = false;
+        let mut status = "connecting";
+        let mut delay = 1u64;
+        let mut last_config: Option<(AliasConfig, Vec<OwnedPolicy>)> = None;
+        loop {
+            while let Some(result) = jobs.try_join_next() {
+                match result {
+                    Ok((slot, result)) => {
+                        occupied.remove(&slot);
+                        if let Err(error) = result {
+                            if let Some(reason) = error.downcast_ref::<ControllerError>() {
+                                if matches!(reason, ControllerError::Rejected(401 | 403)) {
+                                    // An access token may be rejected after rotation. Refresh once
+                                    // at the next heartbeat; a rejected refresh is terminal.
+                                    *cache.lock().await = None;
+                                    next_heartbeat = std::time::Instant::now();
+                                }
+                            }
+                            eprintln!("[alias:{alias}] job operation deferred; durable settlement retained");
+                        }
+                    }
+                    Err(_) => {
+                        // Abort only this alias service on unexpected worker panic;
+                        // its durable records remain available after restart.
+                        shutdown.store(true, Ordering::Release);
+                        eprintln!("[alias:{alias}] worker interrupted; draining alias");
+                    }
+                }
+            }
+            let binding = match store.binding(alias) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    if jobs.is_empty() {
+                        if !store.binding_path(alias)?.try_exists()? || shutdown.load(Ordering::Acquire) { return Ok(()); }
+                        return Err(error);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            };
+            let generation_identity = format!("{}:{}", binding.registration_id, binding.incarnation.as_deref().unwrap_or(""));
+            if identity != generation_identity {
+                identity = generation_identity;
+                *cache.lock().await = None;
+                blocked = false;
+                auth_rejected = false;
+                legacy = false;
+                scoped = false;
+                advertised = None;
+                delay = 1;
+                status = "connecting";
+                next_heartbeat = std::time::Instant::now();
+                next_admit = std::time::Instant::now();
+            }
+            let config = binding.config;
+            // A malformed/unreadable shared policy stops new admission, not
+            // already-running work or durable settlement.
+            let profiles = self.admissible_profiles(store, &config).unwrap_or_default();
+            let policies = profiles.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>();
+            let effective_capacity = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { config.capacity });
+            if shutdown.load(Ordering::Acquire) {
+                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
+                if jobs.is_empty() {
+                    store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "stopped", 0, 0, None, 0)?;
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            // An exclusive admission lock is held by an operator changing
+            // registration. Do not initiate another heartbeat or claim.
+            let admitted = store.state.lock_shared(&format!("controller-admit-{alias}"));
+            if admitted.is_err() {
+                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let running = store.state.lock_shared(&format!("controller-run-{alias}"))?;
+            // Do not let operator replacement race the heartbeat itself.
+            drop(admitted);
+            let current = store.binding(alias)?;
+            if current.registration_id != binding.registration_id || current.incarnation != binding.incarnation
+                || current.controller_url != binding.controller_url || current.config != config {
+                drop(running);
+                continue;
+            }
+            if last_config.as_ref() != Some(&(config.clone(), profiles.clone())) {
+                next_heartbeat = std::time::Instant::now();
+                next_admit = std::time::Instant::now();
+                last_config = Some((config.clone(), profiles.clone()));
+            }
+            if !blocked && std::time::Instant::now() >= next_heartbeat {
+                if binding.refresh_expires_at <= unix_now()? {
+                    blocked = true;
+                    status = "credential_expired";
+                    advertised = None;
+                } else {
+                    let base = controller_url(&binding.controller_url)?;
+                    let session = self.alias_session(store, alias, &cache, Some(&binding.registration_id), Some(&base)).await;
+                    match session {
+                        Ok(session) => {
+                            let endpoint = controller_url(&binding.controller_url)?.join("heartbeat")?;
+                            let count = active.load(Ordering::Acquire);
+                            let ceiling = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped);
+                            let capacity = crate::cli_inference::available_capacity(&store.state, &policies, ceiling, count, scoped);
+                            let body = if legacy { Heartbeat::registration_only(&session.registration_id, env!("CARGO_PKG_VERSION"))? }
+                                else { Heartbeat::runtime(&session.registration_id, env!("CARGO_PKG_VERSION"), capacity, count)? };
+                            let result: Result<HeartbeatAck> = self.post(endpoint.clone(), &body, Some(&session.access_token)).await;
+                            let result = match result {
+                                Err(error) if !legacy && (capacity > 0 || count > 0) &&
+                                    matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::Rejected(400 | 422))) => {
+                                    // A registration-only v1 controller can decline capacity
+                                    // advertisement. Preserve the known v1 zero heartbeat.
+                                    legacy = true;
+                                    let zero = Heartbeat::registration_only(&session.registration_id, env!("CARGO_PKG_VERSION"))?;
+                                    self.post(endpoint, &zero, Some(&session.access_token)).await
+                                }
+                                other => other,
+                            }.and_then(|ack| { ack.validate(&session.registration_id)?; Ok(ack) });
+                            match result {
+                                Ok(ack) => {
+                                    advertised = (!legacy).then_some(capacity);
+                                    status = if profiles.is_empty() { if store.resolved_profiles(&config).is_ok_and(|p| p.is_empty()) { "needs_configuration" } else { "provider_unavailable" } } else if legacy { "connected_legacy" } else { "connected" };
+                                    // A previously legacy controller can opt in after
+                                    // an upgrade without restarting or re-registering.
+                                    if legacy && ack.scoped_poll { legacy = false; }
+                                    let next_scoped = ack.scoped_poll;
+                                    next_heartbeat = std::time::Instant::now() + Duration::from_secs(if scoped != next_scoped { 0 } else { u64::from(ack.poll_after_seconds).clamp(5, 60) });
+                                    scoped = next_scoped;
+                                    delay = 1;
+                                    auth_rejected = false;
+                                }
+                                Err(error) => {
+                                    if matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::Rejected(401 | 403))) {
+                                        *cache.lock().await = None;
+                                        // One rejection triggers refresh. A second rejection
+                                        // after a fresh session is not a transient network error.
+                                        if auth_rejected {
+                                            blocked = true;
+                                            status = "registration_revoked_or_invalid";
+                                            eprintln!("[alias:{alias}] registration authorization rejected; register again");
+                                        } else {
+                                            auth_rejected = true;
+                                            status = "reconnecting";
+                                        }
+                                    } else {
+                                        status = "reconnecting";
+                                    }
+                                    advertised = None;
+                                    next_heartbeat = std::time::Instant::now() + Duration::from_secs(delay);
+                                    delay = (delay * 2).min(60);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::Rejected(401 | 403 | 410))) {
+                                blocked = true;
+                                status = "registration_revoked_or_invalid";
+                                eprintln!("[alias:{alias}] registration revoked or invalid; register again");
+                            } else {
+                                status = "reconnecting";
+                                next_heartbeat = std::time::Instant::now() + Duration::from_secs(delay);
+                                delay = (delay * 2).min(60);
+                            }
+                            advertised = None;
+                        }
+                    }
+                }
+            }
+            drop(running);
+            if !blocked && matches!(status, "connected" | "connected_legacy" | "needs_configuration" | "provider_unavailable") &&
+                std::time::Instant::now() >= next_admit {
+                // Do not count unused capacity as active. Legacy controllers
+                // advertise zero and retain the existing one-claim behavior.
+                let capacity = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { advertised.unwrap_or(0) });
+                let pending = crate::controller_probe::ProbeOutbox::pending_slots(store.state.root(), alias, &binding.registration_id, binding.incarnation.as_deref())?;
+                let mut candidates = pending.clone();
+                if !profiles.is_empty() {
+                    candidates.extend((0..capacity).filter(|slot| !pending.contains(slot)));
+                }
+                for slot in candidates.into_iter().filter(|slot| !occupied.contains(slot)).take(capacity.max(if pending.is_empty() { 0 } else { 1 }).saturating_sub(occupied.len())).collect::<Vec<_>>() {
+                    let client = self.clone();
+                    let root = store.state.root().to_owned();
+                    let alias = alias.to_owned();
+                    let cache = Arc::clone(&cache);
+                    let active = Arc::clone(&active);
+                    let executing = Arc::clone(&executing);
+                    let config = config.clone();
+                    let profiles = profiles.clone();
+                    let registration = binding.registration_id.clone();
+                    let incarnation = binding.incarnation.clone();
+                    let shutdown = Arc::clone(&shutdown);
+                    let scope_start = scoped.then_some(poll_round.wrapping_add(slot));
+                    // Recover old slots even after a capacity reduction, but
+                    // don't poll new work beyond the requested capacity.
+                    let recover_only = slot >= capacity || profiles.is_empty();
+                    occupied.insert(slot);
+                    jobs.spawn(async move {
+                        let result = async {
+                            let store = Store::open(&root)?;
+                            let policies = profiles.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>();
+                            let recovery = AtomicBool::new(true);
+                            let drain = if recover_only { &recovery } else { shutdown.as_ref() };
+                            client.run_slot(&store, &alias, slot, &policies, None, config.max_timeout_seconds,
+                                Some(drain), &cache, Some((&active, &executing)), Some((&registration, incarnation.as_deref(), &config)), scope_start).await
+                        }.await;
+                        (slot, result)
+                    });
+                }
+                poll_round = poll_round.wrapping_add(1);
+                next_admit = std::time::Instant::now() + Duration::from_secs(config.interval_seconds);
+            }
+            store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), status, active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// Claim and run one bounded, explicitly pinned API text canary.
@@ -417,6 +936,13 @@ impl Client {
         max_seconds: u64,
         draining: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool> {
+        let cache = AliasSession::new(None);
+        self.run_slot(store, alias, 0, policies, Some(json_output), max_seconds, draining, &cache, None, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_slot(&self, store: &Store, alias: &str, slot: usize, policies: &[crate::controller_probe::ProbePolicy<'_>],
+        output: Option<bool>, max_seconds: u64, draining: Option<&AtomicBool>, cache: &AliasSession, counts: Option<(&AtomicUsize, &AtomicUsize)>, expected: Option<(&str, Option<&str>, &AliasConfig)>, scope_start: Option<usize>) -> Result<bool> {
         use crate::controller_guard::{GuardState, LeaseUpdate, attempt, supervise};
         use crate::controller_jobs::{ControllerScope, JobLedger};
         use crate::controller_probe::{
@@ -428,19 +954,24 @@ impl Client {
         };
         ensure!((1..=crate::execution::MAX_JOB_SECONDS).contains(&max_seconds), "invalid operator deadline");
         Store::key(alias)?;
-        let _single = store.state.lock(&format!("probe-run-{alias}"))?;
-        let session = self.refresh(store, alias).await?;
-        let base = {
-            let (_guard, path) = store.locked(alias)?;
-            let binding: Binding = State::read(&path)?;
-            ensure!(
-                binding.registration_id == session.registration_id
-                    && binding.credential_generation == session.credential_generation,
-                "controller binding changed before poll"
-            );
-            controller_url(&binding.controller_url)?
-        };
-        let outbox = ProbeOutbox::open(store.state.root())?;
+        // Register/unregister holds exclusive admission, then waits for every
+        // admitted slot. Workers never block other aliases.
+        let _admit = store.state.lock_shared(&format!("controller-admit-{alias}"))?;
+        let _running = store.state.lock_shared(&format!("controller-run-{alias}"))?;
+        let _single = store.state.lock(&if slot == 0 { format!("probe-run-{alias}") } else {
+            format!("slot-run-{}-{slot}", alias_key(alias)) })?;
+        drop(_admit);
+        let binding = store.binding(alias)?;
+        if let Some((registration, incarnation, config)) = expected {
+            if registration != binding.registration_id || incarnation != binding.incarnation.as_deref() || *config != binding.config || self.admissible_profiles(store, &binding.config)?.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>() != policies {
+                return Ok(false);
+            }
+        }
+        let base = controller_url(&binding.controller_url)?;
+        let session = self.alias_session(store, alias, cache, Some(&binding.registration_id), Some(&base)).await?;
+        let outbox = ProbeOutbox::for_slot(store.state.root(), alias, &session.registration_id, binding.incarnation.as_deref(), slot)?;
+        let mut reservation = None;
+        let mut eligible = policies.iter().map(|p| crate::controller_probe::ProbePolicy { profile:p.profile, driver:p.driver, model:p.model }).collect::<Vec<_>>();
         let claim = if let Some(pending) = outbox.load(alias, &session.registration_id)? {
             pending
         } else {
@@ -449,35 +980,74 @@ impl Client {
             if draining.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                 return Ok(false);
             }
-            let poll = PollRequest::new(&session.registration_id)?;
+            let poll = if let Some(start) = scope_start {
+                // Reserve an exact profile before the controller selects work.
+                // Try other profiles if the account is occupied.
+                let mut chosen = None;
+                for offset in 0..policies.len() {
+                    let p = &policies[start.wrapping_add(offset) % policies.len()];
+                    let subset = policies.iter().filter(|q| q.profile == p.profile && q.driver == p.driver)
+                        .map(|q| crate::controller_probe::ProbePolicy { profile:q.profile, driver:q.driver, model:q.model })
+                        .collect::<Vec<_>>();
+                    if let Ok(permit) = crate::cli_inference::reserve_profiles(&store.state, &subset) {
+                        chosen = Some((permit, subset));
+                        break;
+                    }
+                }
+                let Some((permit, subset)) = chosen else { return Ok(false); };
+                reservation = Some(permit);
+                eligible = subset;
+                PollRequest::scoped(&session.registration_id, eligible.iter().map(|p| OwnedPolicy {
+                    profile:p.profile.into(), driver:p.driver.into(), model:p.model.into()
+                }).collect())?
+            } else {
+                let Ok(permit) = crate::cli_inference::reserve_profiles(&store.state, policies) else {
+                    return Ok(false);
+                };
+                reservation = Some(permit);
+                PollRequest::new(&session.registration_id)?
+            };
             let reply = self
                 .post_bytes(
                     base.join(POLL_PATH)?,
                     &poll,
                     Some(&session.access_token),
-                    if json_output { 256 * 1024 } else { 16 * 1024 },
+                    if output == Some(false) { 16 * 1024 } else { 256 * 1024 },
                 )
                 .await?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let Some(claim) = PollResponse::decode(&reply, now)?.claim else {
                 return Ok(false);
             };
-            outbox.save(
+            let scope_denied = scope_start.is_some() &&
+                crate::controller_jobs::parse_unique(claim.offer["request_json"].as_str().context("missing offer request")?)
+                    .ok().and_then(|request| crate::controller_probe::select_policy(&eligible, &request).map(|_| ())).is_none();
+            outbox.save_scoped(
                 alias,
                 &session.registration_id,
                 &claim.offer,
                 &claim.lease_token,
                 claim.lease_expires_at,
+                scope_denied,
             )?;
             outbox
                 .load(alias, &session.registration_id)?
                 .context("missing saved probe claim")?
         };
-        let scope = ControllerScope::new(alias, &session.registration_id)?;
+        if claim.scope_denied { eligible.clear(); }
+        let scope = ControllerScope::with_incarnation(alias, &session.registration_id, binding.incarnation.as_deref())?;
         let ledger = JobLedger::open(store.state.root())?;
         let record = ledger.accept_offer(&scope, &claim.offer)?;
+        // A duplicate concurrent controller claim may refer to an in-flight
+        // job. Do not settle it unknown while the original worker is alive.
+        // Wait asynchronously for the same immutable job to settle; otherwise
+        // simultaneous duplicate tickets repeatedly lose the nonblocking lock
+        // and delay receipt recovery by an entire polling interval per slot.
+        let _job = acquire(&store.state, &format!("probe-job-{}", record.id())).await?;
+        let record = ledger.get(&scope, claim.offer["job_key"].as_str().context("missing job key")?)?
+            .context("missing durable job")?;
+        let _active = ActiveJob::new(counts.map(|(active, _)| active));
         let registration = session.registration_id.clone();
-        let session = tokio::sync::Mutex::new(session);
         let durable = if record.receipt().is_some() {
             record
         } else {
@@ -486,10 +1056,11 @@ impl Client {
                     .as_str()
                     .context("missing durable request")?,
             )?;
-            ensure!(
-                request["output"]["kind"] == if json_output { "json" } else { "text" },
-                "pending job requires a different controller command"
-            );
+            // A unified daemon accepts both existing execution formats. The
+            // legacy one-shot commands still constrain their explicit probe.
+            let json_output = output.unwrap_or(request["output"]["kind"] != "text");
+            ensure!(output.is_none_or(|json| request["output"]["kind"] == if json { "json" } else { "text" }),
+                "pending job requires a different controller command");
             let receipt = if has_probe_start(store.state.root(), record.id())? {
                 error_receipt(
                     &claim.offer,
@@ -502,6 +1073,14 @@ impl Client {
                 // No durable start: do not repeatedly renew an already expired claim.
                 error_receipt(&claim.offer, "failed", "lease_expired_before_execution", "transport", "never")
             } else {
+                if reservation.is_none() {
+                    if let Some(policy) = crate::controller_probe::select_policy(&eligible, &request) {
+                        let Ok(permit) = crate::cli_inference::reserve_profiles(&store.state, &[policy]) else {
+                            return Ok(false);
+                        };
+                        reservation = Some(permit);
+                    }
+                }
                 let original_remaining = claim
                     .lease_expires_at
                     .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
@@ -510,7 +1089,8 @@ impl Client {
                         Duration::from_secs(original_remaining),
                         self.renew_active_lease(
                             store, alias, &base,
-                            &session,
+                            cache,
+                            &registration,
                             &claim,
                             0,
                         ),
@@ -533,9 +1113,16 @@ impl Client {
                 } else {
                     None
                 };
-                let prepared = crate::controller_probe::select_policy(policies, &request)
+                let prepared = crate::controller_probe::select_policy(&eligible, &request)
                     .context("no operator-approved profile, driver and model")
                     .and_then(|policy| {
+                        if expected.is_some() {
+                            let live = store.alias_config(alias)?;
+                            let profiles = self.admissible_profiles(store, &live)?;
+                            let live_policies = profiles.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>();
+                            ensure!(crate::controller_probe::select_policy(&live_policies, &request).is_some(),
+                                "operator profile permission was removed after poll");
+                        }
                         let job = if let Some((_, remaining)) = active_lease {
                             policy.prepare_renewable_json(&claim.offer, remaining.as_secs(), max_seconds)
                         } else { policy.prepare(&claim.offer, original_remaining) }?;
@@ -552,12 +1139,17 @@ impl Client {
                         ),
                         RestartState::New => {
                             let work = async {
+                                let _executing = ActiveJob::new(counts.map(|(_, executing)| executing));
+                                #[cfg(test)]
+                                if let Some(fixture) = &self.1 {
+                                    return fixture.execute(&job).await;
+                                }
                                 if request["mode"] == "cli_agent" {
-                                    crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"]).await
+                                    crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"], reservation.as_ref().context("missing execution reservation")?).await
                                 } else if policy.cli_driver() {
                                     crate::cli_inference::execute(
                                         store.state.root(), &job, policy.driver,
-                                        &request["output"]["json_schema"],
+                                        &request["output"]["json_schema"], reservation.as_ref().context("missing execution reservation")?,
                                     ).await
                                 } else {
                                     execute_once(store.state.root(), &job, policy.driver).await
@@ -566,7 +1158,7 @@ impl Client {
                             let supervised = attempt(Duration::from_secs(job.timeout), async {
                                 if let Some((revision, remaining)) = active_lease {
                                     supervise(work, revision, remaining, Duration::from_secs(10), |last| {
-                                        self.renew_active_lease(store, alias, &base, &session, &claim, last)
+                                        self.renew_active_lease(store, alias, &base, cache, &registration, &claim, last)
                                     }).await
                                 } else {
                                     GuardState::Finished(work.await)
@@ -620,13 +1212,13 @@ impl Client {
             };
             ledger.commit_receipt(&scope, &receipt)?
         };
+        drop(reservation);
         let receipt = durable
             .receipt()
             .context("missing durable probe receipt")?
             .clone();
         let receipt_id = receipt["receipt_id"].as_str().context("missing receipt ID")?.to_owned();
-        let mut session = session.into_inner();
-        self.refresh_if_due(store, alias, &base, &mut session).await?;
+        let session = self.alias_session(store, alias, cache, Some(&registration), Some(&base)).await?;
         let body = ReceiptRequest::new(&registration, &claim.lease_token, receipt)?;
         let ack = match self.post_bytes(base.join(RECEIPT_PATH)?, &body, Some(&session.access_token), 4096).await {
             Ok(ack) => ack,
@@ -636,7 +1228,7 @@ impl Client {
                     // receipt is non-retryable. Retain local receipt evidence;
                     // never report it as accepted or execute its job again.
                     outbox.reject(alias, durable.id(), &receipt_id, *status)?;
-                    eprintln!("Controller rejected receipt (HTTP {status}); local delivery disposition retained for reconciliation.");
+                    eprintln!("[alias:{alias}] Controller rejected receipt (HTTP {status}); local delivery disposition retained for reconciliation.");
                     return Ok(false);
                 }
                 return Err(error);
@@ -647,37 +1239,13 @@ impl Client {
         Ok(true)
     }
 
-    /// Rotate before expiry without changing the registration or lease identity.
-    async fn refresh_if_due(&self, store: &Store, alias: &str, base: &Url, session: &mut Session) -> Result<()> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        if session.access_expires_at <= now.saturating_add(30) {
-            // Do not use an alias that was removed/re-enrolled at another
-            // controller or with a different registration during this claim.
-            let check = |generation: Option<u64>| -> Result<()> {
-                let (_lock, path) = store.locked(alias)?;
-                let binding: Binding = State::read(&path)?;
-                ensure!(controller_url(&binding.controller_url)? == *base
-                    && binding.registration_id == session.registration_id
-                    && generation.is_none_or(|g| binding.credential_generation == g),
-                    "controller binding changed during execution");
-                Ok(())
-            };
-            check(None)?;
-            let next = self.refresh(store, alias).await?;
-            ensure!(next.registration_id == session.registration_id, "registration changed during execution");
-            check(Some(next.credential_generation))?;
-            *session = next;
-        }
-        Ok(())
-    }
-
+    #[allow(clippy::too_many_arguments)]
     async fn renew_active_lease(&self, store: &Store, alias: &str, base: &Url,
-        session: &tokio::sync::Mutex<Session>, claim: &crate::controller_probe::PendingProbe, previous: u64)
+        cache: &AliasSession, registration: &str, claim: &crate::controller_probe::PendingProbe, previous: u64)
         -> crate::controller_guard::LeaseUpdate {
-        let mut session = session.lock().await;
-        if self.refresh_if_due(store, alias, base, &mut session).await.is_err() {
+        let Ok(session) = self.alias_session(store, alias, cache, Some(registration), Some(base)).await else {
             return crate::controller_guard::LeaseUpdate::Unavailable;
-        }
+        };
         let offer = &claim.offer;
         let proof = &claim.lease_token;
         use crate::controller_guard::LeaseUpdate;
@@ -901,10 +1469,10 @@ mod url_tests {
         let outbox = crate::controller_probe::ProbeOutbox::open(&temp.path().join("private")).unwrap();
         outbox.save("test", "registration-a", &offer, "fixture-lease", now+60).unwrap();
         let claim = outbox.load("test", "registration-a").unwrap().unwrap();
-        let session = tokio::sync::Mutex::new(old);
-        let result = client.renew_active_lease(&store,"test", &base, &session, &claim,0).await;
+        let session = AliasSession::new(Some(old));
+        let result = client.renew_active_lease(&store,"test", &base, &session, "registration-a", &claim,0).await;
         assert!(matches!(result, crate::controller_guard::LeaseUpdate::Continue {revision:1,..}));
-        assert_eq!(session.into_inner().credential_generation, 2);
+        assert_eq!(session.into_inner().unwrap().credential_generation, 2);
         server.await.unwrap();
         assert_eq!(store.begin_refresh("test").unwrap().refresh_token,"fixture-new-refresh");
     }
@@ -915,7 +1483,7 @@ mod url_tests {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(&temp.path().join("private")).unwrap();
-        let mut old = Session { version:1, registration_id:"registration-a".into(), credential_generation:1,
+        let old = Session { version:1, registration_id:"registration-a".into(), credential_generation:1,
             token_type:"Bearer".into(), access_token:"fixture-old-access".into(), refresh_token:"fixture-old-refresh".into(),
             access_expires_at:now+10, refresh_expires_at:now+3600 };
         // The current alias belongs to another origin; no refresh request may
@@ -923,7 +1491,8 @@ mod url_tests {
         store.enroll("test", "http://127.0.0.1:23457/runner/v1/", &old).unwrap();
         let client = Client::new().unwrap();
         let previous = controller_url("http://127.0.0.1:23456/runner/v1/").unwrap();
-        let error = client.refresh_if_due(&store,"test",&previous,&mut old).await.unwrap_err();
+        let cache = AliasSession::new(Some(old));
+        let error = client.alias_session(&store,"test",&cache,Some("registration-a"),Some(&previous)).await.unwrap_err();
         assert!(error.to_string().contains("controller binding changed"));
         let (_guard, path) = store.locked("test").unwrap();
         let binding: Binding = State::read(&path).unwrap();
@@ -931,3 +1500,7 @@ mod url_tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "controller/daemon_tests.rs"]
+mod daemon_tests;

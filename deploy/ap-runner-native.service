@@ -1,5 +1,5 @@
 [Unit]
-Description=Runner managed native execution
+Description=Runner unified multi-controller daemon
 Wants=network-online.target
 After=network-online.target
 
@@ -10,9 +10,7 @@ Group=ap-runner
 StateDirectory=ap-runner
 StateDirectoryMode=0700
 UMask=0077
-EnvironmentFile=/etc/ap-runner/native.env
-ExecStartPre=/opt/ap-runner/current/ap-runner controller-heartbeat --state /var/lib/ap-runner --alias ${RUNNER_ALIAS}
-ExecStart=/opt/ap-runner/current/ap-runner controller-json-loop --state /var/lib/ap-runner --alias ${RUNNER_ALIAS} --profile ${RUNNER_PROFILE} --driver ${RUNNER_DRIVER} --model ${RUNNER_MODEL} --continuous --interval-seconds 15
+ExecStart=/opt/ap-runner/current/ap-runner daemon --state /var/lib/ap-runner
 Restart=on-failure
 RestartSec=15s
 RemainAfterExit=yes
@@ -29,3 +27,6 @@ ReadWritePaths=-/opt/ap-runner/managed-runtime/providers
 ProtectHome=yes
 StandardOutput=journal
 StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

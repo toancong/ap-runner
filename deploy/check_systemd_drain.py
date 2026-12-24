@@ -13,7 +13,7 @@ if __name__ == "__main__":
         fixture.write_text(
             "import signal, time\n"
             "def drain(*_):\n"
-            "    print('Acknowledged receipts: 1; drained: true.', flush=True)\n"
+            "    print('Runner drained.', flush=True)\n"
             "    raise SystemExit(0)\n"
             "signal.signal(signal.SIGTERM, drain)\n"
             "open(__file__ + '.ready', 'w').close()\n"

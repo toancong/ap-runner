@@ -122,7 +122,7 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
         "request_sha256": hashlib.sha256(raw.encode()).hexdigest(),
     }
     offer = {"version": 1, "type": "job_offer", "request_json": raw, **correlation}
-    observed = {"heartbeat": 0, "calls": 0, "receipt": None, "renewal": None}
+    observed = {"heartbeat": 0, "legacy_fallback": 0, "calls": 0, "receipt": None, "renewal": None}
     in_flight, finish = Event(), Event()
     heartbeat_in_flight, release_heartbeat = Event(), Event()
     pause_heartbeat = Event()
@@ -163,7 +163,13 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
     def heartbeat(data, auth):
         authorized(auth)
         assert data["version"] == 1 and data["registration_id"] == registration
-        assert data["capacity"] == 0 and data["active"] == 0 and data["providers"] == []
+        assert data["active"] == 0 and data["providers"] == []
+        if data["capacity"] != 0:
+            # Simulate a legacy controller, preserving its explicit rejection
+            # of the expanded heartbeat and checking the attempted capacity.
+            assert data["capacity"] == 1
+            observed["legacy_fallback"] += 1
+            raise FixtureHttpError(400)
         observed["heartbeat"] += 1
         if pause_heartbeat.is_set():
             heartbeat_in_flight.set()
@@ -269,15 +275,16 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
         profile.chmod(0o600)
         alias = ("--alias", "fixture-alias")
         cli("configure-provider", "--name", profile_name, "--file", str(profile))
-        cli("controller-enroll", *alias, "--url", controller + "/runner/v1/", token="fixture-one-use\n")
+        cli("register", *alias, "--capacity", "1", "--url", controller + "/runner/v1/", token="fixture-one-use\n")
         cli("controller-heartbeat", *alias)
         args = (*alias, "--profile", profile_name, "--driver", "openai-compatible",
                 "--model", "fixture-model")
         if expect_no_policy:
             # Continuous service draining during registration heartbeat must not
             # initiate a new poll after the signal, even if no job was claimed.
+            cli("configure", *args)
             pause_heartbeat.set()
-            with subprocess.Popen([str(binary), "controller-json-loop", "--state", str(private), *args, "--continuous"],
+            with subprocess.Popen([str(binary), "daemon", "--state", str(private)],
                     cwd=root, env={"SSL_CERT_FILE": str(root / "ca.pem"), "HOME": str(root)},
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as worker:
                 try:
@@ -290,7 +297,7 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
                     release_heartbeat.set()
                     stdout, stderr = worker.communicate(timeout=15)
                     assert worker.returncode == 0, stderr
-                    assert "Acknowledged receipts: 0; drained: true." in stdout.splitlines(), stdout
+                    assert "Runner drained." in stdout.splitlines(), stdout
                     assert not polls, "new poll started after the drain signal"
                 finally:
                     release_heartbeat.set()
@@ -300,7 +307,7 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
             cli("controller-json-once", *args)
             assert len(polls) == 1
             assert stat.S_IMODE(private.stat().st_mode) == 0o700
-            assert observed["heartbeat"] == 2 and observed["renewal"]
+            assert observed["heartbeat"] == 2 and observed["legacy_fallback"] == 0 and observed["renewal"], "unavailable profile must advertise zero, not trigger legacy fallback"
             assert observed["receipt"] and observed["calls"] == 0
             # New independent offer. First exact receipt delivery is transiently
             # unavailable, then the controller declares a terminal conflict.
@@ -313,11 +320,18 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
                 cwd=root, env={"SSL_CERT_FILE": str(root / "ca.pem"), "HOME": str(root)},
                 capture_output=True, text=True, timeout=25)
             assert rejected.returncode != 0
-            assert (private / "probe-outbox-fixture-alias.json").is_file()
+            # A new binding has its own durable incarnation and slot-zero
+            # ticket; legacy top-level paths are retained only for migration.
+            binding = json.loads((private / "binding-fixture-alias.json").read_text())
+            slot = private / "controller-outboxes" / "fixture-alias" / binding["incarnation"] / registration / "slot-0"
+            outbox = slot / "probe-outbox-fixture-alias.json"
+            assert outbox.is_file() and stat.S_IMODE(outbox.stat().st_mode) == 0o600
+            assert json.loads(outbox.read_text())["registration_id"] == registration
+            assert not (private / "probe-outbox-fixture-alias.json").exists()
             cli("controller-json-once", *args)
             assert len(receipt_attempts) == 2 and receipt_attempts[0] == receipt_attempts[1]
-            assert not (private / "probe-outbox-fixture-alias.json").exists()
-            dispositions = list(private.glob("probe-rejected-fixture-alias-*.json"))
+            assert not outbox.exists()
+            dispositions = list(slot.glob("probe-rejected-fixture-alias-*.json"))
             assert len(dispositions) == 1
             assert json.loads(dispositions[0].read_text()) == {"receipt_id":receipt_attempts[0]["receipt_id"], "http_status":409, "accepted":False}
             cli("controller-json-once", *args)
@@ -350,7 +364,7 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
             assert [r["job_key"] for r in scripted_results] == ["job-long-api", "job-cli", "job-unapproved"]
             assert [r["error"]["code"] for r in scripted_results] == ["managed_agent_unavailable", "managed_agent_unavailable", "probe_policy_denied"]
             assert observed["calls"] == 0
-            print("Pass: TLS enrollment, heartbeat, renewed long job, multi-profile dispatch, managed-policy refusal, drain before claim, exact receipt retry and terminal conflict recovery; zero provider calls.")
+            print("Pass: TLS enrollment, heartbeat, renewed long job, multi-profile dispatch, managed-policy refusal, zero capacity without a policy, drain before claim, exact receipt retry and terminal conflict recovery; zero provider calls.")
             return
         with subprocess.Popen(
             [str(binary), "controller-json-loop", "--state", str(private), *args],

@@ -66,6 +66,7 @@ fn worker_application(managed: Option<laravel_ai::ProviderConfig>) -> Applicatio
 /// Call this from a synchronous entrypoint before starting another Tokio runtime.
 pub fn run_cli() -> ExitCode {
     if std::env::var("RUNNER_PROVIDER_STDIN").as_deref() != Ok("1") {
+        if let Some(status) = service_user_command() { return status; }
         return application().run();
     }
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("execute-job"))
@@ -81,4 +82,30 @@ pub fn run_cli() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+// Native operation on the default state must use the same dedicated user as
+// systemd. Root setup/service control stays root; custom state paths and
+// compatibility diagnostics keep their explicit operator-selected identity.
+fn service_user_command() -> Option<ExitCode> {
+    if unsafe { libc::geteuid() } != 0 { return None; }
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let command = arguments.first()?.to_str()?;
+    if !matches!(command, "register" | "unregister" | "configure" | "status" | "doctor" | "daemon")
+        || arguments.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return None;
+    }
+    let mut state = None;
+    for (index, arg) in arguments.iter().enumerate() {
+        if arg == "--state" { state = arguments.get(index + 1).map(|v| v.to_string_lossy()); }
+        else if let Some(value) = arg.to_str().and_then(|v| v.strip_prefix("--state=")) { state = Some(value.into()); }
+    }
+    if state.as_deref().is_some_and(|value| std::path::Path::new(value) != std::path::Path::new("/var/lib/ap-runner")) { return None; }
+    let result = std::env::current_exe().and_then(|binary| std::process::Command::new("/usr/sbin/runuser")
+        .args(["-u", "ap-runner", "--"]).arg(binary).args(&arguments).status());
+    Some(match result {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(_) => { eprintln!("Run setup first or execute this command as the dedicated Runner user."); ExitCode::FAILURE }
+    })
 }

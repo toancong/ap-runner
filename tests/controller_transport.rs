@@ -92,3 +92,13 @@ fn duplicate_wire_fields_are_rejected_before_dispatch() {
     assert!(PollResponse::decode(raw.as_bytes(), NOW).is_err());
     assert!(ReceiptAck::decode(br#"{"version":1,"version":1,"accepted":true}"#).is_err());
 }
+
+#[test]
+fn scoped_poll_can_carry_only_explicit_admitted_profile_models() {
+    use ap_runner::controller_transport::PollRequest;
+    let payload = br#"{"version":1,"registration_id":"reg","profiles":[{"profile":"local","driver":"codex","model":"*"}]}"#;
+    let request = PollRequest::decode(payload).unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap()["profiles"][0]["profile"], "local");
+    assert!(PollRequest::decode(br#"{"version":1,"registration_id":"reg","profiles":[]}"#).is_err());
+    assert!(PollRequest::decode(br#"{"version":1,"registration_id":"reg","profiles":[{"profile":"../escape","driver":"codex","model":"*"}]}"#).is_err());
+}

@@ -35,5 +35,23 @@ class SessionContractTest(unittest.TestCase):
                 self.assertFalse(self.validator.is_valid(payload))
 
 
+    def test_expanded_heartbeat_preserves_legacy_and_allows_capacity_reduction(self):
+        schema = json.loads((self.path / "heartbeat.schema.json").read_text())
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        heartbeat = {"version": 1, "registration_id": "controller-registration",
+                     "runner_version": "1.0.0", "capacity": 0, "active": 0, "providers": []}
+        validator.validate(heartbeat)
+        validator.validate({**heartbeat, "capacity": 4, "active": 4})
+        validator.validate({**heartbeat, "capacity": 2, "active": 4})
+        validator.validate({**heartbeat, "capacity": 0, "active": 4})
+        ack = {"version": 1, "registration_id": "controller-registration", "poll_after_seconds": 5}
+        validator.validate(ack)
+        validator.validate({**ack, "scoped_poll": True})
+        self.assertFalse(validator.is_valid({**ack, "scoped_poll": None}))
+        for invalid in [{"capacity": 257}, {"active": -1}, {"providers": ["unverified"]}, {"version": 2}]:
+            self.assertFalse(validator.is_valid({**heartbeat, **invalid}))
+
+
 if __name__ == "__main__":
     unittest.main()
