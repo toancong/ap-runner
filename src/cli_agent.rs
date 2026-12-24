@@ -163,7 +163,7 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
         "provider native sandbox is not supported for workspace jobs"
     );
     let state = State::open(root)?;
-    let _subscription = state.lock("cli-subscription")?;
+    let _subscription = cli_inference::subscription_lock(&state, &job.provider)?;
     let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE, crate::managed_network::Route::NativeCli).await?
     else {
         return Ok(cli_inference::missing_managed());

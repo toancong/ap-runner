@@ -93,7 +93,7 @@ def fetch_release(releases, tag, source, digest):
 
 
 class NativeUnit:
-    def __init__(self, drain_seconds=180):
+    def __init__(self, drain_seconds=3720):
         self.drain_seconds = drain_seconds
 
     def show(self):

@@ -1,7 +1,7 @@
 //! Bounded, explicitly operator-pinned API inference. No autonomous work loop.
 use crate::{
     controller_jobs::parse_unique,
-    execution::{Job, Provider},
+    execution::{Job, Provider, MAX_JOB_SECONDS},
     state::State,
 };
 use anyhow::{Context, Result, ensure};
@@ -9,10 +9,20 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Stdio};
 use tokio::io::AsyncWriteExt;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProbePolicy<'a> {
     pub profile: &'a str,
     pub driver: &'a str,
     pub model: &'a str,
+}
+
+/// Select the exact locally approved tuple; the wire cannot supply new policy.
+pub fn select_policy<'a, 'b>(policies: &'a [ProbePolicy<'b>], request: &Value) -> Option<&'a ProbePolicy<'b>> {
+    let provider = &request["provider"];
+    if provider["resolution"]["type"] != "local_profile" { return None; }
+    policies.iter().find(|policy| provider["driver"] == policy.driver
+        && provider["model"] == policy.model && provider["resolution"]["ref"] == policy.profile)
 }
 
 const JSON_INPUT_BYTES: usize = 64 * 1024;
@@ -77,7 +87,18 @@ impl ProbePolicy<'_> {
     /// Prepare one pinned inference for a JSON object candidate.
     /// The controller validates the result independently of provider enforcement.
     pub fn prepare_json(&self, offer: &Value, lease_seconds: u64) -> Result<Job> {
+        self.prepare_json_policy(offer, lease_seconds, 120, false)
+    }
+
+    /// A supervised job has an independent operator deadline. A live initial
+    /// lease and continued authenticated renewals are still mandatory.
+    pub fn prepare_renewable_json(&self, offer: &Value, lease_seconds: u64, max_seconds: u64) -> Result<Job> {
+        self.prepare_json_policy(offer, lease_seconds, max_seconds, true)
+    }
+
+    fn prepare_json_policy(&self, offer: &Value, lease_seconds: u64, max_seconds: u64, renewable: bool) -> Result<Job> {
         State::validate_id(self.profile)?;
+        ensure!((1..=MAX_JOB_SECONDS).contains(&max_seconds), "invalid operator deadline");
         let encoded = offer["request_json"].as_str().context("missing request")?;
         ensure!(
             encoded.len() <= 128 * 1024,
@@ -119,9 +140,9 @@ impl ProbePolicy<'_> {
             .context("missing token bound")?;
         let timeout = ms / 1000;
         ensure!(
-            (1..=120).contains(&timeout)
+            (1..=max_seconds).contains(&timeout)
                 && ms == timeout * 1000
-                && timeout.saturating_add(5) <= lease_seconds
+                && (if renewable { lease_seconds > 5 } else { timeout.saturating_add(5) <= lease_seconds })
                 && (1..=8192).contains(&tokens)
                 && limits["max_steps"] == 1,
             "structured inference exceeds runtime, lease or output limits"

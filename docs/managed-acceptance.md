@@ -79,3 +79,48 @@ accessible checkout; see the test file for required `RUNNER_ACCEPTANCE_*`
 variables. Do not set real credentials in test logs or CI variables. The provider
 account must already have been configured through its official local auth flow.
 Checks that cannot run are acceptance pending, not successful.
+
+## Controller limits and account concurrency
+
+The current v1 heartbeat intentionally describes registration only (zero
+capacity, zero active, empty providers). The current poll/renew/receipt
+transport admits one leased attempt per registration and JSON/text results;
+manifest references are not binary transfer, tool authorization or credential
+resolution. Do not advertise unsupported capacity or send credentials or
+binary as JSON. A compatible controller contract must define authenticated
+multi-lease admission, capability negotiation, lease-bound input/output artifact
+transfer, per-action grant checks and credential resolution before these remote
+features can be enabled. The local Runner worker capacity is not controller
+capacity. These restrictions do not require changing the native sandbox.
+
+A JSON polling job may request a whole-second deadline up to 3600 seconds;
+`--max-timeout-seconds` sets a smaller operator cap. A live renewal is required
+before execution, and the job is stopped on cancellation, fencing, expired
+lease or lost authenticated renewal; access credentials rotate before expiry
+while retaining the original registration/lease identity. The original
+15-second text probe and the single-lease API remain bounded. Trusted NsJail
+CPU and filesystem limits still apply independently of elapsed-time limits.
+The service and updater allow the full job cap plus a settlement margin before
+forced stop or aborted update; operators lowering the cap may lower these
+limits together.
+
+Local account locks remain exclusive by default. For a host whose administrator
+has positively identified distinct subscription accounts and distinct dedicated
+provider homes, optionally install a root-owned regular file
+`/etc/ap-runner/cli-account-groups.json`, e.g. `{"coding":"account-a","review":"account-b","other-coding":"account-a"}`.
+Group names are opaque labels, never account identifiers or secrets. Map all
+profiles sharing a credential or account to the same group. Omitting a profile
+retains the global exclusive lock, including against explicitly grouped profiles.
+Use the same private service state for every concurrent worker. Drain all
+workers before changing this trusted file, changing accounts, or revalidation.
+Never infer account identity by extracting vendor credentials. Group locks
+allow separate registrations to execute independently; they do not permit
+parallel leases on one registration or increase wire capacity.
+
+The opt-in `real_codex_native_sandbox` test verifies the locally available
+nested sandbox proof. `real_claude_local_readiness` and
+`real_agy_local_readiness` verify the actual outer jail, local executable and
+authentication, and require a truthful pending-native-boundary indication.
+They do not pass the live nested-tool gate. The corresponding
+`live_claude_subscription` and `live_agy_subscription` tests retain the separate
+explicit billable workspace challenge.

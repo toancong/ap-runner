@@ -91,12 +91,12 @@ async fn controller_probe(
 #[command("controller-json-once")]
 async fn controller_json_once(
     #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
-    #[arg(long)] driver: String, #[arg(long)] model: String, console: &mut Console,
+    #[arg(long)] driver: String, #[arg(long)] model: String, #[arg(long)] max_timeout_seconds: Option<u64>, console: &mut Console,
 ) -> laravel::Result<()> {
     let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
     let client = crate::controller::Client::new().map_err(failure)?;
     let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
-    let sent = client.run_json_job(&store, &alias, &policy).await.map_err(failure)?;
+    let sent = client.run_json_job_with_limit(&store, &alias, &policy, max_timeout_seconds.unwrap_or(crate::execution::MAX_JOB_SECONDS)).await.map_err(failure)?;
     if sent { console.line("One JSON-job receipt acknowledged; inspect its outcome at the controller."); }
     else { console.line("No job was available."); }
     Ok(())
@@ -108,14 +108,16 @@ async fn controller_json_loop(
     #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
     #[arg(long)] driver: String, #[arg(long)] model: String, #[arg(long)] max_jobs: Option<u16>,
     #[arg(long)] idle_polls: Option<u16>, #[arg(long)] interval_seconds: Option<u64>,
-    #[arg(long)] continuous: bool, console: &mut Console,
+    #[arg(long)] continuous: bool, #[arg(long)] additional_profiles: Option<String>,
+    #[arg(long)] max_timeout_seconds: Option<u64>, console: &mut Console,
 ) -> laravel::Result<()> {
     async fn run(
-        state: String, alias: &str, policy: &crate::controller_probe::ProbePolicy<'_>,
-        max_jobs: u16, idle_polls: u16, interval_seconds: u64,
+        state: String, alias: &str, policies: &[crate::controller_probe::ProbePolicy<'_>],
+        max_jobs: u16, idle_polls: u16, interval_seconds: u64, max_timeout_seconds: u64,
     ) -> Result<crate::controller_guard::LoopSummary> {
         ensure!(((max_jobs == 0 && idle_polls == 0) || ((1..=64).contains(&max_jobs) && (1..=20).contains(&idle_polls)))
-            && (5..=120).contains(&interval_seconds), "invalid controller loop bounds");
+            && (5..=120).contains(&interval_seconds)
+            && (1..=crate::execution::MAX_JOB_SECONDS).contains(&max_timeout_seconds), "invalid controller loop bounds");
         let store = crate::controller::Store::open(PathBuf::from(state).as_path())?;
         let client = crate::controller::Client::new()?;
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -137,11 +139,33 @@ async fn controller_json_loop(
                     // Registration-only heartbeat keeps the existing v1 wire
                     // contract. It never advertises unverified capacity.
                     if heartbeat_due { client.registration_heartbeat(store, alias).await?; }
-                    client.run_json_job_until_drain(store, alias, policy, draining).await
+                    client.run_json_job_until_drain(store, alias, policies, max_timeout_seconds, draining).await
                 }
             }).await
     }
     let policy=crate::controller_probe::ProbePolicy{profile:&profile,driver:&driver,model:&model};
+    let mut policies = vec![policy];
+    // The optional file is an operator-owned allowlist of exact tuples, not a
+    // controller-supplied workspace, credential or capability registry.
+    let additional = match additional_profiles {
+        Some(path) => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::fs::File::open(path).and_then(|file| file.take(65537).read_to_string(&mut text)).map_err(|_| laravel::Error::msg("Cannot read additional profile allowlist."))?;
+            if text.len() > 65536 { return Err(laravel::Error::msg("Profile allowlist is too large.")); }
+            text
+        }
+        None => "[]".to_owned(),
+    };
+    let extra: Vec<crate::controller_probe::ProbePolicy<'_>> = serde_json::from_str(&additional).map_err(|_| laravel::Error::msg("Invalid additional profile allowlist."))?;
+    if extra.len() > 63 { return Err(laravel::Error::msg("Too many additional profiles.")); }
+    policies.extend(extra);
+    for item in &policies {
+        State::validate_id(item.profile).map_err(failure)?;
+        if item.driver.trim().is_empty() || item.model.trim().is_empty() || item.driver.len() > 128 || item.model.len() > 256 {
+            return Err(laravel::Error::msg("Invalid profile driver or model."));
+        }
+    }
     if continuous && (max_jobs.is_some() || idle_polls.is_some()) {
         return Err(laravel::Error::msg("--continuous cannot be combined with job or idle caps."));
     }
@@ -150,8 +174,8 @@ async fn controller_json_loop(
         return Err(laravel::Error::msg("Controller loop caps must be positive."));
     }
     let (max_jobs, idle_polls) = if continuous { (0, 0) } else { (max_jobs.unwrap_or(8), idle_polls.unwrap_or(3)) };
-    let summary=run(state,&alias,&policy,max_jobs,idle_polls,
-        interval_seconds.unwrap_or(15)).await.map_err(failure)?;
+    let summary=run(state,&alias,&policies,max_jobs,idle_polls,
+        interval_seconds.unwrap_or(15),max_timeout_seconds.unwrap_or(crate::execution::MAX_JOB_SECONDS)).await.map_err(failure)?;
     console.line(format!("Acknowledged receipts: {}; drained: {}.",summary.completed,summary.drained));
     Ok(())
 }

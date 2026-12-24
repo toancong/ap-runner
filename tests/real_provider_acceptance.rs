@@ -48,7 +48,13 @@ fn native(driver: &str, live: bool) {
                 "Doctor did not verify the random challenge with native file tools");
     } else {
         assert!(text.contains("Authenticated locally"), "native local authentication not verified");
-        assert!(text.contains("Native sandbox canary passed"), "nested sandbox canary not verified");
+        if driver == "codex" {
+            assert!(text.contains("Native sandbox canary passed"), "nested sandbox canary not verified");
+        } else {
+            assert!(text.contains("Nested native boundary requires explicit live acceptance; no readiness claim."),
+                    "local diagnostics must not misrepresent live nested sandbox evidence");
+            assert!(!text.contains("Native sandbox canary passed"));
+        }
         assert!(!text.contains("Live workspace challenge passed."), "unexpected billable verification");
     }
 }
@@ -57,11 +63,11 @@ fn native(driver: &str, live: bool) {
 #[ignore = "requires operator-installed/authenticated Codex and real managed Linux runtime"]
 fn real_codex_native_sandbox() { native("codex", false); }
 #[test]
-#[ignore = "requires operator-installed/authenticated Claude and real managed Linux runtime"]
-fn real_claude_native_sandbox() { native("claude", false); }
+#[ignore = "requires operator-installed/authenticated Claude and real outer NsJail; nested tool proof is live-only"]
+fn real_claude_local_readiness() { native("claude", false); }
 #[test]
-#[ignore = "requires operator-installed/authenticated AGY and real managed Linux runtime"]
-fn real_agy_native_sandbox() { native("agy", false); }
+#[ignore = "requires operator-installed/authenticated AGY and real outer NsJail; nested tool proof is live-only"]
+fn real_agy_local_readiness() { native("agy", false); }
 #[test]
 #[ignore = "billable explicit Codex subscription acceptance; requires configured model"]
 fn live_codex_subscription() { native("codex", true); }

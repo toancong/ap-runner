@@ -141,3 +141,21 @@ fn native_acceptance_is_exact_profile_model_and_driver() {
     assert!(!acceptance_matches(&accepted, "original", "claude", "fixture"));
     assert!(!acceptance_matches(&accepted, "original", "agy", "other"));
 }
+
+#[test]
+fn explicit_independent_account_groups_can_overlap_but_shared_or_unknown_accounts_cannot() {
+    let root = tempfile::tempdir().unwrap();
+    let state = State::open(&root.path().join("private")).unwrap();
+    let a = lock_subscription_group(&state, Some("account-a")).unwrap();
+    let b = lock_subscription_group(&state, Some("account-b")).unwrap();
+    assert!(lock_subscription_group(&state, Some("account-a")).is_err());
+    assert!(lock_subscription_group(&state, None).is_err());
+    assert!(state.lock("cli-subscription").is_err(), "configuration cannot change mid-job");
+    drop(a);
+    drop(b);
+    let unknown = lock_subscription_group(&state, None).unwrap();
+    assert!(lock_subscription_group(&state, Some("account-b")).is_err());
+    drop(unknown);
+    assert!(lock_subscription_group(&state, Some("account-b")).is_ok());
+    assert!(lock_subscription_group(&state, Some("../escape")).is_err());
+}

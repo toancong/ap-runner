@@ -105,7 +105,7 @@ pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str, route: Route
         matches!(cwd, "/runner-output" | "/workspace"),
         "unknown jail cwd"
     );
-    ensure!((1..=120).contains(&timeout), "invalid jail deadline");
+    ensure!((1..=crate::execution::MAX_JOB_SECONDS).contains(&timeout), "invalid jail deadline");
     Ok(build_jail(profile, timeout, cwd, route).await.ok())
 }
 

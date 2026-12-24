@@ -129,6 +129,8 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
     receipt_statuses, receipt_attempts = [], []
     terminal_conflict = Event()
     polls = []
+    scripted_offers = []
+    scripted_results = []
     registration, proof = "fixture-registration", "fixture-proof"
     session = {"generation": 0}
 
@@ -201,11 +203,8 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
         assert receipt["type"] == "job_receipt"
         if expect_no_policy:
             assert receipt["outcome"] == "failed"
-            assert receipt["error"] == {
-                "code": "managed_agent_unavailable",
-                "category": "runtime",
-                "recovery": "operator_action",
-            }
+            expected = ("probe_policy_denied", "validation") if offer["job_key"] == "job-unapproved" else ("managed_agent_unavailable", "runtime")
+            assert receipt["error"] == {"code": expected[0], "category": expected[1], "recovery": "operator_action"}
             assert "result" not in receipt and "usage" not in receipt
         else:
             assert receipt["outcome"] == "completed"
@@ -219,6 +218,12 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
                 terminal_conflict.set()
             raise FixtureHttpError(status)
         observed["receipt"] = receipt
+        if scripted_offers:
+            scripted_results.append(receipt)
+            next_offer = scripted_offers.pop(0)
+            correlation.update({key: next_offer[key] for key in correlation})
+            offer.update(next_offer)
+            observed["receipt"] = observed["renewal"] = None
         return {"version": 1, "accepted": True}
 
     def infer(data, _auth):
@@ -317,7 +322,35 @@ def check(binary, root, *, profile_name, provider_bind, expect_no_policy):
             assert json.loads(dispositions[0].read_text()) == {"receipt_id":receipt_attempts[0]["receipt_id"], "http_status":409, "accepted":False}
             cli("controller-json-once", *args)
             assert len(polls) == 3 and observed["calls"] == 0
-            print("Pass: TLS enrollment, heartbeat, lease renewal, managed-policy refusal, drain before claim, exact receipt retry and terminal conflict recovery; zero provider calls.")
+            # Same service, consecutive approved API and CLI tuples, followed
+            # by an unapproved model. None may invoke a provider without its
+            # managed profile; policy denial must remain distinguishable.
+            terminal_conflict.clear()
+            cli_profile = profile_name + "-cli"
+            assert not Path("/etc/ap-runner/cli-agents", cli_profile + ".cfg").exists()
+            def next_offer(key, descriptor):
+                encoded = json.dumps(descriptor, separators=(",", ":"))
+                return {"version":1,"type":"job_offer","job_key":key,"attempt_id":key,
+                        "request_json":encoded,"request_sha256":hashlib.sha256(encoded.encode()).hexdigest()}
+            api_request = dict(request)
+            api_request["limits"] = {"timeout_ms":900_000,"max_steps":1,"max_output_tokens":64}
+            first = next_offer("job-long-api", api_request)
+            cli_req = dict(request)
+            cli_req.update(mode="cli_agent", provider={"driver":"codex","model":"fixture-cli-model","resolution":{"type":"local_profile","ref":cli_profile}},workspace={"ref":"job-scratch","access":"read_write"})
+            bad = dict(cli_req)
+            bad["provider"] = dict(cli_req["provider"],model="unapproved")
+            scripted_offers[:] = [next_offer("job-cli", cli_req), next_offer("job-unapproved", bad)]
+            correlation.update({key: first[key] for key in correlation})
+            offer.update(first)
+            observed["receipt"] = observed["renewal"] = None
+            allowlist = root / "allowlist.json"
+            allowlist.write_text(json.dumps([{"profile":cli_profile,"driver":"codex","model":"fixture-cli-model"}]))
+            cli("controller-json-loop", *args, "--additional-profiles", str(allowlist), "--max-jobs", "3", "--interval-seconds", "5", "--max-timeout-seconds", "1200")
+            scripted_results.append(observed["receipt"])
+            assert [r["job_key"] for r in scripted_results] == ["job-long-api", "job-cli", "job-unapproved"]
+            assert [r["error"]["code"] for r in scripted_results] == ["managed_agent_unavailable", "managed_agent_unavailable", "probe_policy_denied"]
+            assert observed["calls"] == 0
+            print("Pass: TLS enrollment, heartbeat, renewed long job, multi-profile dispatch, managed-policy refusal, drain before claim, exact receipt retry and terminal conflict recovery; zero provider calls.")
             return
         with subprocess.Popen(
             [str(binary), "controller-json-loop", "--state", str(private), *args],

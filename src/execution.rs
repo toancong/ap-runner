@@ -72,6 +72,7 @@ pub struct Job {
     #[serde(default)]
     pub external_inference: bool,
 }
+pub(crate) const MAX_JOB_SECONDS: u64 = 3600;
 fn default_timeout() -> u64 { 120 }
 fn default_steps() -> u32 { 20 }
 
@@ -94,7 +95,7 @@ impl Job {
     pub fn validate(&self) -> Result<()> {
         State::validate_id(&self.provider)?;
         ensure!(!self.model.trim().is_empty() && !self.input.trim().is_empty(), "missing model or input");
-        ensure!((1..=3600).contains(&self.timeout) && (1..=100).contains(&self.max_steps), "invalid execution limits");
+        ensure!((1..=MAX_JOB_SECONDS).contains(&self.timeout) && (1..=100).contains(&self.max_steps), "invalid execution limits");
         ensure!(self.max_tokens != Some(0), "invalid token limit");
         ensure!(self.temperature.is_none_or(|t| t.is_finite() && (0.0..=2.0).contains(&t)), "invalid temperature");
         ensure!(self.top_p.is_none_or(|p| p.is_finite() && (0.0..=1.0).contains(&p)), "invalid top_p");

@@ -253,6 +253,52 @@ exec "$@""#, "runner-native-boundary"])
 }
 pub(crate) use crate::managed_jail::Process;
 
+// Default: exclusive lock for any unclassified account, compatible with old
+// profiles. Explicit groups may share the global guard, but never each other's
+// exclusive group lock. Only an administrator may assert distinct accounts.
+pub(crate) struct SubscriptionGuard {
+    _global: fs::File,
+    _account: Option<fs::File>,
+}
+
+fn lock_subscription_group(state: &State, group: Option<&str>) -> Result<SubscriptionGuard> {
+    let (global, account) = match group {
+        Some(group) => {
+            State::validate_id(group)?;
+            ensure!(group.len() <= 64, "invalid account group");
+            let global = state.lock_shared("cli-subscription")?;
+            let account = state.lock(&format!("cli-account-{group}"))?;
+            (global, Some(account))
+        }
+        None => (state.lock("cli-subscription")?, None),
+    };
+    Ok(SubscriptionGuard { _global: global, _account: account })
+}
+
+pub(crate) fn subscription_lock(state: &State, profile: &str) -> Result<SubscriptionGuard> {
+    State::validate_id(profile)?;
+    let path = Path::new("/etc/ap-runner/cli-account-groups.json");
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return lock_subscription_group(state, None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    ensure!(managed_jail::operator_file(path)? == path, "untrusted account group policy");
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    fs::File::open(path)?.take(65537).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 65536, "account group policy too large");
+    let value = parse_unique(std::str::from_utf8(&bytes)?)?;
+    let groups = value.as_object().context("invalid account group policy")?;
+    for (name, group) in groups {
+        State::validate_id(name)?;
+        let group = group.as_str().context("invalid account group")?;
+        State::validate_id(group)?;
+        ensure!(group.len() <= 64, "invalid account group");
+    }
+    lock_subscription_group(state, groups.get(profile).and_then(Value::as_str))
+}
+
 fn profile_path(root: &State, name: &str) -> Result<PathBuf> {
     root.path("cli-providers", name)
 }
@@ -321,7 +367,7 @@ pub(crate) struct NativePreflight {
 
 pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Result<NativePreflight> {
     let state = State::open(root).context("Use a private --state owned by the Runner user.")?;
-    let _guard = state.lock("cli-subscription").context("Account is busy; retry when idle.")?;
+    let _guard = subscription_lock(&state, &job.provider).context("Account is busy; retry when idle.")?;
     let profile = load_profile(&state, &job.provider, driver)
         .context("Unavailable: integrate the installed CLI using managed_setup.py apply --cli first.")?;
     let jail = managed_jail::prepare(&job.provider, 15, WORKSPACE, crate::managed_network::Route::NativeCli)
@@ -532,7 +578,7 @@ pub(crate) async fn cli_auth(root: &Path, name: &str, driver: &str, action: &str
     }
     const TIMEOUT: u64 = 120;
     let state = State::open(root).context("Configure the dedicated Runner state first.")?;
-    let _subscription = state.lock("cli-subscription")
+    let _subscription = subscription_lock(&state, name)
         .context("The CLI account is busy or the Runner state is not writable.")?;
     let profile = load_profile(&state, name, driver)
         .context("Integrate the installed CLI into its dedicated managed runtime first.")?;
@@ -593,7 +639,7 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
         _ => return Ok(missing_managed()),
     };
     let state = State::open(root)?;
-    let _subscription = state.lock("cli-subscription")?;
+    let _subscription = subscription_lock(&state, &job.provider)?;
     let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE, route).await? else {
         return Ok(missing_managed());
     };

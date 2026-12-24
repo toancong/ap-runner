@@ -122,7 +122,7 @@ For a short attended polling session, use the same profile options with
 SIGTERM or SIGINT before exiting rather than claiming more work. JSON jobs
 require an authenticated lease renewal before starting and renew during work;
 a fence stops the local execution and uncertain provider outcomes are never
-replayed automatically. Use `--continuous` instead of job and idle caps for a service-managed polling loop; it keeps the same single-job admission, deadline, outbox and graceful drain. This remains one registration and one job at a time.
+replayed automatically. Use `--continuous` instead of job and idle caps for a service-managed polling loop; it keeps the same single-job admission, deadline, outbox and graceful drain. This remains one registration and one job at a time. The local operator can add exact profile/driver/model tuples with `--additional-profiles /path/to/allowlist.json` (a JSON array of objects with `profile`, `driver`, `model` strings); the existing three flags remain the primary tuple. The offer selects only a matching approved tuple, never a new profile or mode privilege. Long renewable JSON jobs honor `--max-timeout-seconds` (default 3600, limited by local policy and active lease).
 
 See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
 
