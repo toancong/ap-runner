@@ -680,6 +680,7 @@ impl Client {
         let mut status = "connecting";
         let mut delay = 1u64;
         let mut last_config: Option<(AliasConfig, Vec<OwnedPolicy>)> = None;
+        let mut last_pressure = None;
         loop {
             while let Some(result) = jobs.try_join_next() {
                 match result {
@@ -735,7 +736,15 @@ impl Client {
             // already-running work or durable settlement.
             let profiles = self.admissible_profiles(store, &config).unwrap_or_default();
             let policies = profiles.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>();
-            let effective_capacity = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { config.capacity });
+            let ready = crate::resources::admission_ready(store.state.root());
+            if last_pressure != Some(ready) {
+                next_heartbeat = std::time::Instant::now();
+                next_admit = std::time::Instant::now();
+                last_pressure = Some(ready);
+            }
+            let effective_capacity = if ready {
+                crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { config.capacity })
+            } else { active.load(Ordering::Acquire) };
             if shutdown.load(Ordering::Acquire) {
                 store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
                 if jobs.is_empty() {
@@ -780,7 +789,9 @@ impl Client {
                             let endpoint = controller_url(&binding.controller_url)?.join("heartbeat")?;
                             let count = active.load(Ordering::Acquire);
                             let ceiling = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped);
-                            let capacity = crate::cli_inference::available_capacity(&store.state, &policies, ceiling, count, scoped);
+                            let capacity = if ready {
+                                crate::cli_inference::available_capacity(&store.state, &policies, ceiling, count, scoped)
+                            } else { count };
                             let body = if legacy { Heartbeat::registration_only(&session.registration_id, env!("CARGO_PKG_VERSION"))? }
                                 else { Heartbeat::runtime(&session.registration_id, env!("CARGO_PKG_VERSION"), capacity, count)? };
                             let result: Result<HeartbeatAck> = self.post(endpoint.clone(), &body, Some(&session.access_token)).await;
@@ -798,7 +809,7 @@ impl Client {
                             match result {
                                 Ok(ack) => {
                                     advertised = (!legacy).then_some(capacity);
-                                    status = if profiles.is_empty() { if store.resolved_profiles(&config).is_ok_and(|p| p.is_empty()) { "needs_configuration" } else { "provider_unavailable" } } else if legacy { "connected_legacy" } else { "connected" };
+                                    status = if !ready { "resource_unavailable" } else if profiles.is_empty() { if store.resolved_profiles(&config).is_ok_and(|p| p.is_empty()) { "needs_configuration" } else { "provider_unavailable" } } else if legacy { "connected_legacy" } else { "connected" };
                                     // A previously legacy controller can opt in after
                                     // an upgrade without restarting or re-registering.
                                     if legacy && ack.scoped_poll { legacy = false; }
@@ -846,13 +857,20 @@ impl Client {
                 }
             }
             drop(running);
-            if !blocked && matches!(status, "connected" | "connected_legacy" | "needs_configuration" | "provider_unavailable") &&
+            if !blocked && matches!(status, "connected" | "connected_legacy" | "needs_configuration" | "provider_unavailable" | "resource_unavailable") &&
                 std::time::Instant::now() >= next_admit {
                 // Do not count unused capacity as active. Legacy controllers
                 // advertise zero and retain the existing one-claim behavior.
-                let capacity = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { advertised.unwrap_or(0) });
+                let capacity = if ready {
+                    crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { advertised.unwrap_or(0) })
+                } else { 0 };
                 let pending = crate::controller_probe::ProbeOutbox::pending_slots(store.state.root(), alias, &binding.registration_id, binding.incarnation.as_deref())?;
                 let mut candidates = pending.clone();
+                // A resource or provider limit may permit only one recovery
+                // slot. Rotate pending tickets so an unstarted/unavailable
+                // claim cannot starve another alias-local durable receipt.
+                let pending_count=candidates.len();
+                if pending_count>0 { candidates.rotate_left(poll_round % pending_count); }
                 if !profiles.is_empty() {
                     candidates.extend((0..capacity).filter(|slot| !pending.contains(slot)));
                 }
@@ -978,7 +996,8 @@ impl Client {
         } else {
             // Do not start a fresh poll once a drain signal was observed.
             // A poll already issued must finish so its claim can be settled.
-            if draining.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            if draining.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                || !crate::resources::admission_ready(store.state.root()) {
                 return Ok(false);
             }
             let poll = if let Some(start) = scope_start {
@@ -1047,6 +1066,13 @@ impl Client {
         let _job = acquire(&store.state, &format!("probe-job-{}", record.id())).await?;
         let record = ledger.get(&scope, claim.offer["job_key"].as_str().context("missing job key")?)?
             .context("missing durable job")?;
+        if record.is_compacted() {
+            // Already accepted by the exact controller; payload retention has
+            // elapsed. Never replay execution on a stale duplicate claim.
+            outbox.clear(alias)?;
+            eprintln!("[alias:{alias}] Stale claim for already acknowledged job; no execution.");
+            return Ok(false);
+        }
         let _active = ActiveJob::new(counts.map(|(active, _)| active));
         let registration = session.registration_id.clone();
         let durable = if record.receipt().is_some() {
@@ -1076,6 +1102,7 @@ impl Client {
                 // No durable start: do not repeatedly renew an already expired claim.
                 error_receipt(&claim.offer, "failed", "lease_expired_before_execution", "transport", "never")
             } else {
+                if !crate::resources::admission_ready(store.state.root()) { return Ok(false); }
                 if reservation.is_none() {
                     if let Some(policy) = crate::controller_probe::select_policy(&eligible, &request) {
                         let Ok(permit) = crate::cli_inference::reserve_profiles(&store.state, &[policy]) else {
@@ -1279,6 +1306,7 @@ impl Client {
             }
         };
         ReceiptAck::decode(&ack)?;
+        ledger.acknowledge(&scope, claim.offer["job_key"].as_str().context("missing job key")?, &receipt_id, unix_now()?)?;
         outbox.clear(alias)?;
         Ok(true)
     }
@@ -1395,7 +1423,8 @@ impl Client {
         // Both transfers remain within the supervised attempt. The sandbox
         // receives only a fresh workspace, never controller credentials.
         let limits = crate::artifact_transfer::Limits::from_env()?;
-        let workspace = crate::managed_jail::private_scratch("runner-artifact-")?;
+        let mut workspace = crate::managed_jail::private_scratch("runner-artifact-")?;
+        workspace.preserve_interrupted_transfer();
         let input = workspace.path().join("input");
         let output = workspace.path().join("output");
         std::fs::create_dir(&input)?;
@@ -1404,7 +1433,7 @@ impl Client {
         let transfer = crate::artifact_transfer::Transfer { client:&self.0, base,
             registration, access:&session.access_token, lease:&claim.lease_token,
             offer:&claim.offer, limits:&limits };
-        let mut remaining = limits.bytes;
+        let mut remaining = limits.bytes.min(crate::resources::workspace_limit()?);
         let inputs = request.get("input_artifacts").cloned().unwrap_or(json!([]));
         let manifests: Vec<crate::artifact_transfer::Manifest> = serde_json::from_value(inputs)?;
         for manifest in &manifests {
@@ -1415,12 +1444,16 @@ impl Client {
                 return Ok(result);
             }
         }
+        crate::resources::check_workspace(workspace.path())?;
         let response=if request.get("tool_grant_refs").and_then(serde_json::Value::as_array).is_some_and(|v|!v.is_empty()) {
             Box::pin(self.execute_native_tools(store,alias,base,cache,registration,claim,job,policy,request,workspace.path(),reservation)).await?
         } else {
             crate::cli_agent::execute_workspace(store.state.root(),job,policy.driver,request,workspace.path(),None,reservation).await?
         };
-        if response["outcome"] != "completed" || request["output"]["kind"] != "artifacts" { return Ok(response); }
+        if response["outcome"] != "completed" || request["output"]["kind"] != "artifacts" {
+            if response["outcome"] == "completed" { workspace.delivered(); }
+            return Ok(response);
+        }
         let Some(paths) = request["output"]["artifact_paths"].as_array() else { anyhow::bail!("missing artifact paths") };
         // Validate all files before sending any. Access is refreshed after execution.
         let mut outputs = Vec::new();
@@ -1446,6 +1479,7 @@ impl Client {
         }
         let mut response = response;
         response["artifacts"] = serde_json::to_value(delivered)?;
+        workspace.delivered();
         Ok(response)
     }
 

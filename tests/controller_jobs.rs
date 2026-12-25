@@ -244,3 +244,41 @@ fn artifact_receipt_cannot_settle_missing_or_unlisted_output() {
     assert!(ledger.commit_receipt(&alpha,&extra).is_err());
     assert!(ledger.commit_receipt(&alpha,completed).is_ok());
 }
+
+#[test]
+fn acknowledged_retention_preserves_identity_and_never_compacts_unresolved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&tmp.path().join("state")).unwrap();
+    let binding = scope("alpha", "registration-alpha");
+    let fixture = fixtures();
+    let offer = &fixture["valid"]["cli_agent"];
+    let receipt = &fixture["valid"]["completed"];
+    let id = ledger.accept_offer(&binding, offer).unwrap().id().to_owned();
+    ledger.commit_receipt(&binding, receipt).unwrap();
+    assert!(!ledger.compact_record(&binding, "job-186", 1000, 10).unwrap());
+    let receipt_id = receipt["receipt_id"].as_str().unwrap();
+    assert!(ledger.acknowledge(&binding, "job-186", "wrong", 100).is_err());
+    ledger.acknowledge(&binding, "job-186", receipt_id, 100).unwrap();
+    assert!(!ledger.compact_record(&binding, "job-186", 109, 10).unwrap());
+    assert!(ledger.compact_record(&binding, "job-186", 110, 10).unwrap());
+    let reopened = JobLedger::open(&tmp.path().join("state")).unwrap();
+    let same = reopened.accept_offer(&binding, offer).unwrap();
+    assert_eq!(same.id(), id);
+    assert!(same.is_compacted());
+    assert!(same.receipt().is_none());
+    assert!(reopened.commit_receipt(&binding, receipt).unwrap().is_compacted());
+    let mut changed = receipt.clone();
+    changed["duration_ms"] = json!(99999);
+    assert!(reopened.commit_receipt(&binding, &changed).is_err());
+    let mut conflict = offer.clone();
+    conflict["attempt_id"] = json!("another");
+    assert!(reopened.accept_offer(&binding, &conflict).is_err());
+
+    let other = scope("beta", "registration-beta");
+    ledger.accept_offer(&other, offer).unwrap();
+    let unknown = &fixture["valid"]["unknown"];
+    ledger.commit_receipt(&other, unknown).unwrap();
+    ledger.acknowledge(&other, "job-186", unknown["receipt_id"].as_str().unwrap(), 100).unwrap();
+    assert!(!ledger.compact_record(&other, "job-186", 1000, 10).unwrap());
+    assert_eq!(ledger.get(&other, "job-186").unwrap().unwrap().receipt(), Some(unknown));
+}

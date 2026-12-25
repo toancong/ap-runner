@@ -396,9 +396,9 @@ pub(crate) async fn execute_api(root: &Path, job: &Job, driver: &str, bridge_dir
     stdin.write_all(&credential).await?;
     stdin.shutdown().await?;
     drop(stdin);
-    process.require_success().await?;
+    crate::resources::guard_workspace(scratch.path(), process.require_success()).await?;
     drop(process);
-    let result = crate::managed_jail::read_result(&output.join("result.json"), 1024 * 1024)?;
+    let result = crate::managed_jail::read_result(&output.join("result.json"), crate::resources::output_limit(1024 * 1024)?)?;
     let mut value = parse_unique(&result).map_err(|_| anyhow::anyhow!("invalid jailed API result"))?;
     ensure!(value.is_object(), "invalid jailed API result");
     value["exit_code"]=json!(0);

@@ -101,7 +101,7 @@ pub(crate) struct Invocation<'a> {
     transport: Transport,
     // The nested read-only AGY workspace configuration mount must outlive
     // every invocation, and is never visible through a writable workspace alias.
-    _agy_config_guard: Option<tempfile::TempDir>,
+    _agy_config_guard: Option<managed_jail::Scratch>,
 }
 
 fn configure_jail_env(jail: &mut ManagedJail, home: &Path) -> Result<()> {
@@ -623,7 +623,7 @@ fn completion(candidate: &Value, usage: Value, model: &str) -> Result<Value> {
     ensure!(candidate.is_object(), "CLI result is not a JSON object");
     let text = serde_json::to_string(candidate)?;
     ensure!(
-        text.len() <= MAX_VALUE_BYTES,
+        text.len() <= crate::resources::output_limit(MAX_VALUE_BYTES)?,
         "CLI result exceeded the JSON bound"
     );
     Ok(json!({"outcome":"completed","text":text,"usage":usage,"meta":{"model":model}}))
@@ -854,7 +854,7 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
     }
     let scratch = managed_jail::private_scratch("runner-cli-")?;
     let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None)?;
-    execute_with(&invocation, job, driver, schema).await
+    crate::resources::guard_workspace(scratch.path(), Box::pin(execute_with(&invocation, job, driver, schema))).await
 }
 
 async fn execute_with(

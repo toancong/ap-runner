@@ -17,6 +17,7 @@ pub mod controller_probe;
 pub mod controller_transport;
 pub mod execution;
 mod state;
+mod resources;
 mod managed_jail;
 mod managed_network;
 

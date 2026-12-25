@@ -40,6 +40,29 @@ class ManagedSetupTest(unittest.TestCase):
         self.assertNotIn('keep_env: true', config)
         self.assertEqual(setup.OFFLINE, b'{"mode":"offline"}\n')
 
+    def test_operator_limits_are_numeric_and_keep_isolation(self):
+        config = setup.jail_policy(997, 998, limits={'cpu_seconds': 600, 'address_space_mib': 4096,
+                                                       'file_mib': 512, 'max_cpus': 2}).decode()
+        for field in ('rlimit_cpu: 600', 'rlimit_as: 4096', 'rlimit_fsize: 512', 'max_cpus: 2',
+                      'clone_newpid: true', 'clone_newnet: true', 'keep_caps: false'):
+            self.assertIn(field, config)
+        for invalid in ({'cpu_seconds': 0}, {'file_mib': '1\nkeep_caps: true'}, {'unknown': 1}, {'max_cpus': 257}):
+            with self.assertRaises(ValueError):
+                setup.jail_policy(997, 998, limits=invalid)
+
+    def test_aggregate_jail_limits_require_delegated_cgroup_not_host_root(self):
+        parent = '/sys/fs/cgroup/system.slice/ap-runner-native.service/jobs'
+        policy = setup.jail_policy(997, 998, limits={'cgroup_parent':parent, 'cgroup_pids':16,
+                                                     'cgroup_memory_mib':256, 'cgroup_cpu_ms':500}).decode()
+        for expected in ('use_cgroupv2: true', f'cgroupv2_mount: "{parent}"', 'cgroup_pids_max: 16',
+                         'cgroup_mem_max: 268435456', 'cgroup_cpu_ms_per_sec: 500'):
+            self.assertIn(expected, policy)
+        self.assertNotIn('dst: "/sys/fs/cgroup"', policy)
+        for invalid in ({'cgroup_pids':16}, {'cgroup_parent':parent}, {'cgroup_parent':'/sys/fs/cgroup','cgroup_pids':16},
+                        {'cgroup_parent':'/sys/fs/cgroup/../host','cgroup_cpu_ms':500}):
+            with self.assertRaises(ValueError):
+                setup.jail_policy(997, 998, limits=invalid)
+
     def test_apply_adds_cli_home_mountpoint_to_earlier_runtime(self):
         distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
         with tempfile.TemporaryDirectory() as directory:

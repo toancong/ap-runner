@@ -1,7 +1,7 @@
 name: Native Runner package
 on:
   pull_request:
-    branches: [main, feat/shared-runner-v1]
+    branches: [main, feat/shared-runner-v1, feature/remote-execution, feature/runtime-security]
   push:
     tags: ['v[0-9]*']
 

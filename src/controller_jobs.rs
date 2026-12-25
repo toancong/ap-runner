@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -65,12 +65,26 @@ pub struct JobRecord {
     id: String,
     offer: Offer,
     receipt: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledged_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacted: Option<CompactedReceipt>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CompactedReceipt {
+    receipt_id: String,
+    receipt_sha256: String,
+    outcome: String,
 }
 
 impl JobRecord {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    pub fn is_compacted(&self) -> bool { self.compacted.is_some() }
 
     pub fn receipt(&self) -> Option<&Value> {
         self.receipt.as_ref()
@@ -149,7 +163,13 @@ impl JobLedger {
         let path = self.path(scope, &offer.job_key)?;
         let _guard = self.record_lock(&path)?;
         if let Some(existing) = Self::read(&path, scope, &offer.job_key)? {
-            ensure!(existing.offer == offer, "conflicting job offer");
+            // A compacted record retains the already validated request digest,
+            // attempt and scope, not the potentially sensitive request body.
+            let matches = if existing.is_compacted() {
+                existing.offer.version == offer.version && existing.offer.kind == offer.kind
+                    && existing.offer.attempt_id == offer.attempt_id && existing.offer.request_sha256 == offer.request_sha256
+            } else { existing.offer == offer };
+            ensure!(matches, "conflicting job offer");
             return Ok(existing);
         }
         // Each record is bounded by the wire size. Keep durable identities
@@ -161,6 +181,8 @@ impl JobLedger {
             id: Uuid::new_v4().to_string(),
             offer,
             receipt: None,
+            acknowledged_at: None,
+            compacted: None,
         };
         State::write(&path, &record)?;
         Ok(record)
@@ -183,6 +205,10 @@ impl JobLedger {
                 && record.offer.request_sha256 == string(receipt, "request_sha256")?,
             "receipt refers to a different attempt or request"
         );
+        if let Some(existing) = &record.compacted {
+            ensure!(existing.receipt_sha256 == receipt_digest(wire)?, "conflicting terminal job receipt");
+            return Ok(record);
+        }
         if let Some(existing) = &record.receipt {
             ensure!(existing == wire, "conflicting terminal job receipt");
             return Ok(record);
@@ -208,12 +234,66 @@ impl JobLedger {
         Ok(record)
     }
 
+    /// Persist accepted delivery before removing the durable lease ticket.
+    /// A crash between these operations cannot erase evidence or restart work.
+    pub fn acknowledge(&self, scope: &ControllerScope, key: &str, receipt_id: &str, now: u64) -> Result<()> {
+        let path = self.path(scope, key)?;
+        let _guard = self.record_lock(&path)?;
+        let mut record = Self::read(&path, scope, key)?.context("job offer not recorded")?;
+        let recorded = record.compacted.as_ref().map(|v| v.receipt_id.as_str())
+            .or_else(|| record.receipt.as_ref()?.get("receipt_id")?.as_str());
+        ensure!(recorded == Some(receipt_id), "acknowledgment does not match durable receipt");
+        if record.acknowledged_at.is_none() {
+            record.acknowledged_at = Some(now);
+            State::write(&path, &record)?;
+        }
+        Ok(())
+    }
+
+    /// Only acknowledged, known results are eligible. Keep their immutable
+    /// identity and payload digest indefinitely; never evict unacknowledged
+    /// or unknown outcomes or turn a compacted job into a new attempt.
+    pub fn compact_record(&self, scope: &ControllerScope, key: &str, now: u64, retention: u64) -> Result<bool> {
+        let path = self.path(scope, key)?;
+        let _guard = self.record_lock(&path)?;
+        let Some(mut record) = Self::read(&path, scope, key)? else { return Ok(false); };
+        if record.is_compacted() || !record.acknowledged_at.is_some_and(|at| now.checked_sub(at).is_some_and(|age| age >= retention)) {
+            return Ok(false);
+        }
+        let Some(receipt) = record.receipt.as_ref() else { return Ok(false); };
+        let outcome = receipt["outcome"].as_str().context("invalid stored outcome")?;
+        if !matches!(outcome, "completed" | "failed" | "cancelled") { return Ok(false); }
+        // Approval pauses and uncertain failures are not disposable evidence.
+        if receipt["error"]["recovery"] == "unknown" || receipt["error"]["category"] == "outcome_uncertain" { return Ok(false); }
+        record.compacted = Some(CompactedReceipt {
+            receipt_id: receipt["receipt_id"].as_str().context("missing stored receipt identity")?.into(),
+            receipt_sha256: receipt_digest(receipt)?,
+            outcome: outcome.into(),
+        });
+        record.offer.request_json.clear();
+        record.receipt = None;
+        State::write(&path, &record)?;
+        Ok(true)
+    }
+
+    pub(crate) fn scan(&self) -> Result<fs::ReadDir> { Ok(fs::read_dir(&self.root)?) }
+
+    /// Small batches allow controller polling to proceed even with very old
+    /// ledgers. Scan errors do not remove records or stop unrelated aliases.
+    pub(crate) fn compact_entry(&self, entry: fs::DirEntry, now: u64, retention: u64) -> Result<()> {
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || path.extension().and_then(|v| v.to_str()) != Some("json") { return Ok(()); }
+        let record: JobRecord = State::read(&path)?;
+        ensure!(self.path(&record.scope, &record.offer.job_key)? == path, "invalid ledger file identity");
+        self.compact_record(&record.scope, &record.offer.job_key, now, retention)?;
+        Ok(())
+    }
+
     fn record_lock(&self, path: &Path) -> Result<crate::state::StateLock> {
         let key = path.file_stem().and_then(|name| name.to_str()).context("invalid job record path")?;
         // Serialize only this exact record. All operations under the lock
         // are bounded local reads/atomic writes, never a network operation.
-        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
-            .open(self.state.root().join(format!("controller-job-{key}.lock")))?;
+        let lock = crate::state::open_private_lock(&self.state.root().join(format!("controller-job-{key}.lock")))?;
         fs2::FileExt::lock_exclusive(&lock)?;
         Ok(crate::state::StateLock(lock))
     }
@@ -246,8 +326,16 @@ impl JobLedger {
                 && Uuid::parse_str(&record.id).is_ok(),
             "invalid stored job identity"
         );
+        ensure!(record.compacted.is_none() || (record.acknowledged_at.is_some()
+            && record.receipt.is_none() && record.offer.request_json.is_empty()), "invalid compacted receipt");
         Ok(Some(record))
     }
+}
+
+fn receipt_digest(value: &Value) -> Result<String> {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    Ok(hex_sha256(&serde_json::to_vec(&value)?))
 }
 
 pub(crate) fn opaque(value: &str) -> bool {

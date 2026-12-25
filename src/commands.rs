@@ -239,15 +239,26 @@ async fn unregister(
 
 /// Prepare the host and install one systemd unit without starting or enabling it.
 #[command("setup")]
-async fn setup(#[arg(long)] runner_binary: Option<String>, console: &mut Console) -> laravel::Result<()> {
+async fn setup(#[arg(long)] runner_binary: Option<String>,
+    #[arg(long)] job_cpu_seconds: Option<u64>, #[arg(long)] job_address_space_mib: Option<u64>,
+    #[arg(long)] job_file_mib: Option<u64>, #[arg(long)] job_max_cpus: Option<u64>,
+    #[arg(long)] job_cgroup_parent: Option<String>, #[arg(long)] job_cgroup_pids: Option<u64>,
+    #[arg(long)] job_cgroup_memory_mib: Option<u64>, #[arg(long)] job_cgroup_cpu_ms: Option<u64>,
+    console: &mut Console) -> laravel::Result<()> {
     use tokio::io::AsyncWriteExt;
     let current = std::env::current_exe().map_err(|_| laravel::Error::msg("Cannot resolve Runner binary."))?;
     let binary = runner_binary.map(PathBuf::from).unwrap_or_else(|| {
         if current.starts_with("/opt/ap-runner/releases") { PathBuf::from("/opt/ap-runner/current/ap-runner") } else { current }
     });
-    let mut child = Command::new("/usr/bin/python3")
-        .args(["-I","-","apply","--install-service","--runner-binary"]).arg(binary)
-        .stdin(std::process::Stdio::piped()).spawn()
+    let mut command = Command::new("/usr/bin/python3");
+    command.args(["-I","-","apply","--install-service","--runner-binary"]).arg(binary);
+    if let Some(parent)=job_cgroup_parent { command.arg("--job-cgroup-parent").arg(parent); }
+    for (option,value) in [("--job-cpu-seconds",job_cpu_seconds),("--job-address-space-mib",job_address_space_mib),
+        ("--job-file-mib",job_file_mib),("--job-max-cpus",job_max_cpus),("--job-cgroup-pids",job_cgroup_pids),
+        ("--job-cgroup-memory-mib",job_cgroup_memory_mib),("--job-cgroup-cpu-ms",job_cgroup_cpu_ms)] {
+        if let Some(value)=value {command.arg(option).arg(value.to_string());}
+    }
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn()
         .map_err(|_| laravel::Error::msg("Setup requires Python 3 and a supported Linux host."))?;
     let mut stdin = child.stdin.take().ok_or_else(|| laravel::Error::msg("Cannot open setup input."))?;
     stdin.write_all(include_bytes!("../deploy/managed_setup.py")).await.map_err(|_| laravel::Error::msg("Cannot send setup program."))?;
@@ -750,6 +761,15 @@ async fn run_daemon(root: PathBuf, local_capacity: Option<usize>) -> Result<()> 
     let mut children = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     let mut next_scan = std::time::Instant::now();
+    let mut ledger_scan = None;
+    let mut scratch_scan = None;
+    let mut temp_scan = None;
+    let mut next_temp = std::time::Instant::now();
+    let mut next_scratch = std::time::Instant::now();
+    let scratch_retention = Duration::from_secs(crate::resources::env_limit("RUNNER_WORKSPACE_RETENTION_SECONDS", 86400, 30*86400)?);
+    let mut next_maintenance = std::time::Instant::now();
+    let retention = crate::resources::env_limit("RUNNER_RECEIPT_RETENTION_SECONDS", 7 * 86400, 365 * 86400)?;
+    let ledger = crate::controller_jobs::JobLedger::open(state.root())?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -795,6 +815,57 @@ async fn run_daemon(root: PathBuf, local_capacity: Option<usize>) -> Result<()> 
                     }
                 }
                 Err(_) => eprintln!("Cannot read controller registrations; keeping existing tasks."),
+            }
+        }
+        if !draining && std::time::Instant::now() >= next_maintenance {
+            next_maintenance = std::time::Instant::now() + Duration::from_secs(2);
+            if ledger_scan.is_none() {
+                ledger_scan = ledger.scan().ok();
+            }
+            if let Some(scan) = ledger_scan.as_mut() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                for _ in 0..16 {
+                    match scan.next() {
+                        Some(Ok(entry)) => if ledger.compact_entry(entry, now, retention).is_err() {
+                            eprintln!("Ledger maintenance deferred for an invalid or unavailable record.");
+                        },
+                        Some(Err(_)) => eprintln!("Ledger maintenance could not read a record."),
+                        None => {
+                            ledger_scan = None;
+                            next_maintenance = std::time::Instant::now() + Duration::from_secs(3600);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                next_maintenance = std::time::Instant::now() + Duration::from_secs(60);
+            }
+        }
+        if !draining && std::time::Instant::now() >= next_scratch {
+            next_scratch = std::time::Instant::now() + Duration::from_secs(2);
+            if scratch_scan.is_none() { scratch_scan = std::fs::read_dir("/tmp").ok(); }
+            if let Some(scan) = scratch_scan.as_mut() {
+                for _ in 0..32 {
+                    match scan.next() {
+                        Some(Ok(entry)) => if crate::managed_jail::cleanup_scratch(entry, scratch_retention).is_err() {
+                            eprintln!("Scratch maintenance deferred for an unavailable entry.");
+                        },
+                        Some(Err(_)) => continue,
+                        None => {
+                            scratch_scan = None;
+                            next_scratch = std::time::Instant::now() + Duration::from_secs(300);
+                            break;
+                        }
+                    }
+                }
+            } else { next_scratch = std::time::Instant::now() + Duration::from_secs(60); }
+        }
+        if !draining && std::time::Instant::now() >= next_temp {
+            next_temp = std::time::Instant::now() + Duration::from_secs(2);
+            if temp_scan.is_none() { temp_scan = crate::state::TempCleanup::new(state.root()).ok(); }
+            if temp_scan.as_mut().is_none_or(|scan| scan.step(32, Duration::from_secs(86400))) {
+                temp_scan = None;
+                next_temp = std::time::Instant::now() + Duration::from_secs(3600);
             }
         }
         if legacy_queue {

@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, DirBuilderExt},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -28,7 +28,7 @@ impl std::fmt::Display for ExecutionExit {
 impl std::error::Error for ExecutionExit {}
 impl Process {
     pub(crate) fn start(command: &mut Command) -> Result<Self> {
-        let child = command.spawn()?;
+        let child = command.process_group(0).kill_on_drop(true).spawn()?;
         let group = i32::try_from(child.id().context("missing CLI pid")?)?;
         Ok(Self { child, group })
     }
@@ -37,6 +37,34 @@ impl Process {
     }
 
     pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // Observe exit without reaping the leader. Its reserved PID still
+        // identifies our group while terminating any leftover descendants.
+        // Never signal a group number after releasing that PID to the kernel.
+        if self.group > 1 {
+            loop {
+                {
+                let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                let rc = unsafe { libc::waitid(libc::P_PID, self.group as libc::id_t,
+                    info.as_mut_ptr(), libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+                if rc == 0 {
+                    if unsafe { info.assume_init().si_pid() } != 0 {
+                        unsafe { libc::kill(-self.group, libc::SIGKILL); }
+                        self.group = 0;
+                        break;
+                    }
+                } else {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        // Already reaped: never signal the old group.
+                        self.group = 0;
+                        break;
+                    }
+                    if error.kind() != std::io::ErrorKind::Interrupted { return Err(error); }
+                }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         self.child.wait().await
     }
     pub(crate) async fn require_success(&mut self)->Result<()> {
@@ -124,14 +152,64 @@ pub(crate) async fn prepare(profile: &str, timeout: u64, cwd: &str, route: Route
     Ok(build_jail(profile, timeout, cwd, route).await.ok())
 }
 
-pub(crate) fn private_scratch(prefix: &str) -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
+/// The lifetime lock is outside the directory exposed to the sandbox, so a
+/// job cannot unlink it, rename it, or keep another workspace alive.
+const SCRATCH_PREFIX: &str = "ar-private-scratch-";
+pub(crate) struct Scratch {
+    root: Option<tempfile::TempDir>,
+    _lease: crate::state::StateLock,
+    work: PathBuf,
+    retain_on_drop: bool,
+}
+impl Scratch {
+    pub(crate) fn path(&self) -> &Path { &self.work }
+    /// Preserve a failed transfer's private output for time-bounded operator
+    /// diagnosis. No execution is replayed or promoted from retained files.
+    pub(crate) fn preserve_interrupted_transfer(&mut self) { self.retain_on_drop = true; }
+    pub(crate) fn delivered(&mut self) { self.retain_on_drop = false; }
+    pub(crate) fn retain(&mut self) {
+        if let Some(root) = self.root.take() {
+            let _ = State::write(&root.path().join("retained.json"), &serde_json::json!({"reason":"artifact_transfer_failed"}));
+            let _ = root.keep();
+        }
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.retain_on_drop { self.retain(); }
+    }
 }
 
-async fn doctor_mounts(jail: &mut ManagedJail) -> Result<tempfile::TempDir> {
+pub(crate) fn private_scratch(_purpose: &str) -> Result<Scratch> {
+    let root = tempfile::Builder::new().prefix(SCRATCH_PREFIX)
+        .permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")?;
+    let lock = crate::state::open_private_lock(&root.path().join("lease.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let work = root.path().join("work");
+    fs::DirBuilder::new().mode(0o700).create(&work)?;
+    Ok(Scratch { root: Some(root), _lease: crate::state::StateLock(lock), work, retain_on_drop: false })
+}
+
+/// Scan only our own, private, aged scratch roots. The lock excludes active
+/// attempts including transfers. A crash releases it when the last launcher
+/// exits; unacknowledged/unknown receipts remain independently durable.
+pub(crate) fn cleanup_scratch(entry: fs::DirEntry, retention: std::time::Duration) -> Result<bool> {
+    let name = entry.file_name();
+    if !name.to_str().is_some_and(|name| name.starts_with(SCRATCH_PREFIX)) { return Ok(false); }
+    let path = entry.path();
+    let m = fs::symlink_metadata(&path)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0
+        || !m.modified()?.elapsed().is_ok_and(|age| age >= retention) { return Ok(false); }
+    let lock = crate::state::open_private_lock(&path.join("lease.lock"))?;
+    if fs2::FileExt::try_lock_exclusive(&lock).is_err() { return Ok(false); }
+    let _lock = crate::state::StateLock(lock);
+    // std's Linux remove_dir_all uses fd-relative traversal without following
+    // symlinks; the sandbox was only ever given the inner work directory.
+    fs::remove_dir_all(&path)?;
+    Ok(true)
+}
+
+async fn doctor_mounts(jail: &mut ManagedJail) -> Result<Scratch> {
     let scratch = private_scratch("runner-doctor-")
         .context("Cannot create private scratch space; check /tmp permissions.")?;
     let (input, output, in_jail, out_jail) = if jail.cwd == "/runner-output" {
@@ -501,3 +579,37 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
 #[cfg(test)]
 #[path = "../tests/runtime/managed_lifecycle.rs"]
 mod lifecycle_runtime;
+
+#[cfg(test)]
+#[tokio::test]
+async fn owned_group_is_terminated_before_reaping_successful_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("descendant-ran");
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", r#"(sleep 0.3; echo leaked > "$1") </dev/null >/dev/null 2>&1 & exit 0"#, "fixture"]).arg(&marker);
+    command.process_group(0).kill_on_drop(true);
+    let mut process = Process::start(&mut command).unwrap();
+    assert!(process.wait().await.unwrap().success());
+    // After the leader was reaped, Drop must not signal a reused PID.
+    assert_eq!(process.group, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    assert!(!marker.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn retained_scratch_excludes_active_work_and_never_follows_links() {
+    let target = tempfile::tempdir().unwrap();
+    let keep = target.path().join("keep");
+    fs::write(&keep, b"outside").unwrap();
+    let mut scratch = private_scratch("fixture").unwrap();
+    let parent = scratch.path().parent().unwrap().to_owned();
+    std::os::unix::fs::symlink(target.path(), scratch.path().join("link")).unwrap();
+    let entry = || fs::read_dir("/tmp").unwrap().filter_map(|entry| entry.ok()).find(|e| e.path() == parent).unwrap();
+    assert!(!cleanup_scratch(entry(), std::time::Duration::ZERO).unwrap());
+    scratch.preserve_interrupted_transfer();
+    drop(scratch);
+    assert!(parent.exists());
+    assert!(cleanup_scratch(entry(), std::time::Duration::ZERO).unwrap());
+    assert_eq!(fs::read(keep).unwrap(), b"outside");
+}
