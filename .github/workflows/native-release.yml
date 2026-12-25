@@ -40,16 +40,18 @@ jobs:
         run: |
           set -euo pipefail
           rustc --version | grep -E '^rustc 1\.100\.1 '
+          shellcheck deploy/accept-ar.sh
           python3 -m unittest discover -s deploy -p "test_*.py"
           cargo build --locked --release --bin ap-runner
           install -D -m 0755 target/release/ap-runner dist/ap-runner-linux-x86_64
           install -m 0644 deploy/managed_setup.py deploy/managed_cli.py deploy/native_update.py deploy/acceptance.py dist/
+          install -m 0755 deploy/accept-ar.sh dist/
           dist/ap-runner-linux-x86_64 state-format
           dist/ap-runner-linux-x86_64 doctor --help
           python3 deploy/check_native.py dist/ap-runner-linux-x86_64 --expect-no-policy
           (
             cd dist
-            sha256sum ap-runner-linux-x86_64 managed_setup.py managed_cli.py native_update.py acceptance.py > SHA256SUMS
+            sha256sum ap-runner-linux-x86_64 managed_setup.py managed_cli.py native_update.py acceptance.py accept-ar.sh > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
       - name: Exercise the separate systemd drain fixture
@@ -85,6 +87,7 @@ jobs:
             dist/managed_cli.py
             dist/native_update.py
             dist/acceptance.py
+            dist/accept-ar.sh
             dist/SHA256SUMS
       - name: Publish once without replacing release assets
         env:
@@ -92,4 +95,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes dist/ap-runner-linux-x86_64 dist/SHA256SUMS \
-            dist/managed_setup.py dist/managed_cli.py dist/native_update.py dist/acceptance.py
+            dist/managed_setup.py dist/managed_cli.py dist/native_update.py dist/acceptance.py dist/accept-ar.sh
