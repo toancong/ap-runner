@@ -101,3 +101,78 @@ reported vulnerabilities; RUSTSEC-2024-0449 marks the SDK's transitive
 This is recorded separately from vulnerabilities; remove it through a
 reviewed SDK dependency update rather than silently replacing the pinned SDK.
 Review any new advisory before release.
+
+### Resumable native host and two-controller acceptance
+
+Run the packaged `accept-ar.sh` and its adjacent `accept-ar.py` as the
+operator. Do not run the whole tool as root. It uses the installed native
+service identity and private state, prints a numbered 24-step summary,
+and writes a private timestamped log and JSON report. It never installs
+vendor CLIs, resets state, changes existing allowlists, replaces a
+registration or restarts a live controller.
+
+```sh
+sudo -v
+./deploy/accept-ar.sh --check-only --scope full \
+  --alias-a controller-a --url-a https://a.example/runner/v1/ \
+  --alias-b controller-b --url-b https://b.example/runner/v1/ \
+  --profile coding --driver codex --online
+```
+
+Use actual controller health URLs (optional `--health-a` and
+`--health-b`); an HTTP response alone is never a readiness claim.
+Pass the reviewed full Runner commit using `--source` and its clean
+checkout with `--source-dir` for a fresh build. Without these the tool
+preserves an installed binary and records its embedded commit if present.
+Specify controller checkout directories with `--source-a` and
+`--source-b` to record their exact Git heads; these alone do not verify
+the deployed versions. The default native binary is
+`/usr/local/bin/ap-runner`; use `--binary /opt/ap-runner/current/ap-runner`
+for the verified release updater layout. A mismatched active binary is
+never overwritten; follow the existing drain-first native update
+procedure. The tool identifies existing enrollment from structured
+status and compares the stored controller URL privately. It does not
+display credentials or require registration IDs.
+
+To allow an installation, a new profile, a new registration, service start,
+official login or one explicit live challenge, repeat the command with
+`--apply` instead of `--check-only`. Each operation requests consent.
+Use `--model` only if selecting an exact authorized live model; otherwise
+the operator is asked when a live challenge is approved. Doctor's unchanged
+runtime/model verification record is reused, not billed again. Missing
+allowlists or mismatched enrollment are blockers rather than an instruction
+to grant wildcard access. To resume safely, repeat the same options with
+`--resume runner-acceptance/acceptance-<timestamp>.json`; current state
+is rechecked and prior locked build evidence is reused only when the
+reviewed checkout and executable digest still match. The exit status is
+0 for GO in selected scope or 2 otherwise.
+
+Controller-specific workflow and authorization checks are intentionally
+not Runner business logic. The operator may supply a reviewed executable
+with `--verifier /absolute/path/to/verifier`: after explicit confirmation,
+it receives a step number and returns a JSON object containing status,
+`evidence_verified`, and nonempty observations. The tool reports operator
+verifier provenance, bounded typed observations and hashes, never arbitrary raw diagnostics.
+With explicit `--verifier-read-only`, a reviewed read-only evidence verifier
+can run in check-only mode and revalidate on resume. A previous PASS from a
+non-read-only verifier is never replayed on resume. Without
+such a verifier, workflow, artifacts, approval, cancellation, revocation
+and restart are PENDING_MANUAL with a concrete next action. Never use a
+verifier to perform destructive actions on live workloads or fake
+acceptance. Such verifier evidence is distinct from Runner-native proof.
+A report without those proofs is NO-GO, not an installation failure.
+The built-in cross-controller test samples structured counts of actual
+executing jobs in both aliases, not claims. To test capacity, start approved
+test workloads in both controllers while the acceptance script is observing;
+configured, effective and advertised capacity alone do not prove 4+2
+parallel execution.
+
+For real sandbox checks provide the service-readable exact managed test
+binary and SHA-256 with `--managed-tests` and
+`--managed-tests-sha256` and approve the disposable tests, or supply an exact reviewed clean checkout
+with `--source-dir` and `--source` for the tool to build and stage the named
+managed test executable itself. Use the
+existing `acceptance.py` suite for additional Linux and provider
+acceptance checks and record their separate evidence. The report never
+calls a skipped or pending test PASS; it does not replace human
+approval or technical review.
