@@ -147,13 +147,15 @@ pub(crate) async fn gateway_preflight(
     Ok(())
 }
 
-pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value, _reservation: &cli_inference::SubscriptionGuard) -> Result<Value> {
     execute_mode(root, job, driver, schema, false).await
 }
 
 /// Only the local operator Doctor calls this with a fixed synthetic request.
 /// Controller execution cannot set this flag.
 pub(crate) async fn execute_acceptance(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+    let state = State::open(root)?;
+    let _reservation = cli_inference::subscription_lock(&state, &job.provider, driver)?;
     execute_mode(root, job, driver, schema, true).await
 }
 
@@ -163,7 +165,6 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
         "provider native sandbox is not supported for workspace jobs"
     );
     let state = State::open(root)?;
-    let _subscription = cli_inference::subscription_lock(&state, &job.provider)?;
     let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, cli_inference::WORKSPACE, crate::managed_network::Route::NativeCli).await?
     else {
         return Ok(cli_inference::missing_managed());
@@ -524,7 +525,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // The common subscription lock requires an actual private state root.
         // A non-private state is itself rejected, before any provider launch.
-        let actual = execute(&root.path().join("state"), &job, "codex", &json!({"type":"object"}))
+        let state = State::open(&root.path().join("state")).unwrap();
+        let reservation = cli_inference::subscription_lock(&state, &job.provider, "codex").unwrap();
+        let actual = execute(state.root(), &job, "codex", &json!({"type":"object"}), &reservation)
             .await
             .unwrap();
         assert_eq!(actual["agent_error"], "managed_agent_unavailable");

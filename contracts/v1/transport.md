@@ -12,6 +12,26 @@ not an authentication claim.
 
 Body: {"version":1,"registration_id":"test-registration-a"}.
 
+A controller may advertise the optional `scoped_poll: true` in its heartbeat
+acknowledgement. Only then may the runner send the optional nonempty
+`profiles` array (up to 64 tuples):
+
+```json
+{"version":1,"registration_id":"test-registration-a","profiles":[{"profile":"coding","driver":"codex","model":"*"}]}
+```
+
+These tuples represent the local profile reservation and operator model policy.
+The controller must atomically claim only an otherwise-authorized job whose
+local_profile ref, driver and concrete model match one of the tuples. A quoted
+`"*"` in the policy matches any permitted concrete model; a request may not
+select the wildcard itself. Return null when no matching job can run; do not
+claim another profile or a lease_reference. Distinct workers may poll for
+different profiles concurrently under the same registration; keep per-registration
+capacity, per-attempt uniqueness and lease fencing atomic. An absent profiles
+field retains unfiltered v1 semantics. An ignored filter is a protocol violation;
+the runner denies an out-of-scope offer and persists that denial across restart.
+The filter is a restriction, never a grant or evidence of provider readiness.
+
 Response: {"version":1,"claim":null}, or a claim containing the v1 job_offer,
 an opaque lease_token, and lease_expires_at in Unix seconds. A missing claim
 field is invalid: null explicitly says no authorized work was available.

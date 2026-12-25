@@ -138,6 +138,7 @@ impl<'a> Invocation<'a> {
             Some(empty)
         } else { None };
         if let Some((gateway, _)) = jail.gateway() {
+            ensure!(profile.home == Path::new("/runner-home"), "gateway requires an ephemeral home without a native account mount");
             let gateway = gateway.to_owned();
             configure_jail_env(&mut jail, Path::new("/runner-home"))?;
             jail.set_env("DISABLE_AUTOUPDATER", "1")?;
@@ -253,33 +254,50 @@ exec "$@""#, "runner-native-boundary"])
 }
 pub(crate) use crate::managed_jail::Process;
 
-// Default: exclusive lock for any unclassified account, compatible with old
-// profiles. Explicit groups may share the global guard, but never each other's
-// exclusive group lock. Only an administrator may assert distinct accounts.
+// Vendor credentials can rotate during execution. Unknown accounts of the same
+// driver share a conservative fence; explicit independent account groups may
+// overlap. Ephemeral gateway homes never use native account credentials.
 pub(crate) struct SubscriptionGuard {
-    _global: fs::File,
-    _account: Option<fs::File>,
+    _locks: Vec<crate::state::StateLock>,
 }
 
-fn lock_subscription_group(state: &State, group: Option<&str>) -> Result<SubscriptionGuard> {
-    let (global, account) = match group {
-        Some(group) => {
+fn lock_execution_groups(state: &State, groups: &[(String, Option<String>)], cli: bool) -> Result<SubscriptionGuard> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut locks = Vec::new();
+    if cli {
+        locks.push(state.lock_shared("cli-subscription")?);
+    }
+    let mut drivers = BTreeMap::<&str, (bool, BTreeSet<&str>)>::new();
+    for (driver, group) in groups {
+        ensure!(supports(driver), "invalid CLI driver");
+        let entry = drivers.entry(driver).or_default();
+        if let Some(group) = group {
             State::validate_id(group)?;
             ensure!(group.len() <= 64, "invalid account group");
-            let global = state.lock_shared("cli-subscription")?;
-            let account = state.lock(&format!("cli-account-{group}"))?;
-            (global, Some(account))
+            entry.1.insert(group);
+        } else {
+            entry.0 = true;
         }
-        None => (state.lock("cli-subscription")?, None),
-    };
-    Ok(SubscriptionGuard { _global: global, _account: account })
+    }
+    for (driver, (unknown, accounts)) in drivers {
+        let name = format!("cli-driver-{driver}");
+        if unknown {
+            locks.push(state.lock(&name)?);
+        } else {
+            locks.push(state.lock_shared(&name)?);
+            for account in accounts {
+                locks.push(state.lock(&format!("cli-account-{driver}-{account}"))?);
+            }
+        }
+    }
+    Ok(SubscriptionGuard { _locks: locks })
 }
 
-pub(crate) fn subscription_lock(state: &State, profile: &str) -> Result<SubscriptionGuard> {
+fn account_group(profile: &str) -> Result<Option<String>> {
     State::validate_id(profile)?;
     let path = Path::new("/etc/ap-runner/cli-account-groups.json");
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return lock_subscription_group(state, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
@@ -296,7 +314,130 @@ pub(crate) fn subscription_lock(state: &State, profile: &str) -> Result<Subscrip
         State::validate_id(group)?;
         ensure!(group.len() <= 64, "invalid account group");
     }
-    lock_subscription_group(state, groups.get(profile).and_then(Value::as_str))
+    Ok(groups.get(profile).and_then(Value::as_str).map(str::to_owned))
+}
+
+pub(crate) fn subscription_lock(state: &State, profile: &str, driver: &str) -> Result<SubscriptionGuard> {
+    lock_execution_groups(state, &[(driver.to_owned(), account_group(profile)?)], true)
+}
+
+// Only a locally installed ephemeral gateway profile is eligible for unrestricted
+// overlap. Native account rotation is not a controller-provided capability.
+fn execution_group(state: &State, profile: &str, driver: &str) -> Result<Option<(String, Option<String>)>> {
+    if !supports(driver) { return Ok(None); }
+    // Explicit bounded diagnostics must still return a fail-closed receipt
+    // when the operator tests an absent profile. Treat an unconfigured CLI
+    // as a serial native account, never as an ephemeral parallel gateway.
+    // The production daemon separately excludes unavailable profiles.
+    if load_profile(state, profile, driver).is_ok_and(|configured| configured.home == Path::new("/runner-home"))
+        && crate::managed_network::policy_name(profile).is_ok_and(|policy| policy == "cli_gateway_proxy") {
+        return Ok(None);
+    }
+    Ok(Some((driver.to_owned(), account_group(profile)?)))
+}
+
+/// Static admission prerequisites, not proof of login, provider quota or live
+/// execution. The process preflight and model-specific acceptance remain final.
+pub(crate) fn profile_configured(state: &State, profile: &str, driver: &str) -> bool {
+    if !managed_jail::configured(profile) { return false; }
+    let Ok(network) = crate::managed_network::policy_name(profile) else { return false; };
+    if supports(driver) {
+        let Ok(p) = load_profile(state, profile, driver) else { return false; };
+        if network == "cli_gateway_proxy" { return p.home == Path::new("/runner-home") && matches!(driver, "codex" | "claude"); }
+        if network == "codex_inference_proxy" {
+            return driver == "codex" && codex::approved_credential_profile(&p);
+        }
+        network == "public_internet"
+            && (direct_agent_compatible(&p) || (driver == "codex" && codex::approved_credential_profile(&p)))
+    } else {
+        if !matches!(network, "public_internet" | "provider_proxy") { return false; }
+        crate::controller_probe::config_for(state, profile, driver).is_ok()
+    }
+}
+
+/// Reuse the existing managed manifests and private provider configs. Do not
+/// inspect provider homes, execute installed CLIs, or grant discovered profiles.
+pub(crate) fn configured_inventory(state: &State) -> Result<Vec<(String, String)>> {
+    let mut found = std::collections::BTreeSet::new();
+    for name in state.ids("providers")? {
+        if let Ok(p) = State::read::<crate::execution::Provider>(&state.path("providers", &name)?) {
+            found.insert((name, p.driver));
+        }
+    }
+    let mut cli = state.ids("cli-providers")?;
+    match fs::read_dir("/opt/ap-runner/managed-runtime/providers") {
+        Ok(entries) => for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if let Some(name) = entry.file_name().to_str().filter(|name| State::validate_id(name).is_ok()) {
+                    cli.push(name.to_owned());
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e.into()),
+    }
+    for name in cli {
+        for driver in ["codex", "claude", "agy"] {
+            if load_profile(state, &name, driver).is_ok() {
+                found.insert((name.clone(), driver.into()));
+                break;
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+pub(crate) fn reserve_profiles(state: &State, policies: &[crate::controller_probe::ProbePolicy<'_>]) -> Result<SubscriptionGuard> {
+    // Hold mutation guard before reading the profile. A successful reservation
+    // remains live from before poll until the provider process has settled.
+    let cli = policies.iter().any(|p| p.cli_driver());
+    let mutation = if cli { Some(state.lock_shared("cli-subscription")?) } else { None };
+    let groups = policies.iter().filter_map(|p| execution_group(state, p.profile, p.driver).transpose()).collect::<Result<Vec<_>>>()?;
+    let mut guard = lock_execution_groups(state, &groups, false)?;
+    guard._locks.extend(mutation);
+    Ok(guard)
+}
+
+pub(crate) fn execution_capacity(state: &State, policies: &[crate::controller_probe::ProbePolicy<'_>], configured: usize, scoped: bool) -> usize {
+    if policies.is_empty() { return 0; }
+    let mut groups = std::collections::BTreeMap::<String, (bool, std::collections::BTreeSet<String>)>::new();
+    let mut parallel = false;
+    for p in policies {
+        match execution_group(state, p.profile, p.driver) {
+            Ok(None) => parallel = true,
+            Ok(Some((driver, group))) => {
+                let entry = groups.entry(driver).or_default();
+                if let Some(group) = group { entry.1.insert(group); }
+                else { entry.0 = true; }
+            }
+            Err(_) if !scoped => return 0,
+            Err(_) => {}
+        }
+    }
+    if !scoped && !groups.is_empty() { return 1; }
+    if parallel { return configured; }
+    groups.values().map(|(unknown, accounts)| if *unknown { 1.max(accounts.len()) } else { accounts.len() }).sum::<usize>().min(configured)
+}
+
+pub(crate) fn available_capacity(state: &State, policies: &[crate::controller_probe::ProbePolicy<'_>], ceiling: usize, active: usize, scoped: bool) -> usize {
+    if ceiling == 0 { return 0; }
+    if !scoped {
+        return if reserve_profiles(state, policies).is_ok() { ceiling } else { active.min(ceiling) };
+    }
+    // Retain the successful non-blocking reservations while counting to avoid
+    // counting the same account twice through aliases of a profile.
+    let mut acquired = Vec::new();
+    for p in policies {
+        let candidate = crate::controller_probe::ProbePolicy { profile:p.profile, driver:p.driver, model:p.model };
+        if let Ok(permit) = reserve_profiles(state, &[candidate]) {
+            if execution_group(state, p.profile, p.driver).is_ok_and(|group| group.is_none()) {
+                return ceiling;
+            }
+            acquired.push(permit);
+        }
+    }
+    (active + acquired.len()).min(ceiling)
 }
 
 fn profile_path(root: &State, name: &str) -> Result<PathBuf> {
@@ -367,7 +508,7 @@ pub(crate) struct NativePreflight {
 
 pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Result<NativePreflight> {
     let state = State::open(root).context("Use a private --state owned by the Runner user.")?;
-    let _guard = subscription_lock(&state, &job.provider).context("Account is busy; retry when idle.")?;
+    let _guard = subscription_lock(&state, &job.provider, driver).context("Account is busy; retry when idle.")?;
     let profile = load_profile(&state, &job.provider, driver)
         .context("Unavailable: integrate the installed CLI using managed_setup.py apply --cli first.")?;
     let jail = managed_jail::prepare(&job.provider, 15, WORKSPACE, crate::managed_network::Route::NativeCli)
@@ -528,21 +669,45 @@ fn acceptance_path(state: &State, name: &str) -> Result<PathBuf> {
     Ok(state.root().join("cli-providers").join(format!("{name}.native-verified.json")))
 }
 
+fn acceptance_models(actual: &Value, fingerprint: &str, driver: &str) -> Vec<String> {
+    if actual["fingerprint"] != fingerprint || actual["driver"] != driver { return Vec::new(); }
+    let valid = |model: &str| !model.is_empty() && model.len() <= 256 && model != "*" && !model.chars().any(char::is_control);
+    if let Some(model) = actual["model"].as_str() {
+        if actual.as_object().is_some_and(|o| o.len() == 3) && valid(model) { return vec![model.to_owned()]; }
+        return Vec::new();
+    }
+    let Some(models) = actual["models"].as_array() else { return Vec::new(); };
+    if !actual.as_object().is_some_and(|o| o.len() == 3) || models.len() > 64
+        || !models.iter().all(|m| m.as_str().is_some_and(valid)) { return Vec::new(); }
+    models.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
 fn acceptance_matches(actual: &Value, fingerprint: &str, driver: &str, model: &str) -> bool {
-    actual == &json!({"fingerprint":fingerprint,"driver":driver,"model":model})
+    acceptance_models(actual, fingerprint, driver).iter().any(|m| m == model)
+}
+
+pub(crate) fn verified_models(state: &State, name: &str, driver: &str) -> Vec<String> {
+    let Ok(fingerprint) = native_fingerprint(name, driver) else { return Vec::new(); };
+    acceptance_path(state, name).ok().and_then(|p| State::read::<Value>(&p).ok())
+        .map_or_else(Vec::new, |v| acceptance_models(&v, &fingerprint, driver))
 }
 
 pub(crate) fn native_accepted(state: &State, name: &str, driver: &str, model: &str) -> bool {
     native_fingerprint(name, driver).ok().is_some_and(|fingerprint| {
-        acceptance_path(state, name).ok()
-            .and_then(|p| State::read::<Value>(&p).ok())
+        acceptance_path(state, name).ok().and_then(|p| State::read::<Value>(&p).ok())
             .is_some_and(|v| acceptance_matches(&v, &fingerprint, driver, model))
     })
 }
 
 pub(crate) fn record_native_acceptance(state: &State, name: &str, driver: &str, model: &str, fingerprint: &str) -> Result<()> {
     ensure!(native_fingerprint(name, driver)? == fingerprint, "Managed profile changed during native acceptance; retry.");
-    State::write(&acceptance_path(state, name)?, &json!({"fingerprint":fingerprint,"driver":driver,"model":model}))
+    let path = acceptance_path(state, name)?;
+    let mut models = State::read::<Value>(&path).ok().map_or_else(Vec::new, |v| acceptance_models(&v, fingerprint, driver));
+    if !models.iter().any(|m| m == model) {
+        ensure!(models.len() < 64, "too many locally accepted models");
+        models.push(model.to_owned());
+    }
+    State::write(&path, &json!({"fingerprint":fingerprint,"driver":driver,"models":models}))
 }
 
 pub(crate) fn missing_managed() -> Value {
@@ -578,8 +743,8 @@ pub(crate) async fn cli_auth(root: &Path, name: &str, driver: &str, action: &str
     }
     const TIMEOUT: u64 = 120;
     let state = State::open(root).context("Configure the dedicated Runner state first.")?;
-    let _subscription = subscription_lock(&state, name)
-        .context("The CLI account is busy or the Runner state is not writable.")?;
+    let _subscription = subscription_lock(&state, name, driver)
+        .context("The CLI account is busy or the Runner state is not writable; drain its jobs before authentication.")?;
     let profile = load_profile(&state, name, driver)
         .context("Integrate the installed CLI into its dedicated managed runtime first.")?;
     if action != "status" {
@@ -628,7 +793,7 @@ pub(crate) async fn cli_auth(root: &Path, name: &str, driver: &str, action: &str
     Ok(())
 }
 
-pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
+pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value, _reservation: &SubscriptionGuard) -> Result<Value> {
     use crate::managed_network::Route;
     let route = match driver {
         "codex" => Route::CodexInference,
@@ -639,7 +804,6 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
         _ => return Ok(missing_managed()),
     };
     let state = State::open(root)?;
-    let _subscription = subscription_lock(&state, &job.provider)?;
     let Some(jail) = managed_jail::prepare(&job.provider, job.timeout, WORKSPACE, route).await? else {
         return Ok(missing_managed());
     };

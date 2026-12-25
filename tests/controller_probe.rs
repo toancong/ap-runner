@@ -203,3 +203,14 @@ fn dispatch_selects_only_an_exact_operator_approved_profile_driver_model() {
     request["provider"]["resolution"]["ref"] = json!("external");
     assert!(select_policy(&choices, &request).is_none());
 }
+
+#[test]
+fn explicit_profile_model_wildcard_selects_the_actual_requested_model() {
+    use ap_runner::controller_probe::select_policy;
+    let choices = [ProbePolicy { profile:"approved", driver:"codex", model:"*" }];
+    let mut request = json!({"provider":{"driver":"codex","model":"new-model","resolution":{"type":"local_profile","ref":"approved"}}});
+    let selected = select_policy(&choices, &request).unwrap();
+    assert_eq!(selected.model,"new-model");
+    request["provider"]["resolution"]["ref"] = json!("another");
+    assert!(select_policy(&choices, &request).is_none());
+}

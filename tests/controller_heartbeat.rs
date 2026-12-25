@@ -29,3 +29,12 @@ fn heartbeat_ack_rejects_another_registration_and_invalid_poll_bounds() {
     .unwrap();
     assert!(bogus.validate("alpha-registration").is_err());
 }
+
+#[test]
+fn runtime_heartbeat_can_report_draining_above_reduced_capacity() {
+    let wire = serde_json::to_value(Heartbeat::runtime("alpha-registration", "0.1.0", 2, 4).unwrap()).unwrap();
+    assert_eq!(wire["capacity"], 2);
+    assert_eq!(wire["active"], 4);
+    assert_eq!(wire["providers"], json!([]));
+    assert!(Heartbeat::runtime("alpha", "0.1.0", 257, 0).is_err());
+}

@@ -19,6 +19,8 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub struct PollRequest {
     pub version: u8,
     pub registration_id: String,
+    #[serde(default, deserialize_with = "present_profiles", skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<crate::controller::OwnedPolicy>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -27,6 +29,10 @@ pub struct PollResponse {
     pub version: u8,
     #[serde(deserialize_with = "present_claim")]
     pub claim: Option<Claim>,
+}
+
+fn present_profiles<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<Option<Vec<crate::controller::OwnedPolicy>>, D::Error> {
+    Vec::<crate::controller::OwnedPolicy>::deserialize(de).map(Some)
 }
 
 fn present_claim<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<Option<Claim>, D::Error> {
@@ -199,13 +205,21 @@ impl PollRequest {
         let message = Self {
             version: 1,
             registration_id: registration_id.into(),
+            profiles: None,
         };
         message.validate()?;
         Ok(message)
     }
 
+    pub fn scoped(registration_id: &str, profiles: Vec<crate::controller::OwnedPolicy>) -> Result<Self> {
+        let mut message = Self::new(registration_id)?;
+        message.profiles = Some(profiles);
+        message.validate()?;
+        Ok(message)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let message: Self = decode(bytes, MAX_SMALL_BODY_BYTES)?;
+        let message: Self = decode(bytes, 64 * 1024)?;
         message.validate()?;
         Ok(message)
     }
@@ -215,6 +229,10 @@ impl PollRequest {
             self.version == 1 && registration(&self.registration_id),
             "invalid poll request"
         );
+        if let Some(profiles) = &self.profiles {
+            ensure!(!profiles.is_empty(), "empty scoped poll");
+            crate::controller::AliasConfig { profiles: profiles.clone(), ..Default::default() }.validate()?;
+        }
         Ok(())
     }
 }

@@ -14,10 +14,42 @@ The `upstream` branch retains a repository-owned snapshot of Laravel AI Rust, in
 
 ## Managed Linux setup
 
-See [managed setup and acceptance](docs/managed-setup.md) for the host setup
-helper, operator CLI lifecycle, and the credential-free `doctor` check.
-Setup does not enable a remote mode, log in to an account, or grant Internet
-access. Those require separate operator-controlled settings and acceptance.
+Install the reviewed Linux binary once, then prepare the host and its single
+native systemd service:
+
+```sh
+sudo install -D -m 0755 target/release/ap-runner /usr/local/bin/ap-runner
+sudo ap-runner setup
+ar() { sudo -u ap-runner -- /usr/local/bin/ap-runner "$@"; }
+ar register --alias controller-a --capacity 4
+ar register --alias controller-b --capacity 2
+sudo ap-runner start
+ar status
+ar doctor
+```
+
+Registration prompts for the controller URL and one-use token; use protected
+stdin for automation, never a secret argument or environment variable.
+Approve existing integrated profiles once with `ar configure --shared --profile coding`
+(or specify `--driver` and `--model` for narrower policy). New registrations
+inherit the shared allowlist; older registrations and restrictive aliases use
+`ar configure --alias NAME --inherit-shared` explicitly. Discovery never grants
+access, installs a vendor CLI, or authenticates.
+Capacity is local to each alias, not borrowed from another. Status separates
+claimed jobs, executing jobs, configured ceiling, effective ceiling and last
+advertised capacity. See deployment guide for native account limitations.
+The daemon reloads alias settings without a service per controller.
+Use `configure`, `unregister`, `stop`, `restart`, and `logs` for operations.
+To start after reboot, an administrator may explicitly enable
+`ap-runner-native.service`. Setup itself neither starts nor enables the
+service, registers a controller, logs into a vendor account, or opens job
+Internet access.
+
+See [native deployment](docs/deployment.md) for the full register, configure,
+re-register and upgrade flow, [managed setup](docs/managed-setup.md) for
+operator CLI authentication and sandbox readiness, and
+[verified native release updates](docs/native-release.md) for the drain-first
+binary updater.
 
 ## Library integration
 
@@ -34,14 +66,15 @@ The public library exposes `application()`, `run_cli()`, `execution::{Job, Provi
 
 See `examples/validate_job.rs` for a typed job and tool schema validation example. The execution receipt preserves its JSON contract; `execution::ExecutionErrorCode` enumerates the known runtime failure codes.
 
+For controller ledger reads, use `controller::Store::job_scope(alias)` to resolve the current local registration incarnation; existing legacy scope keys remain readable.
+
 The standalone CLI is a thin entrypoint using the same library. Compatibility is tested against the pinned Laravel AI SDK; this does not imply that every upstream capability is exposed by the runner.
 
 ## Local execution
 
-The current implementation supports private filesystem-backed job submission, bounded process-based workers, and API-provider inference.
+The daemon also preserves private filesystem-backed local job submission, bounded process-based workers, and API-provider inference. This trusted local compatibility path is not the remote sandbox boundary.
 
 ```sh
-target/release/ap-runner register --state ./storage
 target/release/ap-runner configure-provider --state ./storage --name local --file provider.json
 target/release/ap-runner daemon --state ./storage --capacity 4
 ```
@@ -77,13 +110,12 @@ A trusted local controller can invoke the execute-job command with a private job
 An opt-in [Runner-owned v1 contract](contracts/v1/registration.md) defines
 registration and credential rotation. Controller implementations must conform to the versioned protocol.
 
-    ap-runner controller-enroll --state ./storage --alias example --url https://controller.example/runner/v1/ < one-use-token
+    ap-runner register --state ./storage --alias example --url https://controller.example/runner/v1/ < one-use-token
     ap-runner controller-refresh --state ./storage --alias example
 
 Supply the one-use token via stdin, not an argument or environment variable.
 Use private storage and remove the token input file after it is consumed.
-Separate aliases keep independent controller sessions. The daemon still runs
-local jobs only; registration does not enable remote execution.
+Separate aliases keep independent controller sessions. The normal daemon loads registered aliases and their explicit local provider policies. Enrollment alone does not establish execution readiness. Old enrollment and refresh commands are compatibility/diagnostic interfaces; use `register` for normal operations.
 
 ### Disposable API probe
 
@@ -98,12 +130,12 @@ uses no tools or artifacts, makes at most one provider step, and is bounded by
 15 seconds plus the lease. It persists a terminal receipt before sending it.
 A repeat after a broken delivery uses that saved receipt when the controller
 still holds the claim; a persisted start with no receipt remains unknown.
-The ordinary daemon still does not consume remote jobs. This probe does not
-verify workspace execution, production providers, or an application workflow.
+The probe is not needed for normal daemon operation and does not verify
+workspace execution, production providers, or an application workflow.
 
 ## Status
 
-The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote provider execution requires a local NsJail profile and uses the bounded v1 modes described below. The native polling service supports one registration and one leased attempt at a time; remote tool-grant dispatch, lease-scoped credentials and binary artifact transport are not implemented. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
+The local controller interface supports dynamic tool grants, native provider tools and external inference. Remote provider execution requires a local NsJail profile and uses the bounded v1 modes described below. The native service manages independent alias admission, sessions, and durable claims; older controllers may only support registration-only heartbeat and one outstanding lease. Remote tool-grant dispatch, lease-scoped provider credential resolution and binary artifact transport remain separate contract capabilities, not implied by this daemon. Do not use this release for untrusted workloads or expose the private state directory. The runtime has not yet been validated in a production deployment.
 
 ## Bounded structured inference
 
@@ -114,7 +146,7 @@ It accepts one bounded API inference without tools or filesystem access and
 returns a strict JSON object candidate. The offered schema guides inference;
 the controller still owns authoritative schema and business validation.
 The local outbox can resend the same receipt after transport interruption. Terminal HTTP 409/410 rejection preserves a private delivery disposition and the original durable receipt, but does not count as acknowledged; it permits a new independent claim. Size and monitor the private state filesystem; records are not implicitly evicted.
-This command does not enable daemon scheduling.
+This one-shot command is a diagnostic rather than a production scheduling requirement.
 
 For a short attended polling session, use the same profile options with
 `controller-json-loop`. Set `--max-jobs`, `--idle-polls`, and
@@ -122,7 +154,7 @@ For a short attended polling session, use the same profile options with
 SIGTERM or SIGINT before exiting rather than claiming more work. JSON jobs
 require an authenticated lease renewal before starting and renew during work;
 a fence stops the local execution and uncertain provider outcomes are never
-replayed automatically. Use `--continuous` instead of job and idle caps for a service-managed polling loop; it keeps the same single-job admission, deadline, outbox and graceful drain. This remains one registration and one job at a time. The local operator can add exact profile/driver/model tuples with `--additional-profiles /path/to/allowlist.json` (a JSON array of objects with `profile`, `driver`, `model` strings); the existing three flags remain the primary tuple. The offer selects only a matching approved tuple, never a new profile or mode privilege. Long renewable JSON jobs honor `--max-timeout-seconds` (default 3600, limited by local policy and active lease).
+replayed automatically. Use `daemon` for production. The older `--continuous` interface remains for compatibility, not as the installed native service entrypoint. The local operator can add exact profile/driver/model tuples with `--additional-profiles /path/to/allowlist.json` (a JSON array of objects with `profile`, `driver`, `model` strings); the existing three flags remain the primary tuple. The offer selects only a matching approved tuple, never a new profile or mode privilege. Long renewable JSON jobs honor `--max-timeout-seconds` (default 3600, limited by local policy and active lease).
 
 See [Restricted CLI JSON inference pilot](docs/restricted-cli-inference.md) for operator-installed subscription CLIs.
 

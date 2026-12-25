@@ -84,3 +84,13 @@ class ExecutionContractTest(unittest.TestCase):
         envelope.update(request_json=raw, request_sha256=hashlib.sha256(raw.encode()).hexdigest())
         with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
             self.validate(envelope)
+
+
+    def test_scoped_poll_contract(self):
+        schema = json.loads((CONTRACT / "transport.schema.json").read_text())
+        validator = Draft202012Validator({"$defs": schema["$defs"], "$ref": "#/$defs/poll_request"})
+        legacy = {"version": 1, "registration_id": "reg"}
+        validator.validate(legacy)
+        validator.validate({**legacy, "profiles": [{"profile": "coding", "driver": "codex", "model": "*"}]})
+        for profiles in ([], None, [{"profile": "../bad", "driver": "codex", "model": "*"}]):
+            self.assertFalse(validator.is_valid({**legacy, "profiles": profiles}))

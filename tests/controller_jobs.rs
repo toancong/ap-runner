@@ -201,3 +201,28 @@ fn durable_ledger_does_not_stop_at_the_old_lifetime_job_cap() {
     }
     assert_eq!(ledger.accept_offer(&scope, &original).unwrap().id(), first.id());
 }
+
+#[test]
+fn local_binding_incarnation_preserves_legacy_scope_and_isolates_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = JobLedger::open(&temp.path().join("private")).unwrap();
+    let legacy = ControllerScope::new("alias", "registration-shared").unwrap();
+    let a = ControllerScope::with_incarnation("alias", "registration-shared", Some("incarnation-1")).unwrap();
+    let b = ControllerScope::with_incarnation("alias", "registration-shared", Some("incarnation-2")).unwrap();
+    let wire = serde_json::to_value(&a).unwrap();
+    assert_eq!(wire["alias"], "alias");
+    assert_eq!(wire["incarnation"], "incarnation-1");
+    assert!(serde_json::to_value(&legacy).unwrap().get("incarnation").is_none());
+    let fixture = fixtures();
+    let offer = &fixture["valid"]["cli_agent"];
+    let receipt = &fixture["valid"]["completed"];
+    let old = ledger.accept_offer(&legacy, offer).unwrap();
+    let first = ledger.accept_offer(&a, offer).unwrap();
+    ledger.commit_receipt(&a, receipt).unwrap();
+    assert!(ledger.get(&b, "job-186").unwrap().is_none());
+    let second = ledger.accept_offer(&b, offer).unwrap();
+    assert_ne!(old.id(), first.id());
+    assert_ne!(first.id(), second.id());
+    assert!(second.receipt().is_none());
+    assert_eq!(ledger.get(&a, "job-186").unwrap().unwrap().receipt(), Some(receipt));
+}

@@ -1,5 +1,129 @@
-# Isolated staging: one bounded API Runner
+# Native deployment and controller operations
 
+The native executable is installed once. One systemd service loads all local
+controller bindings and their independent worker limits. No container engine,
+database server, message broker, separate daemon per alias, or vendor CLI
+distribution is needed. The old container example below remains an attended
+protocol diagnostic, not a replacement for managed Linux setup.
+
+## Install, register and start
+
+On Ubuntu 24.04 or Debian 12/13, install the matching reviewed binary. See
+[verified releases](native-release.md) for CI-built artifacts and
+[managed setup](managed-setup.md) for supported host and sandbox prerequisites.
+
+```sh
+sudo install -D -m 0755 target/release/ap-runner /usr/local/bin/ap-runner
+sudo /usr/local/bin/ap-runner setup
+ar() { sudo -u ap-runner -- /usr/local/bin/ap-runner "$@"; }
+ar register --alias controller-a --capacity 4
+ar register --alias controller-b --capacity 2
+```
+
+Use the application's authorized, one-use registration token and a trusted
+HTTPS base ending `/runner/v1/`. The two aliases may use the same URL if they
+represent different registrations. Alias is a local label, not a credential.
+Non-interactive enrollment accepts the one-use token on protected stdin:
+
+```sh
+ar register --alias controller-c --capacity 1 --url "$CONTROLLER_URL" < "$TOKEN_FILE"
+```
+
+Pipe a trusted secret reader or use a temporary operator-owned input file
+with mode 0600, then remove it once consumed. Never put tokens in shell
+arguments, environment variables, unit files, logs or the repository.
+
+Install or configure each local provider using the existing provider/CLI
+setup flow; CLI authentication is an operator action, not an enrollment
+step. Discover and approve an existing profile once, rather than duplicating
+provider configuration for every controller:
+
+```sh
+ar discover
+ar configure --shared --profile coding                 # infer its driver, delegate model choice
+ar configure --shared --profile narration --model "$MODEL_B"
+ar configure --alias controller-b --profile narration --model "$MODEL_B"  # optional exclusive policy
+ar configure --alias controller-b --inherit-shared      # opt back into shared policy
+sudo /usr/local/bin/ap-runner start
+ar status
+ar doctor
+sudo /usr/local/bin/ap-runner logs --alias controller-a
+```
+
+The shared allowlist is operator permission, not a provider registry. Adding a
+profile by name explicitly authorizes it for aliases inheriting shared policy.
+Omitting the model (or passing the literal quoted `'*'`) lets the controller
+choose a concrete model under that profile; actual job admission and vendor
+acceptance still apply. Use `--profiles-file` for an exact allowlist, including
+an empty array to revoke all shared permissions or to deny all on one alias.
+Existing aliases with explicit policies retain them; registrations created
+before shared inheritance existed do not silently acquire new grants.
+An independently installed/configured provider is discovered, not automatically
+approved. CLI install/update/login are operator actions; no credential export.
+
+Use a separate account for controllers requiring credential isolation. Alias
+sharing is an explicit policy decision. API calls and ephemeral gateway
+profiles have independent per-job workspaces/processes and may overlap up to
+each alias's cap; no host credential is copied to a job home. Native subscription
+profiles retain an account guard while a vendor may rotate credentials or
+modify its managed home. An unknown account group serializes only its driver;
+operator-confirmed independent account groups permit overlap. See
+[concurrency verification](concurrency.md) for the vendor boundary.
+
+The runner reserves credential groups before taking a lease, not after claim.
+A controller advertising `scoped_poll: true` on heartbeat permits independent
+workers to request specific reserved profiles, including separate native
+accounts. For an older unfiltered controller, the runner must reserve every
+possible CLI group before polling; if any group is serial, the safe effective
+ceiling is one. This is not the default for a scope-aware controller. A legacy
+controller rejecting nonzero capacity (HTTP 400/422) still receives zero-count
+heartbeats and one-at-most polling. On account contention the advertised
+capacity may be lower than the effective ceiling; no job is claimed to wait for
+an account lock. The next heartbeat reports updated capacity.
+
+Status reports configured capacity (operator upper bound), effective capacity
+(profile and negotiated protocol ceiling), advertised capacity (last acknowledged
+available-capacity sample, otherwise unverified), claimed jobs, and executing
+jobs. A profile-less alias reports `needs_configuration`; a profile with no
+configured sandbox/network or required model acceptance reports
+`provider_unavailable`. Wires intentionally retain empty `providers`: discovery
+or local prerequisites are not proof of authentication, model access, quota or
+live verification. Doctor verifies local/provider status without claiming
+execution success; explicit live acceptance is required for protected native
+models where applicable. Re-register revoked credentials rather than reuse tokens.
+
+The service may be enabled to start on boot with
+`sudo systemctl enable ap-runner-native.service` after validation. Setup
+does not enable, start or restart the daemon.
+
+## Live configuration and re-registration
+
+```sh
+ar configure --alias controller-a --capacity 8
+ar register --alias controller-b
+ar unregister --alias controller-b
+```
+
+Capacity is an independent upper bound per alias; a reduction drains
+existing work below the new limit without cancellation solely for capacity.
+No alias borrows another's unused slots. When replacing a registration,
+confirm the existing binding before entering the new one-use token. The
+replacement must preserve the old binding if enrollment fails, and old
+identity receipts must not be delivered using the new credentials. Revoke
+the old registration on its issuing controller when appropriate; local
+unregistration does not imply controller-side revocation. For explicit
+non-interactive replacement of an existing alias, use
+`register --alias controller-b --url "$CONTROLLER_URL" --replace < "$TOKEN_FILE"`;
+non-interactive local removal requires `unregister --alias controller-b --yes`.
+The command must wait for the alias lifecycle to quiesce before changing
+identity; operators may revoke an old registration controller-side to fence
+its active leases. The other alias remains active.
+
+For an existing native service, see the state-preserving migration in
+[verified releases](native-release.md). Do not delete private state, copy
+credentials from another controller, or re-register just to restart.
+
+## Attended container protocol check (legacy diagnostic)
 Use this runbook for an attended staging check, not a production worker.
 The container starts no listener, requires no host engine socket, and
 exposes no ports. Its only deployed workload here is bounded API inference

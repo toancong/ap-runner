@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Stdio};
 use tokio::io::AsyncWriteExt;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProbePolicy<'a> {
     pub profile: &'a str,
@@ -18,11 +18,14 @@ pub struct ProbePolicy<'a> {
 }
 
 /// Select the exact locally approved tuple; the wire cannot supply new policy.
-pub fn select_policy<'a, 'b>(policies: &'a [ProbePolicy<'b>], request: &Value) -> Option<&'a ProbePolicy<'b>> {
+pub fn select_policy<'a>(policies: &[ProbePolicy<'a>], request: &'a Value) -> Option<ProbePolicy<'a>> {
     let provider = &request["provider"];
     if provider["resolution"]["type"] != "local_profile" { return None; }
+    let model = provider["model"].as_str()?;
+    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) || model == "*" { return None; }
     policies.iter().find(|policy| provider["driver"] == policy.driver
-        && provider["model"] == policy.model && provider["resolution"]["ref"] == policy.profile)
+        && (provider["model"] == policy.model || policy.model == "*") && provider["resolution"]["ref"] == policy.profile)
+        .map(|policy| ProbePolicy { profile: policy.profile, driver: policy.driver, model })
 }
 
 const JSON_INPUT_BYTES: usize = 64 * 1024;
@@ -229,20 +232,10 @@ mod api_jail_tests {
     }
 }
 
-fn config_for(state: &State, job: &Job, driver: &str) -> Result<Provider> {
-    let path = state.path("providers", &job.provider)?;
-    let profile: Provider = State::read(&path)?;
+pub(crate) fn config_for(state: &State, name: &str, driver: &str) -> Result<Provider> {
+    let path = state.path("providers", name)?;
+    let mut profile: Provider = State::read(&path)?;
     ensure!(profile.driver == driver, "operator profile driver does not match probe");
-    Ok(profile)
-}
-
-pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result<Value> {
-
-    let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output", crate::managed_network::Route::Api).await? else {
-        return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
-    };
-    let state = State::open(root)?;
-    let mut profile = config_for(&state, job, driver)?;
     ensure!(profile.key.is_none() || profile.key_env.is_none(), "ambiguous operator profile");
     if let Some(name) = profile.key_env.take() {
         ensure!(
@@ -257,6 +250,17 @@ pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result
         );
         profile.key = Some(std::env::var(name).context("profile credential unavailable")?);
     }
+    ensure!(profile.key.as_ref().is_none_or(|value| !value.is_empty()), "empty provider credential");
+    Ok(profile)
+}
+
+pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result<Value> {
+
+    let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output", crate::managed_network::Route::Api).await? else {
+        return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+    };
+    let state = State::open(root)?;
+    let profile = config_for(&state, &job.provider, driver)?;
 
     // Only these two private per-job directories cross the boundary. No
     // controller binding, outbox, address book, state or inherited environment.
@@ -412,19 +416,72 @@ pub struct PendingProbe {
     pub offer: Value,
     pub lease_token: String,
     pub lease_expires_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_denied: bool,
 }
 
-pub struct ProbeOutbox(State);
+pub struct ProbeOutbox(std::path::PathBuf);
 
 impl ProbeOutbox {
     pub fn open(root: &Path) -> Result<Self> {
-        Ok(Self(State::open(root)?))
+        Ok(Self(State::open(root)?.root().to_owned()))
+    }
+
+    /// Slot zero of a legacy registration uses its original durable outbox.
+    /// Other slots and replacement registrations use disjoint private state.
+    pub(crate) fn for_slot(root: &Path, alias: &str, registration_id: &str,
+        incarnation: Option<&str>, slot: usize) -> Result<Self> {
+        State::validate_id(alias)?;
+        State::validate_id(registration_id)?;
+        if slot == 0 && incarnation.is_none() {
+            return Self::open(root);
+        }
+        let incarnation = incarnation.unwrap_or("initial");
+        State::validate_id(incarnation)?;
+        let mut path = root.to_owned();
+        for component in ["controller-outboxes", alias, incarnation, registration_id, &format!("slot-{slot}")] {
+            use std::{fs, os::unix::fs::{DirBuilderExt, PermissionsExt}};
+            path.push(component);
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => fs::File::open(path.parent().context("missing outbox parent")?)?.sync_all()?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.permissions().mode() & 0o077 == 0,
+                "invalid controller outbox directory");
+        }
+        Ok(Self(path))
+    }
+
+    pub(crate) fn pending_slots(root: &Path, alias: &str, registration_id: &str,
+        incarnation: Option<&str>) -> Result<Vec<usize>> {
+        State::validate_id(alias)?;
+        State::validate_id(registration_id)?;
+        let mut slots = Vec::new();
+        if incarnation.is_none() && Self::open(root)?.load(alias, registration_id)?.is_some() {
+            slots.push(0);
+        }
+        let binding = root.join("controller-outboxes").join(alias).join(incarnation.unwrap_or("initial")).join(registration_id);
+        if binding.try_exists()? {
+            for entry in std::fs::read_dir(binding)? {
+                let entry = entry?;
+                if let Some(slot) = entry.file_name().to_str().and_then(|n| n.strip_prefix("slot-")).and_then(|n| n.parse::<usize>().ok()) {
+                    if slot < 256 && Self::for_slot(root, alias, registration_id, incarnation, slot)?.load(alias, registration_id)?.is_some() {
+                        slots.push(slot);
+                    }
+                }
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        Ok(slots)
     }
 
     fn path(&self, alias: &str) -> Result<std::path::PathBuf> {
         State::validate_id(alias)?;
         ensure!(alias.len() <= 64, "invalid binding alias");
-        Ok(self.0.root().join(format!("probe-outbox-{alias}.json")))
+        Ok(self.0.join(format!("probe-outbox-{alias}.json")))
     }
 
     // The caller must hold its binding probe-run lock over load/send/clear.
@@ -449,6 +506,11 @@ impl ProbeOutbox {
         lease_token: &str,
         lease_expires_at: u64,
     ) -> Result<()> {
+        self.save_scoped(alias, registration_id, offer, lease_token, lease_expires_at, false)
+    }
+
+    pub(crate) fn save_scoped(&self, alias: &str, registration_id: &str, offer: &Value,
+        lease_token: &str, lease_expires_at: u64, scope_denied: bool) -> Result<()> {
         let path = self.path(alias)?;
         State::validate_id(registration_id)?;
         ensure!(!path.try_exists()?, "probe outbox already has pending work");
@@ -459,6 +521,7 @@ impl ProbeOutbox {
                 offer: offer.clone(),
                 lease_token: lease_token.to_owned(),
                 lease_expires_at,
+                scope_denied,
             },
         )
     }
@@ -470,14 +533,14 @@ impl ProbeOutbox {
         State::validate_id(alias)?;
         uuid::Uuid::parse_str(id).context("invalid durable job ID")?;
         ensure!(matches!(status, 409 | 410), "not a terminal receipt rejection");
-        let marker = self.0.root().join(format!("probe-rejected-{alias}-{id}.json"));
+        let marker = self.0.join(format!("probe-rejected-{alias}-{id}.json"));
         State::write(&marker, &json!({"receipt_id":receipt_id,"http_status":status,"accepted":false}))?;
         self.clear(alias)
     }
 
     pub fn clear(&self, alias: &str) -> Result<()> {
         std::fs::remove_file(self.path(alias)?)?;
-        std::fs::File::open(self.0.root())?.sync_all()?;
+        std::fs::File::open(&self.0)?.sync_all()?;
         Ok(())
     }
 }
@@ -485,6 +548,20 @@ impl ProbeOutbox {
 #[cfg(test)]
 mod structured_tests {
     use super::*;
+
+    #[test]
+    fn replacement_incarnation_cannot_load_older_slot_or_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("private");
+        State::open(&root).unwrap();
+        let old = ProbeOutbox::for_slot(&root,"alias","same-registration",Some("old"),3).unwrap();
+        old.save("alias","same-registration",&offer(),"old-secret-proof",1000).unwrap();
+        assert_eq!(ProbeOutbox::pending_slots(&root,"alias","same-registration",Some("old")).unwrap(),vec![3]);
+        assert!(ProbeOutbox::pending_slots(&root,"alias","same-registration",Some("new")).unwrap().is_empty());
+        let new = ProbeOutbox::for_slot(&root,"alias","same-registration",Some("new"),3).unwrap();
+        assert!(new.load("alias","same-registration").unwrap().is_none());
+        assert_eq!(old.load("alias","same-registration").unwrap().unwrap().lease_token,"old-secret-proof");
+    }
 
     fn offer() -> Value {
         json!({"job_key":"fixture-a","attempt_id":"fixture-b","request_sha256":"1".repeat(64)})

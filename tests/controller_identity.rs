@@ -140,3 +140,20 @@ fn versioned_session_rejects_unknown_version_and_secrets_do_not_appear_in_debug(
             .is_err()
     );
 }
+
+
+#[test]
+fn old_binding_without_alias_policy_keeps_single_job_default() {
+    let temp=tempfile::tempdir().unwrap();
+    let root=temp.path().join("state");
+    let store=open(&root);
+    store.enroll("legacy","https://alpha.example/runner/v1/",&session("alpha",1)).unwrap();
+    let path=root.join("binding-legacy.json");
+    let mut saved: serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("config");
+    saved.as_object_mut().unwrap().remove("incarnation");
+    std::fs::write(path,serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert_eq!(store.alias_config("legacy").unwrap().capacity,1);
+    assert!(store.alias_config("legacy").unwrap().profiles.is_empty());
+    assert_eq!(store.begin_refresh("legacy").unwrap().refresh_token,"test-refresh-1");
+}

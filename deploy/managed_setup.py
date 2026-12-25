@@ -25,6 +25,76 @@ from urllib import request
 CONFIG = Path('/etc/ap-runner')
 RUNTIME = Path('/opt/ap-runner/managed-runtime')
 NSJAIL = Path('/usr/bin/nsjail')
+# Native service template is embedded so the standalone binary can pipe
+# this reviewed script to isolated Python without a source checkout. The
+# packaged unit is checked against the default template in regression tests.
+SYSTEMD_UNIT = Path('/etc/systemd/system/ap-runner-native.service')
+RELEASE_BINARY = Path('/opt/ap-runner/current/ap-runner')
+LEGACY_NATIVE_UNIT = b"""[Unit]
+Description=Runner managed native execution
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ap-runner
+Group=ap-runner
+StateDirectory=ap-runner
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/ap-runner/native.env
+ExecStartPre=/opt/ap-runner/current/ap-runner controller-heartbeat --state /var/lib/ap-runner --alias ${RUNNER_ALIAS}
+ExecStart=/opt/ap-runner/current/ap-runner controller-json-loop --state /var/lib/ap-runner --alias ${RUNNER_ALIAS} --profile ${RUNNER_PROFILE} --driver ${RUNNER_DRIVER} --model ${RUNNER_MODEL} --continuous --interval-seconds 15
+Restart=on-failure
+RestartSec=15s
+RemainAfterExit=yes
+TimeoutStartSec=55s
+TimeoutStopSec=3720s
+KillMode=mixed
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=1G,mode=1777
+TasksMax=512
+MemoryMax=6G
+ProtectSystem=strict
+ReadWritePaths=-/opt/ap-runner/managed-runtime/providers
+ProtectHome=yes
+StandardOutput=journal
+StandardError=journal
+"""
+NATIVE_UNIT = b"""[Unit]
+Description=Runner unified multi-controller daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ap-runner
+Group=ap-runner
+StateDirectory=ap-runner
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/ap-runner/current/ap-runner daemon --state /var/lib/ap-runner
+Restart=on-failure
+RestartSec=15s
+RemainAfterExit=yes
+TimeoutStartSec=55s
+TimeoutStopSec=3720s
+KillMode=mixed
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=1G,mode=1777
+TasksMax=512
+MemoryMax=6G
+ProtectSystem=strict
+ReadWritePaths=-/opt/ap-runner/managed-runtime/providers
+ProtectHome=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
 OFFLINE = b'{"mode":"offline"}\n'
 PUBLIC_INTERNET = b'{"mode":"public_internet"}\n'
 USERS = ('ap-runner',)
@@ -149,6 +219,76 @@ def install_new(path, data, mode):
         except FileExistsError:
             pass
     trusted_file(path, executable=bool(mode & 0o111))
+
+
+def native_unit(binary):
+    binary = Path(binary)
+    # ExecStart performs systemd specifier/variable expansion; accept only
+    # simple absolute paths, not an arbitrary command or shell expression.
+    if (not binary.is_absolute() or '..' in binary.parts
+            or not re.fullmatch(r'/[A-Za-z0-9_./+-]+', str(binary))):
+        raise ValueError('use a simple absolute Runner executable path')
+    return NATIVE_UNIT.replace(str(RELEASE_BINARY).encode(), str(binary).encode())
+
+
+def validate_runner_binary(binary):
+    """A service must never start an executable from a mutable user path."""
+    binary = Path(binary)
+    if binary != RELEASE_BINARY:
+        trusted_file(binary, executable=True)
+        return
+    current = binary.parent
+    trusted_dir(current.parent)
+    if not os.path.lexists(current):
+        # The approved native release updater installs this root-controlled
+        # symlink atomically after verification; setup need not activate it.
+        return
+    if current.is_symlink():
+        info = current.lstat()
+        if info.st_uid != 0:
+            raise ValueError('current release must be selected by root')
+        target = current.resolve(strict=True)
+        if target.parent != current.parent / 'releases':
+            raise ValueError('current release must point into the local release store')
+        trusted_file(target / binary.name, executable=True)
+    else:
+        trusted_file(binary, executable=True)
+
+
+def require_inactive_legacy_unit():
+    result = subprocess.run(('/usr/bin/systemctl', 'show', 'ap-runner-native.service',
+                             '--property=ActiveState', '--value'),
+                            check=True, env=env(), text=True, capture_output=True)
+    if result.stdout.strip() != 'inactive':
+        raise ValueError('legacy Runner must be drained and stopped before unit migration; use the drain-first updater')
+
+
+def install_service(binary):
+    if os.geteuid() != 0:
+        raise ValueError('service installation must run as root')
+    desired = native_unit(binary)
+    validate_runner_binary(binary)
+    # A second setup operation must not overwrite a concurrently edited unit.
+    trusted_dir(CONFIG, create=True)
+    lock = CONFIG / '.managed-setup.lock'
+    install_new(lock, b'', 0o600)
+    with lock.open('rb') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        trusted_dir(SYSTEMD_UNIT.parent)
+        if os.path.lexists(SYSTEMD_UNIT):
+            trusted_file(SYSTEMD_UNIT)
+            current = SYSTEMD_UNIT.read_bytes()
+            if current == LEGACY_NATIVE_UNIT:
+                require_inactive_legacy_unit()
+                update_managed_file(SYSTEMD_UNIT, desired, 0o644)
+            elif current != desired:
+                raise ValueError('existing operator systemd unit preserved; review it manually')
+        else:
+            install_new(SYSTEMD_UNIT, desired, 0o644)
+            if SYSTEMD_UNIT.read_bytes() != desired:
+                raise ValueError('existing operator systemd unit preserved; review it manually')
+        run(('/usr/bin/systemctl', 'daemon-reload'))
+    print('Native Runner unit installed. No registration, service start or enable was performed.')
 
 
 def verify_jail_bytes(data, expected):
@@ -677,8 +817,14 @@ def main(argv=None):
     parser.add_argument('--build-nsjail', action='store_true', help='build pinned NsJail if absent (the default)')
     parser.add_argument('--runtime-package', action='append', type=package_name, default=[],
                         help='add a signed distro package to the initial jail image (repeatable)')
+    parser.add_argument('--install-service', action='store_true', help='after successful setup, install the single native systemd unit without starting it')
+    parser.add_argument('--runner-binary', type=Path, help='trusted absolute executable path for the native service')
     args = parser.parse_args(argv)
     try:
+        if args.install_service and args.action != 'apply':
+            raise ValueError('--install-service only applies to apply')
+        if args.runner_binary is not None and not args.install_service:
+            raise ValueError('--runner-binary requires --install-service')
         cli = (args.cli, args.binary, args.cli_version)
         profile = args.profile if args.profile is not None else args.cli or 'default'
         if any(cli) and (not args.cli or not args.cli_version or args.action != 'apply' or profile == 'default'):
@@ -704,10 +850,13 @@ def main(argv=None):
             return 0
         if args.action == 'check':
             return inspect(profile)
-        return apply(profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
+        result = apply(profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
                      **({"cli": cli, "allow_internet": args.allow_internet} if args.cli else {"allow_internet": True} if args.allow_internet else {}),
                      **({"revalidate": True} if args.revalidate else {}),
                      **({"tool_domains": args.tool_domain} if args.tool_domain else {}))
+        if result == 0 and args.install_service:
+            install_service(args.runner_binary or RELEASE_BINARY)
+        return result
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'managed setup: {error}', file=sys.stderr)
         return 1

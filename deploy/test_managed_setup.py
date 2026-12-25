@@ -229,6 +229,70 @@ class ManagedSetupTest(unittest.TestCase):
         apply.assert_not_called()
 
 
+
+class NativeServiceTest(unittest.TestCase):
+    def test_unit_matches_packaged_service_and_is_controller_neutral(self):
+        unit = setup.native_unit(setup.RELEASE_BINARY)
+        self.assertEqual(unit, pathlib.Path(__file__).with_name('ap-runner-native.service').read_bytes())
+        self.assertIn(b'ExecStart=/opt/ap-runner/current/ap-runner daemon --state /var/lib/ap-runner\n', unit)
+        self.assertIn(b'WantedBy=multi-user.target', unit)
+        self.assertNotIn(b'RUNNER_ALIAS', unit)
+        self.assertNotIn(b'ExecStartPre=', unit)
+        self.assertNotIn(b'EnvironmentFile=', unit)
+        self.assertIn(b'KillMode=mixed', unit)
+        self.assertIn(b'RemainAfterExit=yes', unit)
+
+    def test_service_install_is_repeatable_and_migrates_only_exact_shipped_legacy_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = pathlib.Path(directory) / 'runner.service'
+            unit.write_bytes(setup.LEGACY_NATIVE_UNIT)
+            updates = []
+            def install(path, data, mode):
+                if not path.exists():
+                    path.write_bytes(data)
+            def replace(path, data, mode):
+                updates.append(path)
+                path.write_bytes(data)
+            with patch.object(setup, 'SYSTEMD_UNIT', unit), patch.object(setup, 'CONFIG', unit.parent), \
+                 patch.object(setup.os, 'geteuid', return_value=0), \
+                 patch.object(setup, 'validate_runner_binary'), \
+                 patch.object(setup, 'trusted_dir'), patch.object(setup, 'trusted_file'), \
+                 patch.object(setup, 'install_new', side_effect=install), \
+                 patch.object(setup, 'update_managed_file', side_effect=replace), \
+                 patch.object(setup, 'require_inactive_legacy_unit') as inactive, \
+                 patch.object(setup, 'run') as run:
+                inactive.side_effect = ValueError("legacy Runner must be drained")
+                with self.assertRaisesRegex(ValueError, "must be drained"):
+                    setup.install_service(setup.RELEASE_BINARY)
+                self.assertEqual(unit.read_bytes(), setup.LEGACY_NATIVE_UNIT)
+                self.assertEqual(updates, [])
+                inactive.side_effect = None
+                setup.install_service(setup.RELEASE_BINARY)
+                setup.install_service(setup.RELEASE_BINARY)
+                self.assertEqual(updates, [unit])
+                self.assertEqual(unit.read_bytes(), setup.native_unit(setup.RELEASE_BINARY))
+                self.assertEqual(run.call_args_list, [
+                    unittest.mock.call(('/usr/bin/systemctl', 'daemon-reload')),
+                    unittest.mock.call(('/usr/bin/systemctl', 'daemon-reload')),
+                ])
+                unit.write_text('# operator-owned unit\n')
+                with self.assertRaisesRegex(ValueError, 'operator'):
+                    setup.install_service(setup.RELEASE_BINARY)
+                self.assertEqual(unit.read_text(), '# operator-owned unit\n')
+
+    def test_install_requires_successful_host_bootstrap(self):
+        with patch.object(setup, 'apply', return_value=1), patch.object(setup, 'install_service') as service:
+            self.assertEqual(setup.main(['apply', '--install-service']), 1)
+            service.assert_not_called()
+        with patch.object(setup, 'apply', return_value=0), patch.object(setup, 'install_service') as service:
+            self.assertEqual(setup.main(['apply', '--install-service']), 0)
+            service.assert_called_once_with(setup.RELEASE_BINARY)
+
+    def test_service_exec_path_rejects_shell_and_systemd_expansion(self):
+        for path in ('relative', '/tmp/../bin/runner', '/tmp/runner name', '/tmp/runner%h', '/tmp/runner\nExecStart=evil'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                setup.native_unit(pathlib.Path(path))
+
 class IntegrationTest(unittest.TestCase):
     def test_integration_is_repeatable_and_never_runs_vendor_code_as_root(self):
         from types import SimpleNamespace

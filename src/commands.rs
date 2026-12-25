@@ -14,37 +14,324 @@ fn failure(error: anyhow::Error) -> laravel::Error {
 }
 fn open(path: &str) -> Result<State> { State::open(&PathBuf::from(path)) }
 
-/// Initialize private state and a local execution identity.
-#[command("register")]
-async fn register(#[arg(long)] state: String, console: &mut Console) -> laravel::Result<()> {
-    let state = open(&state).map_err(failure)?;
-    let _guard = state.lock("manager").map_err(failure)?;
+const DEFAULT_STATE: &str = "/var/lib/ap-runner";
+const SERVICE: &str = "ap-runner-native.service";
+
+fn state_path(state: Option<String>) -> PathBuf {
+    PathBuf::from(state.unwrap_or_else(|| DEFAULT_STATE.to_owned()))
+}
+
+fn manager_running(state: &State) -> Result<bool> {
+    match state.lock("daemon") {
+        Ok(lock) => { drop(lock); Ok(false) }
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn standalone_diagnostic(root: &std::path::Path) -> Result<crate::state::StateLock> {
+    State::open(root)?.lock("manager")
+}
+
+fn update_config(
+    state: &State, config: &mut crate::controller::AliasConfig, capacity: Option<usize>,
+    profile: Option<String>, driver: Option<String>, model: Option<String>, profiles_file: Option<String>,
+) -> Result<()> {
+    if let Some(capacity) = capacity {
+        ensure!((1..=256).contains(&capacity), "invalid capacity");
+        config.capacity = capacity;
+    }
+    match (profile, driver, model, profiles_file) {
+        (None, None, None, None) => {}
+        (Some(profile), driver, model, None) => {
+            config.inherit_shared = false;
+            let driver = if let Some(driver) = driver { driver } else {
+                let candidates = crate::cli_inference::configured_inventory(state)?.into_iter()
+                    .filter(|(name,_)| name == &profile).map(|(_,driver)| driver).collect::<Vec<_>>();
+                ensure!(candidates.len() == 1, "Profile not uniquely configured; specify its driver.");
+                candidates.into_iter().next().unwrap()
+            };
+            let model = model.unwrap_or_else(|| "*".into());
+            let policy = crate::controller::OwnedPolicy { profile, driver, model };
+            if !config.profiles.iter().any(|p| p.profile == policy.profile && p.driver == policy.driver && p.model == policy.model) {
+                config.profiles.push(policy);
+            }
+        }
+        (None, None, None, Some(file)) => {
+            let file = PathBuf::from(file);
+            ensure!(std::fs::metadata(&file)?.len() <= 65536, "profile allowlist is too large");
+            config.inherit_shared = false;
+            config.profiles = State::read(&file)?;
+        }
+        _ => anyhow::bail!("Specify an approved profile (driver and model optional), or a profiles file."),
+    }
+    config.validate()
+}
+
+fn local_identity(root: &std::path::Path) -> Result<()> {
+    let state = State::open(root)?;
+    let _guard = state.lock("manager")?;
     let path = state.root().join("identity.json");
     if !path.exists() {
-        State::write(&path, &json!({"id":uuid::Uuid::new_v4().to_string()})).map_err(failure)?;
+        State::write(&path, &json!({"id":uuid::Uuid::new_v4().to_string()}))?;
     }
-    console.line("Local identity initialized.");
     Ok(())
 }
 
-/// Enroll with one application controller. Reads the one-use enrollment token from stdin.
+async fn registration_token(console: &mut Console, interactive: bool) -> laravel::Result<String> {
+    use std::io::Read;
+    let token = if interactive {
+        console.password("Registration token?").required(true).await?
+    } else {
+        let mut token = String::new();
+        std::io::stdin().take(4099).read_to_string(&mut token).map_err(|_| laravel::Error::msg("Invalid enrollment input."))?;
+        if token.len() > 4098 { return Err(laravel::Error::msg("Enrollment input is too long.")); }
+        token
+    };
+    Ok(token.trim_end_matches(['\n','\r']).to_owned())
+}
+
+/// Register an independent controller; the token is read from a masked prompt or stdin.
+/// An explicit --replace permits atomic replacement of an existing alias.
+#[command("register")]
+#[allow(clippy::too_many_arguments)]
+async fn register(
+    #[arg(long)] state: Option<String>, #[arg(long)] alias: Option<String>,
+    #[arg(long)] url: Option<String>, #[arg(long)] capacity: Option<usize>,
+    #[arg(long)] replace: bool, #[arg(long)] profile: Option<String>,
+    #[arg(long)] driver: Option<String>, #[arg(long)] model: Option<String>,
+    #[arg(long)] profiles_file: Option<String>, console: &mut Console,
+) -> laravel::Result<()> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    // Thin compatibility for older local queue clients that used register --state.
+    // The controller onboarding path never requires this local identity.
+    let legacy = !interactive && state.is_some() && alias.is_none() && url.is_none() && capacity.is_none()
+        && !replace && profile.is_none() && driver.is_none() && model.is_none() && profiles_file.is_none();
+    let root = state_path(state);
+    if legacy {
+        local_identity(&root).map_err(failure)?;
+        console.line("Local identity initialized (legacy local queue).");
+        return Ok(());
+    }
+    let alias = match alias {
+        Some(value) => value,
+        None if interactive => console.ask("Controller alias?").required(true).await?,
+        None => return Err(laravel::Error::msg("Supply --alias for non-interactive registration.")),
+    };
+    State::validate_id(&alias).map_err(failure)?;
+    if alias.len() > 64 { return Err(laravel::Error::msg("Invalid controller alias.")); }
+    let local = State::open(&root).map_err(failure)?;
+    let _operator = local.lock(&format!("operator-{alias}")).map_err(failure)?;
+    let store = crate::controller::Store::open(&root).map_err(failure)?;
+    let exists = store.aliases().map_err(failure)?.contains(&alias);
+    let old = if exists { Some(store.alias_info(&alias).map_err(failure)?) } else { None };
+    if let Some(info) = &old {
+        console.line(format!("Current registration: {} ({}) capacity {}", info.alias, info.registration_id, info.config.capacity));
+        console.line(format!("Controller URL: {}", info.controller_url));
+        if !replace && (!interactive || !console.confirm("Replace this controller registration?").default(false).await?) {
+            return Err(laravel::Error::msg("Registration replacement not confirmed; use --replace for automation."));
+        }
+    } else if replace {
+        return Err(laravel::Error::msg("Cannot replace a registration that does not exist."));
+    }
+    let url = match url {
+        Some(value) => value,
+        None if interactive => {
+            let default = old.as_ref().map(|info| info.controller_url.as_str()).unwrap_or("");
+            console.ask("Controller URL ending /runner/v1/?").default(default).required(true).await?
+        }
+        None => old.as_ref().map(|info| info.controller_url.clone()).ok_or_else(|| laravel::Error::msg("Controller URL is required via --url."))?,
+    };
+    let mut config = old.as_ref().map(|info| info.config.clone()).unwrap_or_default();
+    let capacity = if capacity.is_none() && interactive && old.is_none() {
+        let value = console.ask("Worker capacity?").default(config.capacity.to_string()).await?;
+        Some(value.parse::<usize>().map_err(|_| laravel::Error::msg("Invalid capacity."))?)
+    } else { capacity };
+    update_config(&local, &mut config, capacity, profile, driver, model, profiles_file).map_err(failure)?;
+    let token = registration_token(console, interactive).await?;
+    let client = crate::controller::Client::new().map_err(failure)?;
+    client.enroll_configured(&store, &alias, &url, &token, config, exists).await.map_err(failure)?;
+    console.line(format!("Controller {alias} registered. The daemon will connect automatically."));
+    Ok(())
+}
+
+/// Compatibility alias for noninteractive initial enrollment; use register instead.
 #[command("controller-enroll")]
 async fn controller_enroll(
     #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] url: String,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    use std::io::{IsTerminal, Read};
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        return Err(laravel::Error::msg("Supply the one-time token on non-interactive stdin."));
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Err(laravel::Error::msg("Supply the one-time token on stdin, or use register for an interactive prompt."));
     }
-    let mut token = String::new();
-    stdin.take(4099).read_to_string(&mut token).map_err(|_| laravel::Error::msg("Invalid enrollment input."))?;
-    if token.len() > 4098 { return Err(laravel::Error::msg("Enrollment input is too long.")); }
+    let token = registration_token(console, false).await?;
     let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
-    let client = crate::controller::Client::new().map_err(failure)?;
-    client.enroll(&store, &alias, &url, token.trim_end_matches(['\n', '\r'])).await.map_err(failure)?;
+    crate::controller::Client::new().map_err(failure)?.enroll(&store, &alias, &url, &token).await.map_err(failure)?;
     console.line("Controller enrolled; heartbeat and execution readiness are not yet checked.");
+    Ok(())
+}
+
+/// Change an existing alias capacity or approved profile allowlist without re-enrollment.
+#[command("configure")]
+#[allow(clippy::too_many_arguments)]
+async fn configure(
+    #[arg(long)] state: Option<String>, #[arg(long)] alias: Option<String>,
+    #[arg(long)] shared: bool, #[arg(long)] inherit_shared: bool,
+    #[arg(long)] capacity: Option<usize>, #[arg(long)] profile: Option<String>,
+    #[arg(long)] driver: Option<String>, #[arg(long)] model: Option<String>,
+    #[arg(long)] profiles_file: Option<String>, console: &mut Console,
+) -> laravel::Result<()> {
+    let root = state_path(state);
+    let store = crate::controller::Store::open(&root).map_err(failure)?;
+    if shared {
+        if alias.is_some() || capacity.is_some() || inherit_shared {
+            return Err(laravel::Error::msg("Shared provider policy cannot set alias capacity."));
+        }
+        let local = State::open(&root).map_err(failure)?;
+        let _operator = local.lock("operator-shared-policy").map_err(failure)?;
+        let mut config = crate::controller::AliasConfig { profiles: store.shared_profiles().map_err(failure)?, ..Default::default() };
+        update_config(&local, &mut config, None, profile, driver, model, profiles_file).map_err(failure)?;
+        store.configure_shared_profiles(config.profiles).map_err(failure)?;
+        console.line("Shared operator-approved profiles saved; inheriting aliases reload automatically.");
+        return Ok(());
+    }
+    let alias = alias.ok_or_else(|| laravel::Error::msg("Supply --alias or --shared."))?;
+    State::validate_id(&alias).map_err(failure)?;
+    let local = State::open(&root).map_err(failure)?;
+    let _operator = local.lock(&format!("operator-{alias}")).map_err(failure)?;
+    let store = crate::controller::Store::open(&root).map_err(failure)?;
+    let mut config = store.alias_config(&alias).map_err(failure)?;
+    if inherit_shared {
+        if profile.is_some() || driver.is_some() || model.is_some() || profiles_file.is_some() { return Err(laravel::Error::msg("Choose shared inheritance or explicit profiles.")); }
+        config.profiles.clear();
+        config.inherit_shared = true;
+    }
+    update_config(&local, &mut config, capacity, profile, driver, model, profiles_file).map_err(failure)?;
+    store.configure_alias(&alias, config).map_err(failure)?;
+    console.line("Controller configuration saved; active jobs will drain naturally if capacity decreases.");
+    Ok(())
+}
+
+/// Drain and forget only the chosen local registration. Revoke it at the controller separately.
+#[command("unregister")]
+async fn unregister(
+    #[arg(long)] state: Option<String>, #[arg(long)] alias: String,
+    #[arg(long)] yes: bool, console: &mut Console,
+) -> laravel::Result<()> {
+    use std::io::IsTerminal;
+    let root = state_path(state);
+    State::validate_id(&alias).map_err(failure)?;
+    let local = State::open(&root).map_err(failure)?;
+    let _operator = local.lock(&format!("operator-{alias}")).map_err(failure)?;
+    let store = crate::controller::Store::open(&root).map_err(failure)?;
+    let info = store.alias_info(&alias).map_err(failure)?;
+    console.line(format!("Remove local registration {} ({})?", info.alias, info.registration_id));
+    if !yes && (!std::io::stdin().is_terminal() || !console.confirm("Drain and remove this alias?").default(false).await?) {
+        return Err(laravel::Error::msg("Unregister not confirmed; use --yes for automation."));
+    }
+    store.forget_drained(&alias).await.map_err(failure)?;
+    console.line("Local alias unregistered; revoke its credentials at the controller if not already revoked.");
+    Ok(())
+}
+
+/// Prepare the host and install one systemd unit without starting or enabling it.
+#[command("setup")]
+async fn setup(#[arg(long)] runner_binary: Option<String>, console: &mut Console) -> laravel::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let current = std::env::current_exe().map_err(|_| laravel::Error::msg("Cannot resolve Runner binary."))?;
+    let binary = runner_binary.map(PathBuf::from).unwrap_or_else(|| {
+        if current.starts_with("/opt/ap-runner/releases") { PathBuf::from("/opt/ap-runner/current/ap-runner") } else { current }
+    });
+    let mut child = Command::new("/usr/bin/python3")
+        .args(["-I","-","apply","--install-service","--runner-binary"]).arg(binary)
+        .stdin(std::process::Stdio::piped()).spawn()
+        .map_err(|_| laravel::Error::msg("Setup requires Python 3 and a supported Linux host."))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| laravel::Error::msg("Cannot open setup input."))?;
+    stdin.write_all(include_bytes!("../deploy/managed_setup.py")).await.map_err(|_| laravel::Error::msg("Cannot send setup program."))?;
+    drop(stdin);
+    let status = child.wait().await.map_err(|_| laravel::Error::msg("Setup did not finish."))?;
+    if !status.success() { return Err(laravel::Error::msg("Host setup failed; review the diagnostics above.")); }
+    console.line("Setup complete. Register controllers, then use start.");
+    Ok(())
+}
+
+async fn service_action(action: &str) -> laravel::Result<()> {
+    let status = Command::new("/usr/bin/systemctl").args([action, SERVICE]).status().await
+        .map_err(|_| laravel::Error::msg("Systemd operation unavailable."))?;
+    if !status.success() { return Err(laravel::Error::msg("Systemd operation failed. Check service permissions and logs.")); }
+    Ok(())
+}
+
+#[command("start")]
+async fn start() -> laravel::Result<()> { service_action("start").await }
+#[command("stop")]
+async fn stop() -> laravel::Result<()> { service_action("stop").await }
+#[command("restart")]
+async fn restart() -> laravel::Result<()> { service_action("restart").await }
+
+/// Display sanitized current daemon and per-controller capacity/status.
+#[command("status")]
+async fn status(#[arg(long)] state: Option<String>, console: &mut Console) -> laravel::Result<()> {
+    let root = state_path(state);
+    let local = State::open(&root).map_err(failure)?;
+    let running = manager_running(&local).map_err(failure)?;
+    let store = crate::controller::Store::open(&root).map_err(failure)?;
+    console.line(format!("Runner: {}", if running {"Running"} else {"Stopped"}));
+    console.line(format!("Version: {}", env!("CARGO_PKG_VERSION")));
+    console.line("Controllers:");
+    console.line("Alias  Status  Claimed  Executing  Configured  Effective  Advertised");
+    let mut total_active = 0usize;
+    let mut total_capacity = 0usize;
+    let mut incomplete = false;
+    for alias in store.aliases().map_err(failure)? {
+        let info = match store.alias_info(&alias) {
+            Ok(info) => info,
+            Err(_) => { console.line(format!("{alias}  Invalid local registration or configuration")); incomplete = true; continue; }
+        };
+        let active = if running { info.active } else { 0 };
+        let advertised = if running { info.advertised_capacity.map(|n| n.to_string()).unwrap_or_else(|| "unverified".to_owned()) } else { "n/a".to_owned() };
+        let state = if running { info.status.as_str() } else { "Daemon stopped" };
+        console.line(format!("{}  {}  {}  {}  {}  {}  {}", alias, state, active, if running {info.executing} else {0}, info.config.capacity, if running {info.effective_capacity} else {0}, advertised));
+        if running && matches!(state, "registration_revoked_or_invalid" | "credential_expired") {
+            console.line(format!("  Register {alias} again with a fresh token."));
+        } else if state == "provider_unavailable" {
+            console.line("  No approved profile has local runtime/network prerequisites; run doctor.");
+        } else if store.resolved_profiles(&info.config).map_err(failure)?.is_empty() {
+            console.line(format!("  Approve shared profiles or configure {alias}; registration-only."));
+        }
+        total_active += active;
+        total_capacity += info.config.capacity;
+    }
+    console.line(format!("Total active jobs: {total_active}"));
+    console.line(format!("Total configured capacity: {total_capacity}"));
+    let shared = store.shared_profiles().map_err(failure)?;
+    console.line("Integrated provider profiles (discovery does not grant access):");
+    for (profile,driver) in crate::cli_inference::configured_inventory(&local).map_err(failure)? {
+        let approved = shared.iter().any(|p| p.profile == profile && p.driver == driver);
+        let prerequisites = crate::cli_inference::profile_configured(&local, &profile, &driver);
+        console.line(serde_json::to_string(&json!({"profile":profile,"driver":driver,
+            "shared_allowed":approved,"local_prerequisites":prerequisites,"live_readiness":"not_inferred"}))?);
+    }
+    if incomplete { console.line("Totals exclude invalid local registrations."); }
+    Ok(())
+}
+
+/// View one service journal, optionally filtered by a validated alias.
+#[command("logs")]
+async fn logs(#[arg(long)] alias: Option<String>, #[arg(long)] follow: bool) -> laravel::Result<()> {
+    let mut cmd = Command::new("/usr/bin/journalctl");
+    cmd.args(["--unit", SERVICE, "--no-pager", "--lines", "100"]);
+    if let Some(alias) = alias {
+        State::validate_id(&alias).map_err(failure)?;
+        cmd.args(["--grep", &format!(r"\[alias:{alias}\]")]);
+    }
+    if follow { cmd.arg("--follow"); }
+    if !cmd.status().await.map_err(|_| laravel::Error::msg("Journal unavailable."))?.success() {
+        return Err(laravel::Error::msg("Unable to read Runner logs. Check journal permissions."));
+    }
     Ok(())
 }
 
@@ -53,6 +340,7 @@ async fn controller_enroll(
 async fn controller_refresh(
     #[arg(long)] state: String, #[arg(long)] alias: String, console: &mut Console,
 ) -> laravel::Result<()> {
+    let _diagnostic = standalone_diagnostic(&PathBuf::from(&state)).map_err(|_| laravel::Error::msg("Stop the daemon before standalone controller diagnostics."))?;
     let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
     let client = crate::controller::Client::new().map_err(failure)?;
     client.refresh(&store, &alias).await.map_err(failure)?;
@@ -65,6 +353,7 @@ async fn controller_refresh(
 async fn controller_heartbeat(
     #[arg(long)] state: String, #[arg(long)] alias: String, console: &mut Console,
 ) -> laravel::Result<()> {
+    let _diagnostic = standalone_diagnostic(&PathBuf::from(&state)).map_err(|_| laravel::Error::msg("Stop the daemon before standalone controller diagnostics."))?;
     let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
     let client = crate::controller::Client::new().map_err(failure)?;
     client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
@@ -78,6 +367,7 @@ async fn controller_probe(
     #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
     #[arg(long)] driver: String, #[arg(long)] model: String, console: &mut Console,
 ) -> laravel::Result<()> {
+    let _diagnostic = standalone_diagnostic(&PathBuf::from(&state)).map_err(|_| laravel::Error::msg("Stop the daemon before standalone controller diagnostics."))?;
     let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
     let client = crate::controller::Client::new().map_err(failure)?;
     let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
@@ -93,6 +383,7 @@ async fn controller_json_once(
     #[arg(long)] state: String, #[arg(long)] alias: String, #[arg(long)] profile: String,
     #[arg(long)] driver: String, #[arg(long)] model: String, #[arg(long)] max_timeout_seconds: Option<u64>, console: &mut Console,
 ) -> laravel::Result<()> {
+    let _diagnostic = standalone_diagnostic(&PathBuf::from(&state)).map_err(|_| laravel::Error::msg("Stop the daemon before standalone controller diagnostics."))?;
     let store = crate::controller::Store::open(PathBuf::from(state).as_path()).map_err(failure)?;
     let client = crate::controller::Client::new().map_err(failure)?;
     let policy = crate::controller_probe::ProbePolicy { profile: &profile, driver: &driver, model: &model };
@@ -118,6 +409,7 @@ async fn controller_json_loop(
         ensure!(((max_jobs == 0 && idle_polls == 0) || ((1..=64).contains(&max_jobs) && (1..=20).contains(&idle_polls)))
             && (5..=120).contains(&interval_seconds)
             && (1..=crate::execution::MAX_JOB_SECONDS).contains(&max_timeout_seconds), "invalid controller loop bounds");
+        let _diagnostic = standalone_diagnostic(&PathBuf::from(&state))?;
         let store = crate::controller::Store::open(PathBuf::from(state).as_path())?;
         let client = crate::controller::Client::new()?;
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -127,21 +419,8 @@ async fn controller_json_loop(
             tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
             draining.store(true, std::sync::atomic::Ordering::Release);
         };
-        let mut next_heartbeat = std::time::Instant::now();
         crate::controller_guard::bounded_work_loop(shutdown,max_jobs,idle_polls,
-            Duration::from_secs(interval_seconds), || {
-                let heartbeat_due = max_jobs == 0 && std::time::Instant::now() >= next_heartbeat;
-                if heartbeat_due { next_heartbeat = std::time::Instant::now() + Duration::from_secs(60); }
-                let client = &client;
-                let store = &store;
-                let draining = &draining;
-                async move {
-                    // Registration-only heartbeat keeps the existing v1 wire
-                    // contract. It never advertises unverified capacity.
-                    if heartbeat_due { client.registration_heartbeat(store, alias).await?; }
-                    client.run_json_job_until_drain(store, alias, policies, max_timeout_seconds, draining).await
-                }
-            }).await
+            Duration::from_secs(interval_seconds), || client.run_json_job_until_drain(&store, alias, policies, max_timeout_seconds, &draining)).await
     }
     let policy=crate::controller_probe::ProbePolicy{profile:&profile,driver:&driver,model:&model};
     let mut policies = vec![policy];
@@ -173,8 +452,22 @@ async fn controller_json_loop(
     if !continuous && (max_jobs == Some(0) || idle_polls == Some(0)) {
         return Err(laravel::Error::msg("Controller loop caps must be positive."));
     }
-    let (max_jobs, idle_polls) = if continuous { (0, 0) } else { (max_jobs.unwrap_or(8), idle_polls.unwrap_or(3)) };
-    let summary=run(state,&alias,&policies,max_jobs,idle_polls,
+    if continuous {
+        // Deprecated production entry point: save this alias's explicit operator
+        // allowlist and use the same daemon as the new service.
+        let root = PathBuf::from(state);
+        let store = crate::controller::Store::open(&root).map_err(failure)?;
+        let mut config = store.alias_config(&alias).map_err(failure)?;
+        config.profiles = policies.iter().map(|p| crate::controller::OwnedPolicy {
+            profile: p.profile.to_owned(), driver: p.driver.to_owned(), model: p.model.to_owned()
+        }).collect();
+        config.interval_seconds = interval_seconds.unwrap_or(15);
+        config.max_timeout_seconds = max_timeout_seconds.unwrap_or(crate::execution::MAX_JOB_SECONDS);
+        store.configure_alias(&alias, config).map_err(failure)?;
+        console.line("Using unified Runner daemon; prefer configure and start.");
+        return run_daemon(root, None).await.map_err(failure);
+    }
+    let summary=run(state,&alias,&policies,max_jobs.unwrap_or(8),idle_polls.unwrap_or(3),
         interval_seconds.unwrap_or(15),max_timeout_seconds.unwrap_or(crate::execution::MAX_JOB_SECONDS)).await.map_err(failure)?;
     console.line(format!("Acknowledged receipts: {}; drained: {}.",summary.completed,summary.drained));
     Ok(())
@@ -250,9 +543,15 @@ async fn doctor(
     }
     if let Some(alias) = alias {
         let store = crate::controller::Store::open(&root).map_err(failure)?;
-        let client = crate::controller::Client::new().map_err(failure)?;
-        client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
-        console.line("Controller heartbeat acknowledged.");
+        if manager_running(&State::open(&root).map_err(failure)?).map_err(failure)? {
+            let info = store.alias_info(&alias).map_err(failure)?;
+            console.line(format!("Controller {}: {} (observed daemon state)", info.alias, info.status));
+        } else {
+            let _diagnostic = standalone_diagnostic(&root).map_err(|_| laravel::Error::msg("Daemon started; inspect its status instead."))?;
+            let client = crate::controller::Client::new().map_err(failure)?;
+            client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
+            console.line("Controller heartbeat acknowledged.");
+        }
     }
     if matches!(route, Route::NativeCli) {
         let driver = driver.as_deref().unwrap_or("codex");
@@ -294,7 +593,11 @@ async fn doctor(
 
 /// Discover installed command-line providers without authenticating or running them.
 #[command("discover")]
-async fn discover(console: &mut Console) -> laravel::Result<()> {
+async fn discover(#[arg(long)] state: Option<String>, console: &mut Console) -> laravel::Result<()> {
+    let root = state_path(state);
+    let integrated = if root.is_dir() {
+        crate::cli_inference::configured_inventory(&State::open(&root).map_err(failure)?).map_err(failure)?
+    } else { Vec::new() };
     let names = ["codex", "claude", "agy", "copilot"];
     let paths = std::env::var_os("PATH").unwrap_or_default();
     let found: Vec<_> = names.iter().map(|name| {
@@ -309,7 +612,8 @@ async fn discover(console: &mut Console) -> laravel::Result<()> {
             _ => "https://docs.github.com/en/copilot/",
         };
         json!({"name":name,"installed":executable.is_some(),
-            "executable":executable.as_deref().and_then(|path| path.to_str()),"instructions":docs})
+            "executable":executable.as_deref().and_then(|path| path.to_str()),"instructions":docs,
+            "configured_profiles":integrated.iter().filter(|(_,driver)| driver == *name).map(|(profile,_)| profile).collect::<Vec<_>>()})
     }).collect();
     console.line(serde_json::to_string_pretty(&found)?);
     Ok(())
@@ -422,30 +726,89 @@ async fn tick(state: &State, children: &mut HashMap<String, Child>, capacity: us
     Ok(())
 }
 
-/// Run a bounded manager with graceful draining.
+/// One native service for all independent controller aliases; the old local queue
+/// remains opt-in via its existing identity/capacity, never a remote fallback.
 #[command("daemon")]
-async fn daemon(#[arg(long)] state: String, #[arg(long)] capacity: Option<usize>) -> laravel::Result<()> {
-    async fn run(state: String, capacity: usize) -> Result<()> {
-        ensure!((1..=256).contains(&capacity),"invalid capacity");
-        let state = open(&state)?;
-        ensure!(state.root().join("identity.json").is_file(),"register first");
-        let _guard = state.lock("manager")?;
-        let mut children = HashMap::new();
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let interrupt = tokio::signal::ctrl_c();
-        tokio::pin!(interrupt);
-        let mut draining = false;
-        loop {
-            tokio::select! {
-                _ = &mut interrupt, if !draining => { draining=true; }
-                _ = term.recv(), if !draining => { draining=true; }
-                _ = interval.tick() => { tick(&state,&mut children,capacity,draining).await?; }
+async fn daemon(#[arg(long)] state: Option<String>, #[arg(long)] capacity: Option<usize>) -> laravel::Result<()> {
+    run_daemon(state_path(state), capacity).await.map_err(failure)
+}
+
+async fn run_daemon(root: PathBuf, local_capacity: Option<usize>) -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use tokio::task::JoinHandle;
+    let state = State::open(&root)?;
+    let _owner = state.lock("manager")?;
+    let _daemon = state.lock("daemon")?;
+    let legacy_queue = state.root().join("identity.json").is_file() || local_capacity.is_some();
+    let capacity = local_capacity.unwrap_or(4);
+    ensure!((1..=256).contains(&capacity), "invalid local queue capacity");
+    let store = crate::controller::Store::open(state.root())?;
+    for alias in store.aliases()? {
+        if store.mark_connecting(&alias).is_err() { eprintln!("[alias:{alias}] Invalid local registration or configuration."); }
+    }
+    let mut aliases: HashMap<String, (Arc<AtomicBool>, JoinHandle<Result<()>>)> = HashMap::new();
+    let mut children = HashMap::new();
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    let mut next_scan = std::time::Instant::now();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    let mut draining = false;
+    loop {
+        tokio::select! {
+            _ = &mut interrupt, if !draining => { draining=true; }
+            _ = term.recv(), if !draining => { draining=true; }
+            _ = interval.tick() => {}
+        }
+        if draining {
+            for (stop, _) in aliases.values() { stop.store(true, Ordering::Release); }
+        }
+        let finished: Vec<_> = aliases.iter().filter(|(_, (_, task))| task.is_finished()).map(|(alias, _)| alias.clone()).collect();
+        for alias in finished {
+            if let Some((_, task)) = aliases.remove(&alias) {
+                if !matches!(task.await, Ok(Ok(()))) {
+                    // Never log raw controller or provider errors. Other aliases
+                    // continue and the next scan can reconnect this alias.
+                    eprintln!("[alias:{alias}] Controller task stopped; retry on next scan.");
+                }
             }
-            if draining && children.is_empty() { return Ok(()); }
+        }
+        if !draining && std::time::Instant::now() >= next_scan {
+            next_scan = std::time::Instant::now() + Duration::from_secs(2);
+            match store.aliases() {
+                Ok(configured) => {
+                    for (alias, (stop, _)) in &aliases {
+                        if !configured.contains(alias) { stop.store(true, Ordering::Release); }
+                    }
+                    for alias in configured {
+                        if aliases.contains_key(&alias) { continue; }
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let child_stop = stop.clone();
+                        let child_alias = alias.clone();
+                        let child_root = root.clone();
+                        let task = tokio::spawn(async move {
+                            let store = crate::controller::Store::open(&child_root)?;
+                            let client = crate::controller::Client::new()?;
+                            client.run_alias(&store, &child_alias, child_stop).await
+                        });
+                        aliases.insert(alias, (stop, task));
+                    }
+                }
+                Err(_) => eprintln!("Cannot read controller registrations; keeping existing tasks."),
+            }
+        }
+        if legacy_queue {
+            // An old standalone local queue is separate from remote admission.
+            // It is never chosen as a fallback for a failed remote sandbox.
+            if tick(&state, &mut children, capacity, draining).await.is_err() {
+                eprintln!("Legacy local queue update failed; controller tasks remain independent.");
+            }
+        }
+        if draining && aliases.is_empty() && children.is_empty() {
+            println!("Runner drained.");
+            return Ok(());
         }
     }
-    run(state,capacity.unwrap_or(4)).await.map_err(failure)
 }
 
 /// Execute one job supplied by a trusted local controller.

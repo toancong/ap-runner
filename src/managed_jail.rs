@@ -86,6 +86,8 @@ fn operator_config(profile: &str) -> Result<(PathBuf, PathBuf)> {
     Ok((jail, config))
 }
 
+pub(crate) fn configured(profile: &str) -> bool { operator_config(profile).is_ok() }
+
 async fn build_jail(profile: &str, timeout: u64, cwd: &str, route: Route) -> Result<ManagedJail> {
     let (jail, config) = operator_config(profile)?;
     let network = crate::managed_network::NetworkSession::start(profile, route, timeout).await?;

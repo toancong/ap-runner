@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -21,16 +21,26 @@ const LOCK: &str = "controller-jobs";
 pub struct ControllerScope {
     alias: String,
     registration_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incarnation: Option<String>,
 }
 
 impl ControllerScope {
     pub fn new(alias: &str, registration_id: &str) -> Result<Self> {
+        Self::with_incarnation(alias, registration_id, None)
+    }
+
+    /// Current local binding identity. Legacy scopes retain their original
+    /// on-disk namespace; replacement registrations cannot see prior records.
+    pub fn with_incarnation(alias: &str, registration_id: &str, incarnation: Option<&str>) -> Result<Self> {
         State::validate_id(alias)?;
         ensure!(alias.len() <= 64, "invalid controller alias");
         ensure!(opaque(registration_id), "invalid registration identifier");
+        if let Some(value) = incarnation { State::validate_id(value)?; }
         Ok(Self {
             alias: alias.to_owned(),
             registration_id: registration_id.to_owned(),
+            incarnation: incarnation.map(str::to_owned),
         })
     }
 }
@@ -77,7 +87,6 @@ impl JobLedger {
         let state = State::open(path)?;
         let root = state.root().join(LOCK);
         {
-            let _guard = state.lock(LOCK)?;
             match fs::DirBuilder::new().mode(0o700).create(&root) {
                 Ok(()) => {
                     File::open(state.root())?.sync_all()?;
@@ -100,8 +109,9 @@ impl JobLedger {
     }
 
     pub fn get(&self, scope: &ControllerScope, key: &str) -> Result<Option<JobRecord>> {
-        let _guard = self.state.lock(LOCK)?;
-        Self::read(&self.path(scope, key)?, scope, key)
+        let path = self.path(scope, key)?;
+        let _guard = self.record_lock(&path)?;
+        Self::read(&path, scope, key)
     }
 
     /// Parse untrusted wire bytes without accepting duplicate object keys.
@@ -136,8 +146,8 @@ impl JobLedger {
         );
         validate_request(&parse_unique(&offer.request_json)?)?;
 
-        let _guard = self.state.lock(LOCK)?;
         let path = self.path(scope, &offer.job_key)?;
+        let _guard = self.record_lock(&path)?;
         if let Some(existing) = Self::read(&path, scope, &offer.job_key)? {
             ensure!(existing.offer == offer, "conflicting job offer");
             return Ok(existing);
@@ -165,8 +175,8 @@ impl JobLedger {
         );
         let receipt = validate_receipt(wire)?;
         let key = string(receipt, "job_key")?;
-        let _guard = self.state.lock(LOCK)?;
         let path = self.path(scope, key)?;
+        let _guard = self.record_lock(&path)?;
         let mut record = Self::read(&path, scope, key)?.context("job offer not recorded")?;
         ensure!(
             record.offer.attempt_id == string(receipt, "attempt_id")?
@@ -182,9 +192,23 @@ impl JobLedger {
         Ok(record)
     }
 
+    fn record_lock(&self, path: &Path) -> Result<crate::state::StateLock> {
+        let key = path.file_stem().and_then(|name| name.to_str()).context("invalid job record path")?;
+        // Serialize only this exact record. All operations under the lock
+        // are bounded local reads/atomic writes, never a network operation.
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
+            .open(self.state.root().join(format!("controller-job-{key}.lock")))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        Ok(crate::state::StateLock(lock))
+    }
+
     fn path(&self, scope: &ControllerScope, key: &str) -> Result<PathBuf> {
         ensure!(opaque(key), "invalid job key");
-        let namespace = serde_json::to_vec(&(&scope.alias, &scope.registration_id, key))?;
+        let namespace = if let Some(incarnation) = &scope.incarnation {
+            serde_json::to_vec(&(&scope.alias, &scope.registration_id, incarnation, key))?
+        } else {
+            serde_json::to_vec(&(&scope.alias, &scope.registration_id, key))?
+        };
         Ok(self.root.join(format!("{}.json", hex_sha256(&namespace))))
     }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install an approved Runner release; never compile or change Runner state."""
+"""Install an approved Runner release; never build the Runner or reset its state."""
 import argparse
 import fcntl
 import hashlib
@@ -17,7 +17,7 @@ WORKFLOW = f"{REPO}/.github/workflows/native-release.yml"
 ASSET = "ap-runner-linux-x86_64"
 ROOT = Path("/opt/ap-runner")
 UNIT = "ap-runner-native.service"
-DRAIN_LINE = r"^Acknowledged receipts: [0-9]+; drained: true\.$"
+DRAIN_LINE = r"^(Runner drained\.|Acknowledged receipts: [0-9]+; drained: true\.)$"
 
 
 class UpdateError(Exception):
@@ -136,8 +136,14 @@ class NativeUnit:
             time.sleep(1)
         raise UpdateError("Runner drain timeout; current binary was not changed")
 
+    def migrate(self, approved_binary, stable_binary):
+        # The old invocation has already drained and stopped. Execute setup
+        # from the verified release, never a shell or operator-writable script.
+        run(str(approved_binary), "setup", "--runner-binary", str(stable_binary), timeout=1800)
+
     def start(self, expected):
-        # The shipped unit's ExecStartPre must succeed (authenticated heartbeat).
+        # A live process is a host-service check only. Controller sessions connect
+        # independently; never treat startup as an authenticated heartbeat.
         run("systemctl", "start", UNIT, timeout=65)
         first = self.show()
         time.sleep(1)
@@ -155,7 +161,7 @@ class NativeUnit:
             self.drain()
         elif (status["ActiveState"] == "failed" and status["MainPID"] == "0"
               and status["ExecMainStartTimestampMonotonic"] == "0"):
-            # An ExecStartPre failure cannot have admitted a job.
+            # Failure before any main process started cannot have admitted a job.
             return
         else:
             raise UpdateError("New Runner may have admitted work; rollback not attempted")
@@ -168,13 +174,17 @@ def point_at(current, target):
         link.replace(current)
 
 
-def activate(current, target, unit, compatible_prior):
+def activate(current, target, unit, compatible_prior, migrate_unit=False):
     prior = current.resolve(strict=True)
     if prior == target:
         raise UpdateError("This release is already selected; no restart attempted")
     if compatible_prior and compatible_prior != prior.name:
         raise UpdateError("Reviewed rollback version does not match the current release")
+    if migrate_unit and compatible_prior:
+        raise UpdateError("Unit entrypoint migration is not eligible for automatic rollback")
     unit.drain()
+    if migrate_unit:
+        unit.migrate(target / "ap-runner", current / "ap-runner")
     point_at(current, target)
     try:
         unit.start(target / "ap-runner")
@@ -194,6 +204,8 @@ def main():
     p.add_argument("--commit", required=True)
     p.add_argument("--sha256", required=True)
     p.add_argument("--rollback-compatible-with")
+    p.add_argument("--migrate-unit", action="store_true",
+                   help="after draining an older release, install the unified native unit before selecting the binary")
     args = p.parse_args()
     try:
         if os.geteuid() != 0:
@@ -201,6 +213,8 @@ def main():
         tag, source, digest = parse_release(args.tag, args.commit, args.sha256)
         if args.mode != "upgrade" and args.rollback_compatible_with:
             raise UpdateError("There is no prior release for an initial install")
+        if args.migrate_unit and (args.mode != "upgrade" or args.rollback_compatible_with):
+            raise UpdateError("Unit migration requires upgrade without automatic rollback")
         os.environ.update(PATH="/usr/local/bin:/usr/bin:/bin", LC_ALL="C")
         os.umask(0o077)
         require_release_directory(ROOT.parent)
@@ -234,8 +248,8 @@ def main():
                 point_at(current, target)
                 unit.start(target / "ap-runner")
             else:
-                activate(current, target, unit, args.rollback_compatible_with)
-        print(f"{tag}: verified binary active; controller heartbeat passed (bounded API only)")
+                activate(current, target, unit, args.rollback_compatible_with, migrate_unit=args.migrate_unit)
+        print(f"{tag}: verified binary active; inspect controller status and live execution separately")
     except (UpdateError, OSError) as e:
         p.exit(1, f"Runner update not completed: {e}\n")
 
