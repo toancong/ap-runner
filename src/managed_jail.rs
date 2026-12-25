@@ -284,11 +284,11 @@ impl ManagedJail {
         ensure!(
             matches!(
                 dest,
-                "/workspace" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output" | "/runner-bridge"
+                "/workspace" | "/workspace/input" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output" | "/runner-bridge"
             ),
             "unexpected jail binding"
         );
-        ensure!(!matches!(dest, "/workspace/.agents" | "/runner-bridge") || read_only, "native configuration/bridge boundary must be read-only");
+        ensure!(!matches!(dest, "/workspace/input" | "/workspace/.agents" | "/runner-bridge") || read_only, "native input/configuration/bridge boundary must be read-only");
         let source = source.canonicalize()?;
         let source = source.to_str().context("unsupported mount path encoding")?;
         ensure!(
@@ -302,6 +302,19 @@ impl ManagedJail {
         };
         self.options
             .push((flag.into(), format!("{source}:{dest}").into()));
+        Ok(())
+    }
+
+    /// Native artifact jobs preserve the existing writable scratch directory
+    /// but overlay the verified input tree after its parent mount. No writable
+    /// alias to this tree is exposed to the process.
+    pub(crate) fn bind_workspace(&mut self, scratch: &Path, artifact_inputs: bool) -> Result<()> {
+        self.bind_rw(scratch, "/workspace")?;
+        if artifact_inputs {
+            let input = scratch.join("input");
+            ensure!(fs::symlink_metadata(&input)?.is_dir(), "artifact input is not a real directory");
+            self.bind_ro(&input, "/workspace/input")?;
+        }
         Ok(())
     }
 
@@ -474,6 +487,9 @@ mod tests {
         let workspace = fixture.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         fs::write(workspace.join("request.json"), b"fixture").unwrap();
+        fs::create_dir(workspace.join("input")).unwrap();
+        fs::create_dir(workspace.join("output")).unwrap();
+        fs::write(workspace.join("input/known.txt"), b"verified input").unwrap();
         let marker = fixture.path().join("host-only");
         fs::write(&marker, b"host").unwrap();
 
@@ -507,7 +523,7 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
             doctor_mounts(&mut jail).await.unwrap();
             jail.options.clear();
         }
-        jail.bind_rw(&workspace, "/workspace").unwrap();
+        jail.bind_workspace(&workspace, true).unwrap();
         let output = jail.command(Path::new("/bin/busybox"))
             .args(["sh", "-ec", r#"
                 test ! -e "$1"
@@ -516,6 +532,12 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
                 if (echo denied > /root-write-test/value) 2>/dev/null; then exit 1; fi
                 echo ephemeral > /runner-home/jail-state
                 /bin/busybox cat /workspace/request.json > /workspace/result.json
+                test "$(/bin/busybox cat /workspace/input/known.txt)" = "verified input"
+                if (echo denied > /workspace/input/known.txt) 2>/dev/null; then exit 2; fi
+                if (echo denied > /workspace/input/new.txt) 2>/dev/null; then exit 3; fi
+                if /bin/busybox rm /workspace/input/known.txt 2>/dev/null; then exit 4; fi
+                if /bin/busybox ln /workspace/input/known.txt /workspace/output/alias.txt 2>/dev/null; then exit 6; fi
+                /bin/busybox cat /workspace/input/known.txt > /workspace/output/copy.txt
                 /bin/busybox readlink /proc/self/ns/pid
                 /bin/busybox readlink /proc/self/ns/net
             "#, "smoke"])
@@ -533,7 +555,52 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
         assert_eq!(stdout.lines().count(), 2);
         assert_eq!(read_result(&workspace.join("result.json"), 64).unwrap(), "fixture");
         assert_eq!(fs::read(&marker).unwrap(), b"host");
+        assert_eq!(fs::read(workspace.join("input/known.txt")).unwrap(), b"verified input");
+        assert_eq!(fs::read_dir(workspace.join("input")).unwrap().count(), 1);
+        assert_eq!(fs::read(workspace.join("output/copy.txt")).unwrap(), b"verified input");
+        assert!(!workspace.join("output/alias.txt").exists());
         assert!(!root.join("runner-home/jail-state").exists());
+    }
+
+    #[test]
+    fn artifact_workspace_mount_order_and_permissions() {
+        let scratch = private_scratch("runner-artifact-test-").unwrap();
+        let input = scratch.path().join("input");
+        let mut jail = ManagedJail {
+            jail: PathBuf::from(JAIL),
+            config: "/operator.cfg".into(),
+            cwd: "/workspace".into(),
+            timeout: 12,
+            options: vec![],
+            network: None,
+        };
+
+        // Non-artifact work does not require an input directory.
+        jail.bind_workspace(scratch.path(), false).unwrap();
+        assert_eq!(jail.options.len(), 1);
+        jail.options.clear();
+        assert!(jail.bind_workspace(scratch.path(), true).is_err());
+        jail.options.clear();
+
+        // Do not canonicalize a symlink into a different host tree.
+        let other = private_scratch("runner-other-test-").unwrap();
+        std::os::unix::fs::symlink(other.path(), &input).unwrap();
+        assert!(jail.bind_workspace(scratch.path(), true).is_err());
+        fs::remove_file(&input).unwrap();
+        jail.options.clear();
+
+        fs::create_dir(&input).unwrap();
+        assert!(jail.bind_rw(&input, "/workspace/input").is_err());
+        jail.bind_workspace(scratch.path(), true).unwrap();
+        let workspace_mount = format!("{}:/workspace", scratch.path().canonicalize().unwrap().display());
+        let input_mount = format!("{}:/workspace/input", input.canonicalize().unwrap().display());
+        let command = jail.command(Path::new("/bin/sh"));
+        let args: Vec<_> = command.as_std().get_args().collect();
+        let parent = args.iter().position(|arg| *arg == std::ffi::OsStr::new(&workspace_mount)).unwrap();
+        let child = args.iter().position(|arg| *arg == std::ffi::OsStr::new(&input_mount)).unwrap();
+        assert_eq!(args[parent - 1], "--bindmount");
+        assert_eq!(args[child - 1], "--bindmount_ro");
+        assert_eq!(child, parent + 2);
     }
 
     #[test]
