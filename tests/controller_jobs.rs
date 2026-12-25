@@ -226,3 +226,21 @@ fn local_binding_incarnation_preserves_legacy_scope_and_isolates_replacements() 
     assert!(second.receipt().is_none());
     assert_eq!(ledger.get(&a, "job-186").unwrap().unwrap().receipt(), Some(receipt));
 }
+
+#[test]
+fn artifact_receipt_cannot_settle_missing_or_unlisted_output() {
+    let dir=tempfile::tempdir().unwrap();
+    let ledger=JobLedger::open(&dir.path().join("state")).unwrap();
+    let alpha=scope("a","registration-a");
+    let fixture=fixtures();
+    let offer=&fixture["valid"]["cli_agent"];
+    let completed=&fixture["valid"]["completed"];
+    ledger.accept_offer(&alpha,offer).unwrap();
+    let mut missing=completed.clone();
+    missing["result"]["artifacts"].as_array_mut().unwrap().pop();
+    assert!(ledger.commit_receipt(&alpha,&missing).is_err());
+    let mut extra=completed.clone();
+    extra["result"]["artifacts"][0]["path"]=json!("unlisted.txt");
+    assert!(ledger.commit_receipt(&alpha,&extra).is_err());
+    assert!(ledger.commit_receipt(&alpha,completed).is_ok());
+}

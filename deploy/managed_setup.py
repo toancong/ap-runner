@@ -379,7 +379,7 @@ def rootfs(distribution, create=False, packages=()):
         with tempfile.TemporaryDirectory(prefix='bootstrap-', dir=RUNTIME) as work:
             staged = Path(work) / 'rootfs'
             run(bootstrap_command(distribution, staged, packages))
-            for entry in ('workspace', 'runner-home', 'runner-input', 'runner-output'):
+            for entry in ('workspace', 'runner-home', 'runner-input', 'runner-output', 'runner-bridge'):
                 (staged / entry).mkdir(mode=0o755)
             # The Runner mounts its executable as a file, not a directory.
             install_new(staged / 'runner-bin', b'', 0o644)
@@ -396,7 +396,7 @@ def rootfs(distribution, create=False, packages=()):
     trusted_file(marker)
     if marker.read_text().strip() != distribution.codename:
         raise ValueError('managed root filesystem does not match the installed distribution')
-    for entry in ('workspace', 'runner-input', 'runner-output'):
+    for entry in ('workspace', 'runner-input', 'runner-output', 'runner-bridge'):
         trusted_dir(root / entry)
     # Earlier managed images predate the ephemeral CLI home mountpoint.
     trusted_dir(root / 'runner-home', create=create)

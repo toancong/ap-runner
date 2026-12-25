@@ -32,6 +32,8 @@ struct Fake {
     legacy: AtomicBool,
     duplicate: AtomicBool,
     fail_receipt_once: AtomicBool,
+    cancel_next_renewal: AtomicBool,
+    expect_prestart_cancel: AtomicBool,
     receipt_ids: std::sync::Mutex<Vec<String>>,
     latest_capacity: AtomicUsize,
     execute: AtomicBool,
@@ -91,12 +93,18 @@ async fn http(mut stream: TcpStream, fake: Arc<Fake>, prefix: &'static str) {
         },
         "renew" => {
             assert!(body["lease_token"].as_str().unwrap().starts_with(&format!("proof-{prefix}-")));
-            (200,json!({"version":1,"type":"job_control","job_key":body["job_key"],"attempt_id":body["attempt_id"],
-                "request_sha256":body["request_sha256"],"revision":body["revision"].as_u64().unwrap()+1,"action":"continue","lease_expires_at":now()+120}))
+            let cancel=fake.cancel_next_renewal.swap(false,Ordering::AcqRel);
+            let mut response=json!({"version":1,"type":"job_control","job_key":body["job_key"],"attempt_id":body["attempt_id"],
+                "request_sha256":body["request_sha256"],"revision":body["revision"].as_u64().unwrap()+1,"action":if cancel{"cancel"}else{"continue"}});
+            if !cancel {response["lease_expires_at"]=json!(now()+120);}
+            (200,response)
         },
         "receipt" => {
             assert!(body["lease_token"].as_str().unwrap().starts_with(&format!("proof-{prefix}-")));
-            if fake.execute.load(Ordering::Acquire) {
+            if fake.expect_prestart_cancel.load(Ordering::Acquire) {
+                assert_eq!(body["receipt"]["outcome"],"failed");
+                assert_eq!(body["receipt"]["error"]["code"],"controller_cancelled_before_execution");
+            } else if fake.execute.load(Ordering::Acquire) {
                 assert_eq!(body["receipt"]["outcome"], "completed");
                 assert_eq!(body["receipt"]["result"]["json_value"]["summary"], "fixture");
             } else {
@@ -464,4 +472,43 @@ async fn scope_aware_controller_cannot_choose_another_allowed_but_unreserved_pro
     assert_eq!(fixture.peak.load(Ordering::Acquire),0);
     stop.store(true,Ordering::Release); fake.release.store(true,Ordering::Release);
     service.await.unwrap().unwrap(); server.abort();
+}
+
+#[tokio::test]
+async fn prestart_authoritative_cancellation_survives_duplicate_offer_and_restart() {
+    let (url,fake,server)=server("cancel").await;
+    fake.duplicate.store(true,Ordering::Release);
+    fake.cancel_next_renewal.store(true,Ordering::Release);
+    fake.expect_prestart_cancel.store(true,Ordering::Release);
+    fake.release.store(true,Ordering::Release);
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("state");
+    let store=Store::open(&path).unwrap();
+    store.enroll("cancel",&url,&seed("cancel")).unwrap();
+    let offer:Value=serde_json::from_str::<Value>(include_str!("../../tests/fixtures/controller_job_offers.json")).unwrap()[0].clone();
+    let request:Value=serde_json::from_str(offer["request_json"].as_str().unwrap()).unwrap();
+    let policy=crate::controller_probe::ProbePolicy {
+        profile:request["provider"]["resolution"]["ref"].as_str().unwrap(),
+        driver:request["provider"]["driver"].as_str().unwrap(),
+        model:request["provider"]["model"].as_str().unwrap(),
+    };
+    let fixture=Arc::new(FixtureProvider::default());
+    fixture.release.store(true,Ordering::Release);
+    let mut client=Client::new().unwrap();
+    client.1=Some(fixture.clone());
+    assert!(client.run_json_job(&store,"cancel",&policy).await.is_err());
+    let ledger=crate::controller_jobs::JobLedger::open(&path).unwrap();
+    let scope=store.job_scope("cancel").unwrap();
+    let record=ledger.get(&scope,"same-across-origins-0").unwrap().unwrap();
+    assert_eq!(record.receipt().unwrap()["error"]["code"],"controller_cancelled_before_execution");
+    let id=record.receipt().unwrap()["receipt_id"].as_str().unwrap().to_owned();
+    // Reconstruct client/store, then deliberately re-offer a cancelled identity:
+    // settlement may be replayed, provider execution may not.
+    let mut client=Client::new().unwrap();
+    client.1=Some(fixture.clone());
+    let store=Store::open(&path).unwrap();
+    assert!(client.run_json_job(&store,"cancel",&policy).await.unwrap());
+    assert_eq!(fixture.peak.load(Ordering::Acquire),0);
+    assert_eq!(*fake.receipt_ids.lock().unwrap(),vec![id]);
+    server.abort();
 }

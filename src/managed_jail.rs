@@ -18,6 +18,14 @@ pub(crate) struct Process {
     pub(crate) child: tokio::process::Child,
     group: i32,
 }
+#[derive(Debug)]
+pub(crate) struct ExecutionExit { pub code:Option<i32> }
+impl std::fmt::Display for ExecutionExit {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        match self.code { Some(code)=>write!(f,"Managed process exit {code}"), None=>f.write_str("Managed process terminated without exit code") }
+    }
+}
+impl std::error::Error for ExecutionExit {}
 impl Process {
     pub(crate) fn start(command: &mut Command) -> Result<Self> {
         let child = command.spawn()?;
@@ -30,6 +38,11 @@ impl Process {
 
     pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
+    }
+    pub(crate) async fn require_success(&mut self)->Result<()> {
+        let status=self.wait().await?;
+        if !status.success(){return Err(ExecutionExit{code:status.code()}.into());}
+        Ok(())
     }
 }
 impl Drop for Process {
@@ -193,11 +206,11 @@ impl ManagedJail {
         ensure!(
             matches!(
                 dest,
-                "/workspace" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output"
+                "/workspace" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output" | "/runner-bridge"
             ),
             "unexpected jail binding"
         );
-        ensure!(dest != "/workspace/.agents" || read_only, "native configuration boundary must be read-only");
+        ensure!(!matches!(dest, "/workspace/.agents" | "/runner-bridge") || read_only, "native configuration/bridge boundary must be read-only");
         let source = source.canonicalize()?;
         let source = source.to_str().context("unsupported mount path encoding")?;
         ensure!(
@@ -235,6 +248,7 @@ impl ManagedJail {
             matches!(
                 name,
                 "RUNNER_PROVIDER_STDIN"
+                    | "RUNNER_CONTROLLER_SOCKET"
                     | "PATH"
                     | "HOME"
                     | "CODEX_HOME"
@@ -257,6 +271,7 @@ impl ManagedJail {
         ensure!(
             match name {
                 "ANTHROPIC_API_KEY" => value == "ap-runner-gateway",
+                "RUNNER_CONTROLLER_SOCKET" => value == "/runner-bridge/control.sock",
                 "DBUS_SESSION_BUS_ADDRESS" => value == "unix:path=/home/provider/.runner-keyring/bus",
                 "CLAUDE_CODE_DISABLE_FILE_MENTIONS" => value == "1",
                 _ => true,

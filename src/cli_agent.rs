@@ -148,7 +148,7 @@ pub(crate) async fn gateway_preflight(
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value, _reservation: &cli_inference::SubscriptionGuard) -> Result<Value> {
-    execute_mode(root, job, driver, schema, false).await
+    execute_mode(root, job, driver, schema, false, None, None).await
 }
 
 /// Only the local operator Doctor calls this with a fixed synthetic request.
@@ -156,10 +156,20 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
 pub(crate) async fn execute_acceptance(root: &Path, job: &Job, driver: &str, schema: &Value) -> Result<Value> {
     let state = State::open(root)?;
     let _reservation = cli_inference::subscription_lock(&state, &job.provider, driver)?;
-    execute_mode(root, job, driver, schema, true).await
+    execute_mode(root, job, driver, schema, true, None, None).await
 }
 
-async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acceptance: bool) -> Result<Value> {
+pub(crate) async fn execute_workspace(root: &Path, job: &Job, driver: &str,
+    request: &Value, workspace: &Path, bridge_dir:Option<&Path>, _reservation: &cli_inference::SubscriptionGuard) -> Result<Value> {
+    let schema = match request["output"]["kind"].as_str() {
+        Some("artifacts")=>json!({"type":"object"}),
+        Some("text")=>crate::controller_probe::text_schema(),
+        _=>request["output"]["json_schema"].clone(),
+    };
+    execute_mode(root, job, driver, &schema, false, Some((workspace, request)), bridge_dir).await
+}
+async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acceptance: bool,
+    artifact_workspace: Option<(&Path, &Value)>, bridge_dir:Option<&Path>) -> Result<Value> {
     ensure!(
         supports(driver),
         "provider native sandbox is not supported for workspace jobs"
@@ -181,14 +191,30 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
         "invalid operator-pinned model"
     );
     let profile = cli_inference::load_profile(&state, &job.provider, driver)?;
-    let scratch = managed_jail::private_scratch("runner-agent-")?;
-    State::write(
-        &scratch.path().join("request.json"),
-        &json!({
-            "input":job.input, "instructions":job.instructions, "output_schema":schema
-        }),
-    )?;
+    let owned;
+    let (scratch, artifact_request) = if let Some((workspace, request)) = artifact_workspace {
+        (workspace, Some(request))
+    } else {
+        owned = managed_jail::private_scratch("runner-agent-")?;
+        (owned.path(), None)
+    };
+    let mut descriptor = json!({"input":job.input, "instructions":job.instructions, "output_schema":schema});
+    if let Some(request) = artifact_request {
+        descriptor["input_artifacts"] = request.get("input_artifacts").cloned().unwrap_or(json!([]));
+        descriptor["output"] = request["output"].clone();
+        descriptor["artifact_rules"] = json!("Read declared input files beneath /workspace/input. For an artifacts output, write every declared output path beneath /workspace/output and write an empty JSON object to /workspace/result.json. Do not place credentials in output.");
+    }
+    State::write(&scratch.join("request.json"), &descriptor)?;
     let direct = jail.public_internet();
+    let native_mcp=bridge_dir.is_some();
+    if native_mcp {
+        ensure!(!acceptance && !job.tools.is_empty() && job.tools.iter().all(|t|crate::native_mcp::native_name(&t.name)), "invalid native MCP catalog");
+        // Claude safe mode disables MCP. Restricted mode with the explicit
+        // locked config is supported on the already-approved direct layout.
+        if driver=="claude" && (!direct || !claude_direct_compatible(&profile.version)) {
+            return Ok(cli_inference::missing_managed());
+        }
+    }
     if direct && !cli_inference::direct_agent_compatible(&profile) {
         return Ok(cli_inference::missing_managed());
     }
@@ -202,7 +228,7 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
         None
     };
     let canary = if fingerprint.is_some() {
-        Some(prepare_native_canary(scratch.path())?)
+        Some(prepare_native_canary(scratch)?)
     } else { None };
     let prompt = if canary.is_some() { ACCEPTANCE_PROMPT } else { PROMPT };
     let (gateway, tool_network) = if direct {
@@ -211,7 +237,7 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
         jail.gateway().context("missing native CLI gateway policy")?
     };
     let gateway = gateway.to_owned();
-    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch, job, bridge_dir)?;
     if !matches!(
         tokio::time::timeout(
             Duration::from_secs(15),
@@ -231,50 +257,60 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
     ) {
         return Ok(cli_inference::missing_managed());
     }
-    match driver {
+    let mut observation = match driver {
         "agy" if direct => {
-            let outer = cli_inference::headless::agy_agent(&invocation, job, prompt, canary.is_some()).await?;
+            let (outer, observation) = cli_inference::headless::agy_agent(&invocation, job, prompt, canary.is_some()).await?;
             if let Some(nonce) = canary.as_deref() {
-                verify_native_canary(scratch.path(), nonce, outer.as_deref().context("missing AGY outer sandbox evidence")?)?;
+                verify_native_canary(scratch, nonce, outer.as_deref().context("missing AGY outer sandbox evidence")?)?;
             }
+            observation
         }
         "codex" if direct => {
             let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
+            if native_mcp { args.extend(["-c",crate::native_mcp::codex_config()]); }
             args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
-                "--skip-git-repo-check", "--ephemeral", "--model", &job.model, PROMPT]);
-            invocation.capture(&args, b"").await?;
+                "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model, PROMPT]);
+            cli_inference::codex::native_agent(&invocation,&args).await?
         }
         "codex" => {
             let mut args = vec![
                 "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
-                "--skip-git-repo-check", "--ephemeral", "--model", &job.model,
+                "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model,
             ];
             let codex_options = codex_gateway_options(&gateway, tool_network);
             for option in &codex_options {
                 args.extend(["-c", option]);
             }
+            if native_mcp { args.extend(["-c",crate::native_mcp::codex_config()]); }
             args.push(PROMPT);
-            invocation.capture(&args, b"").await?;
+            cli_inference::codex::native_agent(&invocation,&args).await?
         }
         "claude" => {
-            let settings = if direct {
+            let mut settings = if direct {
                 claude_direct_settings(&profile.tool_domains)
             } else {
                 claude_settings()
-            }.to_string();
+            };
+            let mcp_config=if native_mcp {
+                settings["disableClaudeAiConnectors"]=json!(true);
+                settings["disableRemoteControl"]=json!(true);
+                settings["enableArtifact"]=json!(false);
+                settings["syncClaudeAiSkills"]=json!(false);
+                settings["syncClaudeAiPlugins"]=json!(false);
+                settings["allowedMcpServers"]=json!([{"serverCommand":["/runner-bin","mcp-stdio"]}]);
+                crate::native_mcp::server_config().to_string()
+            } else { r#"{"mcpServers":{}}"#.to_owned() };
+            let settings=settings.to_string();
             let mut args = vec![
                         "--print",
-                        "--safe-mode",
                         "--disable-slash-commands",
                         "--no-chrome",
                         "--no-session-persistence",
                         "--tools",
                         "Read,Write,Edit,Glob,Grep,Bash",
                         "--strict-mcp-config",
-                        "--disallowedTools",
-                        "mcp__*",
                         "--mcp-config",
-                        r#"{"mcpServers":{}}"#,
+                        &mcp_config,
                         "--setting-sources",
                         "",
                         "--permission-mode",
@@ -286,38 +322,38 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
                         "--output-format",
                         if canary.is_some() { "stream-json" } else { "json" },
                     ];
+            if native_mcp {
+                args.extend(["--allowedTools","mcp__runner_tools__*"]);
+            } else {
+                args.extend(["--safe-mode","--disallowedTools","mcp__*"]);
+            }
             if direct { args.push("--restricted"); }
-            let response = if let Some(nonce) = canary.as_deref() {
+            let (status,response) = if let Some(nonce) = canary.as_deref() {
                 args.push("--verbose");
                 let (outer, bytes) = invocation.capture_boundary(&args, prompt.as_bytes()).await?;
                 let response = claude_canary_result(&bytes)?;
-                verify_native_canary(scratch.path(), nonce, &outer)?;
-                response
+                verify_native_canary(scratch, nonce, &outer)?;
+                (0, response)
             } else {
-                let bytes = invocation.capture(&args, prompt.as_bytes()).await?;
-                parse_unique(std::str::from_utf8(&bytes)?)?
+                let (status,bytes) = invocation.capture_observed(&args, prompt.as_bytes()).await?;
+                let response = parse_unique(std::str::from_utf8(&bytes)?).unwrap_or(Value::Null);
+                (status.code().unwrap_or(-1),response)
             };
-            ensure!(
-                response["type"] == "result"
-                    && response["subtype"] == "success"
-                    && response["is_error"] == false
-                    && response["modelUsage"]
-                        .as_object()
-                        .is_some_and(|m| m.len() == 1 && m.contains_key(&job.model)),
-                "workspace agent outcome uncertain"
-            );
+            cli_inference::headless::claude_observation(&response,&job.model,status)
         }
         _ => unreachable!("provider admission checked above"),
-    }
-    match read_result(&scratch.path().join("result.json")) {
+    };
+    if observation["outcome"] != "completed" { return Ok(observation); }
+    match read_result(&scratch.join("result.json")) {
         Ok(text) => {
             if let Some(fingerprint) = fingerprint {
                 ensure!(parse_unique(&text)? == json!({"proof":job.input}), "Native acceptance result did not match the operator's challenge.");
                 cli_inference::record_native_acceptance(&state, &job.provider, driver, &job.model, &fingerprint)?;
             }
-            Ok(json!({"outcome":"completed","text":text}))
+            observation["text"]=json!(text);
+            Ok(observation)
         },
-        Err(_) => Ok(json!({"outcome":"failed","agent_error":"invalid_workspace_result"})),
+        Err(_) => Ok(crate::controller_probe::agent_failure(observation,"invalid_workspace_result")),
     }
 }
 

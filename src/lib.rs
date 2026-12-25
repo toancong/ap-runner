@@ -5,6 +5,8 @@
 //! or [`run_cli`] for the standalone command interface.
 
 mod bridge;
+mod native_mcp;
+mod artifact_transfer;
 mod commands;
 mod cli_agent;
 mod cli_inference;
@@ -65,6 +67,13 @@ fn worker_application(managed: Option<laravel_ai::ProviderConfig>) -> Applicatio
 /// Boot the standalone command interface using the current process arguments.
 /// Call this from a synchronous entrypoint before starting another Tokio runtime.
 pub fn run_cli() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp-stdio")) {
+        if std::env::args_os().count()!=2 || native_mcp::run().is_err() {
+            eprintln!("Managed MCP transport unavailable");
+            return ExitCode::from(2);
+        }
+        return ExitCode::SUCCESS;
+    }
     if std::env::var("RUNNER_PROVIDER_STDIN").as_deref() != Ok("1") {
         if let Some(status) = service_user_command() { return status; }
         return application().run();

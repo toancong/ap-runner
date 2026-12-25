@@ -214,3 +214,81 @@ fn explicit_profile_model_wildcard_selects_the_actual_requested_model() {
     request["provider"]["resolution"]["ref"] = json!("another");
     assert!(select_policy(&choices, &request).is_none());
 }
+
+#[test]
+fn native_workspace_artifacts_are_admitted_only_for_renewable_local_profile() {
+    let policy = ProbePolicy { profile:"work", driver:"codex", model:"fixture-model" };
+    let mut request = json!({
+        "mode":"cli_agent",
+        "provider":{"driver":"codex","model":"fixture-model","resolution":{"type":"local_profile","ref":"work"}},
+        "input":"Create an output from the supplied input.",
+        "workspace":{"ref":"job-scratch","access":"read_write"},
+        "input_artifacts":[{"path":"source/data.bin","bytes":3,"sha256":"26a66b061e8f48f39927c312f25293959729eee95978e2892d49d3512a5cc092","content_type":"application/octet-stream"}],
+        "limits":{"timeout_ms":120000,"max_steps":1,"max_output_tokens":100},
+        "output":{"kind":"artifacts","artifact_paths":["nested/out.bin"]}
+    });
+    let offer = |request:&serde_json::Value| json!({"request_json":request.to_string()});
+    assert!(policy.prepare_renewable_json(&offer(&request),30,120).is_ok());
+    assert!(policy.prepare_json(&offer(&request),125).is_err());
+    request["workspace"]["access"]=json!("read_only");
+    assert!(policy.prepare_renewable_json(&offer(&request),30,120).is_err());
+}
+
+#[test]
+fn renewable_api_tools_allow_bounded_multi_step_text_and_json_only() {
+    let policy=ProbePolicy{profile:"api",driver:"openai-compatible",model:"fixture"};
+    let mut request=json!({"mode":"api_inference","provider":{"driver":"openai-compatible","model":"fixture","resolution":{"type":"local_profile","ref":"api"}},"input":"Use the authorized tools.","tool_grant_refs":["read-ref"],"limits":{"timeout_ms":120000,"max_steps":5,"max_output_tokens":2048},"output":{"kind":"text"}});
+    let offer=|v:&serde_json::Value|json!({"request_json":v.to_string()});
+    let job=policy.prepare_renewable_json(&offer(&request),30,120).unwrap();
+    assert_eq!(job.max_steps,5);
+    assert!(job.tools.is_empty(),"definitions are resolved from the controller, not the offer");
+    assert!(!job.instructions.contains("Return exactly one JSON"));
+    assert!(policy.prepare(&offer(&request),125).is_err());
+    request["output"]=json!({"kind":"json","json_schema":{"type":"object"}});
+    assert_eq!(policy.prepare_renewable_json(&offer(&request),30,120).unwrap().max_steps,5);
+    request["tool_grants"]=json!([{"name":"forged"}]);
+    assert!(policy.prepare_renewable_json(&offer(&request),30,120).is_err());
+}
+
+#[test]
+fn lease_credential_resolves_only_one_operator_profile_and_preserves_reference() {
+    use ap_runner::controller_probe::select_policy;
+    let a=ProbePolicy{profile:"api-a",driver:"openai-compatible",model:"fixture"};
+    let b=ProbePolicy{profile:"api-b",driver:"openai-compatible",model:"fixture"};
+    let mut req=json!({"mode":"api_inference","provider":{"driver":"openai-compatible","model":"fixture","resolution":{"type":"lease_reference","ref":"opaque-job-ref"}},"input":"Classify.","limits":{"timeout_ms":30000,"max_steps":1,"max_output_tokens":128},"output":{"kind":"json","json_schema":{"type":"object"}}});
+    assert_eq!(select_policy(&[a],&req).unwrap().profile,"api-a");
+    let policies=[ProbePolicy{profile:"api-a",driver:"openai-compatible",model:"fixture"},b];
+    assert!(select_policy(&policies,&req).is_none());
+    req["provider"]["resolution"]["profile"]=json!("api-b");
+    assert_eq!(select_policy(&policies,&req).unwrap().profile,"api-b");
+    let offer=json!({"request_json":req.to_string()});
+    assert!(policies[1].prepare_renewable_json(&offer,10,60).is_ok());
+    assert!(policies[0].prepare_renewable_json(&offer,10,60).is_err());
+    assert!(policies[1].prepare_json(&offer,60).is_err());
+}
+
+#[test]
+fn native_workspace_grants_are_renewable_and_not_inference() {
+    let p=ProbePolicy{profile:"fixture",driver:"codex",model:"test"};
+    let mut request=json!({"mode":"cli_agent","provider":{"driver":"codex","model":"test","resolution":{"type":"local_profile","ref":"fixture"}},"input":"Use one authorized tool.","workspace":{"ref":"job-scratch","access":"read_write"},"tool_grant_refs":["ref"],"limits":{"timeout_ms":120000,"max_steps":1,"max_output_tokens":100},"output":{"kind":"json","json_schema":{"type":"object"}}});
+    let offer=|r:&serde_json::Value|json!({"request_json":r.to_string()});
+    assert!(p.prepare_renewable_json(&offer(&request),30,120).is_ok());
+    assert!(p.prepare_json(&offer(&request),125).is_err());
+    request["mode"]=json!("cli_inference");
+    request.as_object_mut().unwrap().remove("workspace");
+    assert!(p.prepare_renewable_json(&offer(&request),30,120).is_err());
+}
+
+#[test]
+fn renewable_text_inference_keeps_legacy_probe_limits_separate() {
+    let api=ProbePolicy{profile:"profile",driver:"openai-compatible",model:"fixture"};
+    let cli=ProbePolicy{profile:"profile",driver:"codex",model:"fixture"};
+    let mut request=json!({"mode":"api_inference","provider":{"driver":"openai-compatible","model":"fixture","resolution":{"type":"local_profile","ref":"profile"}},"input":"Explain.","limits":{"timeout_ms":60000,"max_steps":1,"max_output_tokens":1000},"output":{"kind":"text"}});
+    let offer=|r:&serde_json::Value|json!({"request_json":r.to_string()});
+    assert!(api.prepare(&offer(&request),90).is_err());
+    assert!(api.prepare_renewable_json(&offer(&request),30,60).is_ok());
+    request["mode"]=json!("cli_inference");request["provider"]["driver"]=json!("codex");
+    assert!(cli.prepare_renewable_json(&offer(&request),30,60).is_ok());
+    request["mode"]=json!("cli_agent");request["workspace"]=json!({"ref":"job-scratch","access":"read_write"});
+    assert!(cli.prepare_renewable_json(&offer(&request),30,60).is_ok());
+}

@@ -79,7 +79,7 @@ async fn hanging_renewal_cannot_retain_work_after_original_deadline() {
         },
     )
     .await;
-    assert_eq!(outcome, GuardState::Uncertain);
+    assert_eq!(outcome, GuardState::LeaseExpired);
 }
 
 #[tokio::test]
@@ -158,7 +158,7 @@ async fn attempt_deadline_cancels_work_even_during_a_stalled_lease_renewal() {
         work, 1, Duration::from_secs(10), Duration::from_millis(5),
         |_| std::future::pending::<LeaseUpdate>()
     )).await;
-    assert_eq!(result, GuardState::Uncertain);
+    assert_eq!(result, GuardState::TimedOut);
     assert!(dropped.get());
 }
 
@@ -175,4 +175,11 @@ async fn continuous_service_survives_empty_polls_then_drains() {
     assert!(calls.get() > 3);
     assert_eq!(result.completed, 1);
     assert!(result.drained);
+}
+
+#[tokio::test]
+async fn cancellation_is_distinct_from_fencing_and_drops_unfinished_work() {
+    let result = supervise(std::future::pending::<()>(), 1, Duration::from_secs(1), Duration::from_millis(5),
+        |_| async { LeaseUpdate::Cancel }).await;
+    assert_eq!(result, GuardState::Cancelled);
 }

@@ -12,6 +12,8 @@ pub struct Provider {
     pub url: Option<String>,
     pub key_env: Option<String>,
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_lease_credentials: bool,
     #[serde(default)]
     pub options: Map<String, Value>,
 }
@@ -35,6 +37,7 @@ pub(crate) fn managed_provider<R: std::io::Read>(reader: R) -> Result<ProviderCo
 }
 
 fn config_for_provider(p: Provider) -> Result<ProviderConfig> {
+    ensure!(!p.allow_lease_credentials, "lease-only profile requires authorized resolution");
     let mut cfg = ProviderConfig::new(p.driver);
     if let Some(url) = p.url { cfg = cfg.url(url); }
     ensure!(p.key.is_none() || p.key_env.is_none(), "multiple credential sources");
@@ -221,6 +224,46 @@ pub enum ExecutionErrorCode {
     ControllerOutcomeUncertain,
 }
 
+/// The pinned SDK classifies known provider errors but discards reset headers
+/// and some HTTP status details. Retain only typed evidence, not raw messages.
+fn provider_failure(error:&laravel::Error) -> Value {
+    use laravel_ai::AiError;
+    let Some(error)=error.downcast_ref::<AiError>() else {
+        return json!({"outcome":"unknown","error":ExecutionErrorCode::ExecutionOutcomeUncertain});
+    };
+    let http_status=|s:&str| s.strip_prefix("HTTP request returned status code ")
+        .and_then(|s|s.split_once(": "))
+        .and_then(|(status,_)|status.parse::<u16>().ok()).filter(|status|(100..=599).contains(status));
+    let (code,category,http)=match error {
+        AiError::InvalidApiKey{message,..}=>("authentication_failed","auth",http_status(message)),
+        AiError::InsufficientCredits(message)=>("quota_exhausted","quota_exhausted",http_status(message)),
+        AiError::RateLimited(message)=>("rate_limited","rate_limited",http_status(message)),
+        AiError::ProviderOverloaded(message)=>("provider_unavailable","provider",http_status(message)),
+        AiError::ProviderConnection(_)=>return json!({"outcome":"unknown","error":"provider_connection_uncertain"}),
+        AiError::InvalidArgument(_)=>("invalid_provider_request","validation",None),
+        AiError::NoSuchTool(_)=>("tool_not_granted","permission",None),
+        AiError::Provider(message)=>match http_status(message) {
+            Some(status @ (400|422))=>("invalid_provider_request","validation",Some(status)),
+            Some(403)=>("provider_permission_denied","permission",Some(403)),
+            Some(404) => {
+                let body=message.split_once(": ").and_then(|(_, body)|serde_json::from_str::<Value>(body).ok());
+                let code=if body.as_ref().is_some_and(|v|matches!(v["error"]["code"].as_str(), Some("model_not_found"|"model_unavailable"))) {
+                    "model_unavailable"
+                } else { "provider_unavailable" };
+                (code,"provider",Some(404))
+            },
+            Some(status @ 500..=599)=>return json!({"outcome":"unknown","error":ExecutionErrorCode::ExecutionOutcomeUncertain,"provider_error":{"http_status":status}}),
+            _=>return json!({"outcome":"unknown","error":ExecutionErrorCode::ExecutionOutcomeUncertain}),
+        },
+        _=>return json!({"outcome":"unknown","error":ExecutionErrorCode::ExecutionOutcomeUncertain}),
+    };
+    // An earlier tool step may have had side effects. Never advertise these
+    // failures as automatic retry-safe or invent a quota reset timestamp.
+    let mut detail=json!({"code":code,"category":category,"recovery":"operator_action"});
+    if let Some(status)=http { detail["http_status"]=json!(status); }
+    json!({"outcome":"failed","provider_error":detail})
+}
+
 /// Execute a validated job in an active Laravel application context configured
 /// with the worker provider. The optional controller is scoped to this process.
 pub async fn execute(job: &Job) -> Value {
@@ -237,9 +280,19 @@ pub async fn execute(job: &Job) -> Value {
             let mut v=response_value(&r); v["outcome"]=json!("failed"); v["error"]=json!(ExecutionErrorCode::IncompleteGeneration); v
         },
         Ok(r) => response_value(&r),
-        Err(_) => json!({"outcome":"unknown","error":ExecutionErrorCode::ExecutionOutcomeUncertain}),
+        Err(error) => provider_failure(&error),
     };
-    if bridge.as_ref().is_some_and(|b| b.is_fenced()) { value["outcome"]=json!("unknown"); value["error"]=json!(ExecutionErrorCode::ControllerOutcomeUncertain); }
+    if let Some(reference) = bridge.as_ref().and_then(|b| b.approval_ref()) {
+        value = json!({"outcome":"approval_required","approval_ref":reference});
+    } else if bridge.as_ref().is_some_and(|b| b.is_fenced()) {
+        value = json!({"outcome":"unknown","error":ExecutionErrorCode::ControllerOutcomeUncertain});
+    }
+    if value.get("provider_error").is_some() {
+        if let Some(step) = trace.lock().unwrap().iter().rev().find(|event|event["type"]=="step_failed")
+            .and_then(|event|event["step"].as_u64()).and_then(|step|step.checked_add(1)).filter(|step|(1..=100).contains(step)) {
+            value["provider_error"]["model_step"]=json!(step);
+        }
+    }
     value["duration_ms"] = json!(start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
     value["trace"] = json!(*trace.lock().unwrap());
     value
@@ -266,4 +319,22 @@ mod tests {
         v["unexpected"] = json!(true);
         assert!(serde_json::from_value::<Job>(v).is_err());
     }
+    #[test]
+    fn typed_provider_errors_preserve_category_without_inventing_reset_or_leaking_body() {
+        use laravel_ai::AiError;
+        let auth:laravel::Error=AiError::InvalidApiKey{provider:"fixture".into(),message:"HTTP request returned status code 400: private-body".into()}.into();
+        let result=provider_failure(&auth);
+        assert_eq!(result["outcome"],"failed");
+        assert_eq!(result["provider_error"]["category"],"auth");
+        assert_eq!(result["provider_error"]["http_status"],400);
+        assert!(!result.to_string().contains("private-body"));
+        let quota:laravel::Error=AiError::insufficient_credits("fixture").into();
+        let result=provider_failure(&quota);
+        assert_eq!(result["provider_error"]["category"],"quota_exhausted");
+        assert!(result["provider_error"].get("retry_at").is_none());
+        assert!(result["provider_error"].get("http_status").is_none());
+        let disconnected:laravel::Error=AiError::provider_connection("fixture").into();
+        assert_eq!(provider_failure(&disconnected)["outcome"],"unknown");
+    }
+
 }

@@ -440,9 +440,10 @@ pub(super) async fn codex(
     let mut reply_turn: Option<String> = None;
     let mut observed_turn: Option<String> = None;
     let mut complete = false;
+    let mut terminal_failure: Option<Value> = None;
     let mut answer: Option<String> = None;
     let mut usage: Option<Value> = None;
-    while !(reply_turn.is_some() && complete && answer.is_some() && usage.is_some()) {
+    while !(reply_turn.is_some() && complete && (terminal_failure.is_some() || (answer.is_some() && usage.is_some()))) {
         let event = rpc.read().await?;
         if event.get("id").is_some() {
             ensure!(
@@ -512,10 +513,12 @@ pub(super) async fn codex(
                         usage = Some(params["tokenUsage"]["total"].clone());
                     }
                     "turn/completed" => {
-                        ensure!(
-                            !complete && params["turn"]["status"] == "completed",
-                            "CLI turn was not completed"
-                        );
+                        ensure!(!complete, "duplicate terminal turn");
+                        match params["turn"]["status"].as_str() {
+                            Some("completed") => {},
+                            Some("failed"|"interrupted") => terminal_failure=Some(codex_turn_failure(&params["turn"])),
+                            _ => anyhow::bail!("invalid terminal turn status"),
+                        }
                         if let Some(items) = params["turn"].get("items") {
                             ensure!(
                                 items.as_array().is_some_and(|items| items.iter().all(
@@ -543,6 +546,21 @@ pub(super) async fn codex(
             | "remoteControl/status/changed" => {}
             _ => anyhow::bail!("unsupported app-server notification: {}", notification_label(&event)),
         }
+    }
+    if let Some(mut failure)=terminal_failure {
+        if let Some(tokens)=usage.as_ref() {
+            let mut metrics=json!({});
+            for (from,to) in [("inputTokens","input_tokens"),("outputTokens","output_tokens"),
+                ("cachedInputTokens","cache_read_input_tokens"),("reasoningOutputTokens","reasoning_tokens")] {
+                if let Some(n)=tokens[from].as_u64().filter(|n|*n<=9_007_199_254_740_991) {
+                    if from=="cachedInputTokens" && tokens["inputTokens"].as_u64().is_none_or(|input|n>input) {continue;}
+                    if from=="reasoningOutputTokens" && tokens["outputTokens"].as_u64().is_none_or(|output|n>output) {continue;}
+                    metrics[to]=json!(n);
+                }
+            }
+            failure["usage"]=metrics;
+        }
+        return Ok(failure);
     }
     let wire = answer.context("missing CLI answer")?;
     let tokens = usage.context("missing CLI usage")?;
@@ -682,9 +700,134 @@ mod credential_tests {
             tool_domains: vec![],
         };
         let scratch = tempfile::tempdir().unwrap();
-        let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job).unwrap();
+        let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job, None).unwrap();
         super::super::preflight(&invocation, false).await.expect("standalone credential boundary failed");
         // No login or model call: verify the actual RPC process path too.
         initialized_rpc(&invocation).await.expect("app-server credential boundary failed");
     }
+}
+
+/// The native exec JSONL contract exposes completed-turn usage, but its fatal
+/// event has only a human message (no typed HTTP status or quota reset).
+/// Do not parse that string as authority or leak its content in a receipt.
+#[derive(Default)]
+struct NativeTurn {
+    started: bool,
+    completed: Option<Value>,
+    failed: bool,
+}
+impl NativeTurn {
+    fn observe(&mut self, event:Value)->Result<()> {
+        match event["type"].as_str() {
+            Some("turn.started") => {
+                ensure!(!self.started && !self.failed, "unexpected native turn");
+                self.started=true;
+            }
+            Some("turn.completed") => {
+                ensure!(self.started && self.completed.is_none() && !self.failed,"contradictory native terminal event");
+                self.completed=Some(event["usage"].clone());
+            }
+            Some("turn.failed"|"error") => { self.failed=true; }
+            Some("thread.started"|"item.started"|"item.updated"|"item.completed") => {},
+            _ => anyhow::bail!("unrecognized native event"),
+        }
+        Ok(())
+    }
+    fn result(self, status:std::process::ExitStatus)->Value {
+        let mut value=if self.completed.is_some() && status.success() && !self.failed {
+            json!({"outcome":"completed"})
+        } else { json!({"outcome":"unknown","error":"native_cli_terminal_failed"}) };
+        if let Some(code)=status.code() { value["exit_code"]=json!(code); }
+        if let Some(usage)=self.completed {
+            let mut metrics=json!({});
+            for (source, field) in [("input_tokens","input_tokens"),("output_tokens","output_tokens"),
+                ("cached_input_tokens","cache_read_input_tokens"),("cache_write_input_tokens","cache_write_input_tokens"),
+                ("reasoning_output_tokens","reasoning_tokens")] {
+                if let Some(n)=usage[source].as_u64().filter(|n|*n<=9_007_199_254_740_991) {
+                    if source=="cached_input_tokens" && usage["input_tokens"].as_u64().is_none_or(|input|n>input) { continue; }
+                    if source=="reasoning_output_tokens" && usage["output_tokens"].as_u64().is_none_or(|output|n>output) { continue; }
+                    metrics[field]=json!(n);
+                }
+            }
+            value["usage"]=metrics;
+        }
+        value
+    }
+}
+
+pub(crate) async fn native_agent(p:&Invocation<'_>,args:&[&str])->Result<Value> {
+    let mut turn=NativeTurn::default();
+    let status=p.observe_lines(args,|event|turn.observe(event)).await?;
+    Ok(turn.result(status))
+}
+
+#[cfg(test)]
+#[test]
+fn native_exec_retains_documented_usage_and_never_accepts_failed_turn() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut turn=NativeTurn::default();
+    turn.observe(json!({"type":"turn.started"})).unwrap();
+    turn.observe(json!({"type":"item.completed","item":{"type":"command_execution","exit_code":0}})).unwrap();
+    turn.observe(json!({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":70,"output_tokens":20,"reasoning_output_tokens":5}})).unwrap();
+    let result=turn.result(std::process::ExitStatus::from_raw(0));
+    assert_eq!(result["outcome"],"completed");
+    assert_eq!(result["usage"]["cache_read_input_tokens"],70);
+    assert_eq!(result["usage"]["reasoning_tokens"],5);
+    let mut turn=NativeTurn::default();
+    turn.observe(json!({"type":"turn.started"})).unwrap();
+    turn.observe(json!({"type":"turn.failed","error":{"message":"sensitive vendor text"}})).unwrap();
+    let result=turn.result(std::process::ExitStatus::from_raw(256));
+    assert_eq!(result["outcome"],"unknown");
+    assert_eq!(result["exit_code"],1);
+    assert!(!result.to_string().contains("sensitive"));
+}
+
+/// Typed Codex app-server v2 TurnError; only known structured codes are
+/// authority. Raw error message/additionalDetails are deliberately discarded.
+fn codex_turn_failure(turn:&Value)->Value {
+    let mut value=json!({"outcome":"unknown","error":"native_cli_terminal_failed"});
+    let detail=&turn["error"]["codexErrorInfo"];
+    let classified=match detail.as_str() {
+        Some("usageLimitExceeded")=>Some(("quota_exhausted","quota_exhausted")),
+        Some("apiKeySpendLimitExceeded")=>Some(("api_key_spend_limit_exceeded","quota_exhausted")),
+        Some("projectSpendLimitExceeded")=>Some(("project_spend_limit_exceeded","quota_exhausted")),
+        Some("organizationSpendLimitExceeded")=>Some(("organization_spend_limit_exceeded","quota_exhausted")),
+        Some("gatewaySpendLimitExceeded")=>Some(("gateway_spend_limit_exceeded","quota_exhausted")),
+        Some("rateLimitExceeded")=>Some(("rate_limited","rate_limited")),
+        Some("serverOverloaded"|"flexUnavailable"|"policyCapacityUnavailable"|"internalServerError")=>Some(("provider_unavailable","provider")),
+        Some("modelNotFound")=>Some(("model_unavailable","provider")),
+        Some("unauthorized")=>Some(("authentication_failed","auth")),
+        Some("badRequest")=>Some(("invalid_provider_request","validation")),
+        Some("contextWindowExceeded")=>Some(("context_window_exceeded","validation")),
+        Some("sessionBudgetExceeded")=>Some(("session_budget_exceeded","provider")),
+        Some("sandboxError")=>Some(("managed_agent_unavailable","runtime")),
+        Some("cyberPolicy"|"bioPolicy"|"misalignmentPolicyViolation"|"tooManyDenials"|"inferenceHookDenied")=>Some(("provider_permission_denied","permission")),
+        _=>None,
+    };
+    if let Some((code,category))=classified {
+        value["outcome"]=json!("failed");
+        value["provider_error"]=json!({"code":code,"category":category,"recovery":"operator_action"});
+    } else {
+        for field in ["httpConnectionFailed","responseStreamConnectionFailed","responseStreamDisconnected","responseTooManyFailedAttempts"] {
+            if let Some(status)=detail[field]["httpStatusCode"].as_u64().filter(|n|(100..=599).contains(n)) {
+                value["provider_error"]=json!({"http_status":status});
+                break;
+            }
+        }
+    }
+    value
+}
+
+#[cfg(test)]
+#[test]
+fn typed_codex_turn_errors_keep_categories_without_raw_message_or_reset_inference() {
+    let turn=|kind|json!({"status":"failed","error":{"codexErrorInfo":kind,"message":"PRIVATE","additionalDetails":"SECRET"}});
+    let quota=codex_turn_failure(&turn(json!("projectSpendLimitExceeded")));
+    assert_eq!(quota["provider_error"]["category"],"quota_exhausted");
+    assert_eq!(quota["provider_error"]["code"],"project_spend_limit_exceeded");
+    assert!(quota["provider_error"].get("retry_at").is_none());
+    assert!(!quota.to_string().contains("PRIVATE"));
+    let disconnected=codex_turn_failure(&turn(json!({"responseStreamDisconnected":{"httpStatusCode":502}})));
+    assert_eq!(disconnected["outcome"],"unknown");
+    assert_eq!(disconnected["provider_error"]["http_status"],502);
 }

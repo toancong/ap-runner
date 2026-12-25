@@ -114,3 +114,131 @@ context to detect. The wire-size limits and expiry checks also go beyond
 schema shape. Schema
 success does not authorize execution, prove a lease exists, validate an
 LLM result, or implement receipt deduplication.
+
+## Optional artifact transport (v1 additive extension)
+
+Only when an offer declares input artifacts or artifact output and the local
+execution policy supports it, the runner calls two fixed endpoints relative to
+the registered origin. The controller MUST check the live registration bearer
+AND active lease against the exact job, attempt, digest, artifact direction,
+logical path and checksum. It must reject fenced, cancelled, expired or
+cross-registration transfers. No arbitrary upload/download URL is accepted.
+
+Both endpoints use the sensitive X-Runner-Lease header and these correlation
+headers: X-Runner-Version (1), X-Runner-Registration, X-Runner-Job,
+X-Runner-Attempt, X-Runner-Request-Sha256. They also use the registration
+Authorization bearer. Neither the lease nor bearer crosses the managed jail.
+
+- POST artifact/download: JSON input manifest {path,sha256,bytes,content_type?}.
+  Response 200 streams the exact binary, with matching Content-Type if
+  declared and Content-Length when known. The Runner bounds bytes, verifies
+  SHA-256, and promotes a verified temporary file into the private input tree.
+- PUT artifact/upload: streamed binary body, Content-Length, Content-Type,
+  X-Runner-Artifact-Sha256; X-Runner-Artifact-Path contains the logical UTF-8
+  path encoded with application/x-www-form-urlencoded escaping (decode once,
+  then validate). Response is exactly
+  {"version":1,"accepted":true,"path":"out.bin","sha256":"<digest>","bytes":123}.
+  An accepted upload stages data for that exact lease and must not itself
+  promote an application result. Controller commits identical content
+  idempotently by lease/attempt/path/digest and denies conflicting data.
+  Only a verified current terminal receipt promotes artifacts; rejected,
+  unknown or fenced attempts leave staged data unpromoted.
+
+Transfers retry bounded transport interruptions using the same identity; no
+provider invocation is retried. HTTP client errors are not retried. Files are
+streamed, never base64-encoded. Defaults: per-direction total bytes 512 MiB,
+per-transfer request timeout 120 seconds; operator overrides
+RUNNER_ARTIFACT_MAX_BYTES (1..16 GiB) and RUNNER_ARTIFACT_TRANSFER_SECONDS
+(1..1800). The existing attempt deadline and lease supervision also apply.
+
+Native workspace jobs use /workspace/input and /workspace/output. Only
+declared output paths are collected after the managed process stops, with
+no-follow component resolution and regular single-link file checks.
+Controller-side content validation and retention remain authoritative.
+Legacy text and JSON jobs do not call these endpoints.
+
+## Optional remote tool dispatch (managed API jobs)
+
+A renewable API inference offer may include nonempty tool_grant_refs and a
+bounded max_steps (1–100). No tool descriptors or arbitrary endpoints are
+trusted from the offer. Before invoking the provider, POST tools/catalog with
+the usual lease correlation (version, registration_id, lease_token, job_key,
+attempt_id, request_sha256) and payload {"grant_refs":[...]}. Return
+{"version":1,"definitions":[{"grant_ref":"...","definition":{"name":"...",
+"description":"...","schema":{"type":"object",...}}}]}. The returned references
+must match the offered set, names must be unique, and schemas must be supported
+by the existing harness. A revoked/missing grant stops the attempt.
+
+The managed API worker connects through a per-attempt Unix socket mounted
+read-only. The host runner forwards before_step, after_step and tool messages
+to POST tools/dispatch with the identical lease correlation. The payload is
+{"method":"tool","grant_ref":"...","params":{"name":"...","call_id":"...",
+"arguments":{...}}} for tool calls; step notifications lack grant_ref.
+The controller must revalidate the active lease, grant and affected action
+before dispatch, and ensure call identity idempotency. The runner rejects
+ungranted names and never replays an observed call ID. Return
+{"version":1,"result":{...}}. For a tool, result {"text":"..."} conveys the
+result, or {"outcome":"approval_required","approval_ref":"..."} means a real
+pause before the side effect. The runner fences further calls and emits the
+existing approval_required receipt. Malformed or missing responses are
+uncertain outcomes, not permission to retry the tool.
+
+## Optional lease-scoped API credential
+
+For an API inference lease_reference, the controller may specify
+provider.resolution.profile to select a particular operator-approved local
+profile, independently of the opaque credential reference. If absent, the
+profile/driver/model policy must select exactly one eligible API profile; no
+ambiguous fallback. Scoped polling must match that profile and model within
+the reserved tuple. A lease-only profile explicitly sets
+allow_lease_credentials: true and has no key or key_env. The local profile
+pins endpoint, driver and options; the controller cannot set those.
+
+POST credential/resolve uses the same active lease correlation and payload
+{credential_ref,profile,driver,model}. The response is exactly
+{version:1,credential_ref,key,expires_at} with the same reference and an expiry
+covering the bounded attempt. A short/invalid/revoked resolution fails without
+calling the provider. The secret is passed in memory and through the existing
+private stdin provider pipe; it never enters the workspace or ledger. Native
+subscription credentials cannot be resolved or exported this way.
+
+## Native CLI remote tools and extended results
+
+Native workspace mode with offered tool_grant_refs also uses the catalog
+and dispatch endpoints. The existing vendor agent harness runs its own
+tools. A fixed local stdio MCP server in the managed process forwards
+only those remote calls to the private parent socket. It has no controller
+address, bearer, lease proof, credential-home access requirement, arbitrary
+server command or tool execution of its own. The native provider is
+configured for only the generated server; built-in local tool restrictions,
+native credential isolation and outer NsJail remain in force. The controller
+revalidates authorization before execution. Approval response stops the
+supervised provider and returns the exact approval receipt, never a fake
+completed result. A silently skipped MCP server is not execution readiness.
+
+Renewable API, restricted CLI and native workspace jobs can return bounded
+text. The CLI continues to use its JSON result mechanism with one text field;
+the Runner unwraps it for a text receipt. The legacy short registration
+probe remains on its previous contract. An explicit receipt_details=true
+or use of new transfer/tool/lease-reference features enables the optional
+exit_code field when a process exit code was actually observed; otherwise
+legacy strict receipt shapes are preserved. Attempt duration is measured
+locally; no duration is reconstructed after a crash. The pinned SDK can
+identify some provider failures but does not preserve all status/reset
+details. Unobserved metadata is omitted; interrupted effects are uncertain.
+
+The native stdio bridge derives a call identity from the RPC ID, not the tool
+arguments: a changed payload under the same ID is still a replay, and the
+trusted parent rejects it. Initial readiness probe and actual tool-catalog
+discovery are distinct. The controller remains responsible for live grant
+revocation and idempotency across Runner restarts.
+
+A terminal receipt retains observed usage/exit/model metadata even when
+validation or artifact delivery fails. A fenced/expired or cancelled attempt
+with possible effects is still `unknown`; distinct error codes identify
+timeout, expiry or authoritative stop without declaring execution retry-safe.
+Only provider evidence may supply reset and HTTP details, and transport
+rejection codes identify controller/transfer status rather than a model HTTP
+response. The existing receipt-details opt-in governs optional exit_code
+for old strict clients. No worker or controller may promote a required artifact
+until the exact transfer and correlated current-attempt receipt are accepted.
