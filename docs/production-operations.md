@@ -101,3 +101,81 @@ reported vulnerabilities; RUSTSEC-2024-0449 marks the SDK's transitive
 This is recorded separately from vulnerabilities; remove it through a
 reviewed SDK dependency update rather than silently replacing the pinned SDK.
 Review any new advisory before release.
+
+### Native setup and self-acceptance (optional operator script)
+
+`deploy/accept-ar.sh`, also included in the native package, is a standalone
+operator convenience script. It is **not** required by the daemon, the
+contract, or any controller. Run it as the operator, never as root:
+
+```sh
+sudo -v
+./deploy/accept-ar.sh --check-only
+```
+
+It discovers an existing native binary and configured profiles, uses the
+native setup and status commands, calls Doctor as the dedicated service
+user, examines each actual alias independently, and prints PASS, FAIL,
+BLOCKED or SKIPPED. Its private random-suffixed report directory under the operator's XDG state
+folder (outside the checked-out source)
+contains a sanitized summary, not raw provider diagnostics, credentials or
+enrollment tokens. An observed configured capacity is not advertised
+capacity or proof of concurrent execution. Legacy single-claim heartbeat
+or stale/unknown effective capacity is a blocker. Unrequested optional
+tests remain SKIPPED; they are not evidence of live acceptance.
+
+Rerun the same command after resolving a blocker. No checkpoint or business
+workflow is stored or executed. For an existing healthy installation there
+is no build, setup, login, registration or grant mutation. If an installed
+binary differs from the approved `--source`, use the reviewed drain-first
+[native updater](native-release.md) rather than replacing the binary or
+resetting the state. When installing onto a new native host:
+
+```sh
+# Run from a reviewed clean checkout; the source SHA must be exact.
+./deploy/accept-ar.sh --apply --source-dir "$PWD" --source "$(git rev-parse HEAD)"
+```
+
+The script prompts before building/installing, setup, starting a stopped
+service, integrating a provider, login, explicit grant, registering an
+alias or using a paid provider. It does not auto-install proprietary CLIs,
+copy credentials, start a second daemon, grant wildcard permissions,
+overwrite an installed binary or replace an existing registration.
+Inspect installed CLIs using the built-in `discover` command.
+
+To select a managed provider profile, use its actual names:
+`--profile PROFILE --driver DRIVER --mode cli_agent` (or
+`--mode api_inference`). With a unique integrated profile the script
+selects it automatically. For a user-installed CLI not yet integrated,
+provide its profile, driver and reviewed checkout and use
+`--apply --integrate`. This calls the existing `managed_setup.py` from the
+exact checkout; it validates the vendor executable and version/layout.
+`--online` explicitly permits Internet only for a newly created profile,
+or asks Doctor to verify the existing policy; it never rewrites a policy.
+If a staged CLI is incompatible after a vendor update, follow the
+[reviewed revalidation procedure](managed-setup.md). Authentication takes
+place in a private official terminal flow, with no transcript persisted.
+
+For a new generic controller, use `--apply --register NAME`. Optionally
+provide the controller's actual `--url` and desired `--capacity`; otherwise
+the existing register command prompts. Enrollment token is entered into
+its masked prompt. The existing alias is checked, not replaced. Explicit
+allowlist changes require `--grant-alias NAME --profile PROFILE --driver
+DRIVER --grant-model MODEL` and consent; the current effective policy is
+checked first and no change is made if the chosen model is already allowed.
+Use the normal configure command for shared or advanced operator policies.
+A paid local verification uses `--live-model MODEL` independently of grant
+configuration and requires consent. Existing exact unchanged native model
+verification evidence is reused, not billed again.
+
+Use `--real-tests --apply --source-dir "$PWD" --source SHA` on a disposable
+native test host. The script builds the named library test executable from
+the exact checkout, stages it for the service identity, and invokes the
+existing `acceptance.py` with its digest and the actual Linux workspace,
+offline network, deadline, cancellation, shell failure and crash recovery
+cases. The helper owns deadline/cleanup/result validation. The private
+`runtime-evidence.json` records results and digests, not raw output. Do
+not invoke these checks on a live controller workload. Optional paid
+provider/real-controller acceptance is separate from automated Rust and
+deployment CI. Run each controller's own acceptance procedure separately;
+the Runner script checks the generic contract only.
