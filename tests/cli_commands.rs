@@ -230,6 +230,21 @@ async fn one_binary_daemon_loads_new_aliases_and_drains() {
     let text=String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("Runner: Running") && text.contains("Total configured capacity: 6"));
     assert!(!text.contains("fixture-") && !text.contains("refresh-") && !text.contains("access-"));
+    let snapshot=command("status").arg("--json").output().await.unwrap();
+    assert!(snapshot.status.success());
+    let json:Value=serde_json::from_slice(&snapshot.stdout).expect("status JSON");
+    assert_eq!(json["daemon_running"],true);
+    assert!(json["uptime_seconds"].is_u64());
+    assert!(json["host_resources"]["state_disk"]["available_bytes"].is_u64());
+    for alias in json["controllers"].as_array().unwrap() {
+        assert_eq!(alias["registration"],"enrolled");
+        assert!(alias["last_heartbeat_at"].is_u64());
+        assert_eq!(alias["pending"]["pending_receipts"],0);
+        assert_eq!(alias["active_artifact_transfers"],0);
+        assert_eq!(alias["capacity_limitation"],"no_approved_profiles");
+    }
+    let data=String::from_utf8_lossy(&snapshot.stdout);
+    assert!(!data.contains("fixture-")&&!data.contains("refresh-")&&!data.contains("access-"));
     let changed=command("configure").args(["--alias","alpha","--capacity","3"]).output().await.unwrap();
     assert!(changed.status.success());
     let mut denied=command("register");denied.args(["--alias","alpha","--replace"]);
@@ -282,4 +297,13 @@ fn shared_profile_approval_reuses_existing_config_and_never_implies_readiness() 
     let output = String::from_utf8(status.stdout).unwrap();
     assert!(output.contains("shared-api") && output.contains("not_inferred"));
     assert!(!output.contains("fixture-only"));
+}
+
+#[test]
+fn state_format_reports_reader_and_writer_compatibility() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear().arg("state-format").output().unwrap();
+    assert!(output.status.success());
+    let format: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(format, serde_json::json!({"minimum_read":1,"maximum_read":2,"write":2}));
 }

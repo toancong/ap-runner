@@ -2,7 +2,7 @@
 use crate::state::State;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value,json};
 use std::fmt;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::collections::HashSet;
@@ -149,8 +149,12 @@ pub struct AliasInfo {
     pub executing: usize,
     pub advertised_capacity: Option<usize>,
     pub effective_capacity: usize,
+    #[serde(default)]
+    pub last_heartbeat_at: Option<u64>,
+    #[serde(default)]
+    pub active_artifact_transfers: usize,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct AliasStatus {
     registration_id: String,
     #[serde(default)]
@@ -162,6 +166,10 @@ struct AliasStatus {
     advertised_capacity: Option<usize>,
     #[serde(default)]
     effective_capacity: usize,
+    #[serde(default)]
+    last_heartbeat_at: Option<u64>,
+    #[serde(default)]
+    active_artifact_transfers: usize,
     observed_at: u64,
 }
 
@@ -325,15 +333,26 @@ impl Store {
         Ok(self.state.root().join(format!("controller-status-{alias}.json")))
     }
     #[allow(clippy::too_many_arguments)]
-    fn status(&self, alias: &str, registration_id: &str, incarnation: Option<&str>, status: &str, active: usize, executing: usize, advertised_capacity: Option<usize>, effective_capacity: usize) -> Result<()> {
-        State::write(&self.status_path(alias)?, &AliasStatus { registration_id: registration_id.into(), incarnation: incarnation.map(str::to_owned),
-            status: status.into(), active, executing, advertised_capacity, effective_capacity, observed_at: unix_now()? })
+    fn status(&self, alias: &str, registration_id: &str, incarnation: Option<&str>, status: &str, active: usize, executing: usize, advertised_capacity: Option<usize>, effective_capacity: usize, last_heartbeat_at:Option<u64>, active_artifact_transfers:usize) -> Result<()> {
+        let path=self.status_path(alias)?;
+        let current=AliasStatus { registration_id: registration_id.into(), incarnation: incarnation.map(str::to_owned),
+            status: status.into(), active, executing, advertised_capacity, effective_capacity,last_heartbeat_at,
+            active_artifact_transfers, observed_at: unix_now()? };
+        // Refresh unchanged liveness every five seconds, instead of fsyncing
+        // the same status four times a second per alias.
+        if let Ok(mut previous)=State::read::<AliasStatus>(&path) {
+            if current.observed_at.saturating_sub(previous.observed_at)<5 {
+                previous.observed_at=current.observed_at;
+                if previous==current {return Ok(());}
+            }
+        }
+        State::write(&path,&current)
     }
     /// Replace the ephemeral observation when a supervisor starts; durable
     /// job receipts and credentials are not modified.
     pub(crate) fn mark_connecting(&self, alias: &str) -> Result<()> {
         let binding = self.binding(alias)?;
-        self.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "connecting", 0, 0, None, 0)
+        self.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "connecting", 0, 0, None, 0, None, 0)
     }
     pub fn alias_info(&self, alias: &str) -> Result<AliasInfo> {
         let binding = self.binding(alias)?;
@@ -344,7 +363,31 @@ impl Store {
             config: binding.config, status: live.as_ref().map(|s| s.status.clone()).unwrap_or_else(|| "not_running".into()),
             active: live.as_ref().map(|s| s.active).unwrap_or(0),
             executing: live.as_ref().map(|s| s.executing).unwrap_or(0),
-            advertised_capacity: live.as_ref().and_then(|s| s.advertised_capacity), effective_capacity: live.as_ref().map_or(0, |s| s.effective_capacity) })
+            advertised_capacity: live.as_ref().and_then(|s| s.advertised_capacity), effective_capacity: live.as_ref().map_or(0, |s| s.effective_capacity),
+            last_heartbeat_at:live.as_ref().and_then(|s|s.last_heartbeat_at),active_artifact_transfers:live.as_ref().map_or(0,|s|s.active_artifact_transfers) })
+    }
+
+    pub(crate) fn pending_status(&self,alias:&str)->Result<Value> {
+        use crate::controller_probe::ProbeOutbox;
+        let binding=self.binding(alias)?;
+        let scope=crate::controller_jobs::ControllerScope::with_incarnation(alias,&binding.registration_id,binding.incarnation.as_deref())?;
+        let ledger=crate::controller_jobs::JobLedger::open(self.state.root())?;
+        let slots=ProbeOutbox::pending_slots(self.state.root(),alias,&binding.registration_id,binding.incarnation.as_deref())?;
+        let mut receipts=0usize;
+        let mut claims=0usize;
+        let mut artifact_claims=0usize;
+        for slot in slots {
+            let box_=ProbeOutbox::for_slot(self.state.root(),alias,&binding.registration_id,binding.incarnation.as_deref(),slot)?;
+            let Some(ticket)=box_.load(alias,&binding.registration_id)? else {continue;};
+            let key=ticket.offer["job_key"].as_str().context("missing pending job key")?;
+            if ledger.get(&scope,key)?.is_some_and(|r|r.receipt().is_some()||r.is_compacted()) {receipts+=1;}
+            else {
+                claims+=1;
+                let request=crate::controller_jobs::parse_unique(ticket.offer["request_json"].as_str().context("missing pending request")?)?;
+                if request.get("input_artifacts").is_some() || request["output"]["kind"]=="artifacts" {artifact_claims+=1;}
+            }
+        }
+        Ok(json!({"pending_receipts":receipts,"unsettled_claims":claims,"unresolved_artifact_attempts":artifact_claims}))
     }
 
     fn locked(&self, alias: &str) -> Result<(crate::state::StateLock, PathBuf)> {
@@ -666,6 +709,8 @@ impl Client {
         let cache = Arc::new(AliasSession::new(None));
         let active = Arc::new(AtomicUsize::new(0));
         let executing = Arc::new(AtomicUsize::new(0));
+        let transferring = Arc::new(AtomicUsize::new(0));
+        let mut last_heartbeat=None;
         let mut jobs: JoinSet<(usize, Result<bool>)> = JoinSet::new();
         let mut occupied = HashSet::new();
         let mut next_admit = std::time::Instant::now();
@@ -726,6 +771,7 @@ impl Client {
                 legacy = false;
                 scoped = false;
                 advertised = None;
+                last_heartbeat=None;
                 delay = 1;
                 status = "connecting";
                 next_heartbeat = std::time::Instant::now();
@@ -746,9 +792,9 @@ impl Client {
                 crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { config.capacity })
             } else { active.load(Ordering::Acquire) };
             if shutdown.load(Ordering::Acquire) {
-                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
+                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire))?;
                 if jobs.is_empty() {
-                    store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "stopped", 0, 0, None, 0)?;
+                    store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "stopped", 0, 0, None, 0,last_heartbeat,0)?;
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -758,7 +804,7 @@ impl Client {
             // registration. Do not initiate another heartbeat or claim.
             let admitted = store.state.lock_shared(&format!("controller-admit-{alias}"));
             if admitted.is_err() {
-                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
+                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire))?;
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -808,6 +854,7 @@ impl Client {
                             }.and_then(|ack| { ack.validate(&session.registration_id)?; Ok(ack) });
                             match result {
                                 Ok(ack) => {
+                                    last_heartbeat=Some(unix_now()?);
                                     advertised = (!legacy).then_some(capacity);
                                     status = if !ready { "resource_unavailable" } else if profiles.is_empty() { if store.resolved_profiles(&config).is_ok_and(|p| p.is_empty()) { "needs_configuration" } else { "provider_unavailable" } } else if legacy { "connected_legacy" } else { "connected" };
                                     // A previously legacy controller can opt in after
@@ -881,6 +928,7 @@ impl Client {
                     let cache = Arc::clone(&cache);
                     let active = Arc::clone(&active);
                     let executing = Arc::clone(&executing);
+                    let transferring = Arc::clone(&transferring);
                     let config = config.clone();
                     let profiles = profiles.clone();
                     let registration = binding.registration_id.clone();
@@ -898,7 +946,7 @@ impl Client {
                             let recovery = AtomicBool::new(true);
                             let drain = if recover_only { &recovery } else { shutdown.as_ref() };
                             client.run_slot(&store, &alias, slot, &policies, None, config.max_timeout_seconds,
-                                Some(drain), &cache, Some((&active, &executing)), Some((&registration, incarnation.as_deref(), &config)), scope_start).await
+                                Some(drain), &cache, Some((&active, &executing, &transferring)), Some((&registration, incarnation.as_deref(), &config)), scope_start).await
                         }.await;
                         (slot, result)
                     });
@@ -906,7 +954,7 @@ impl Client {
                 poll_round = poll_round.wrapping_add(1);
                 next_admit = std::time::Instant::now() + Duration::from_secs(config.interval_seconds);
             }
-            store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), status, active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity)?;
+            store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), status, active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire))?;
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
@@ -961,7 +1009,7 @@ impl Client {
 
     #[allow(clippy::too_many_arguments)]
     async fn run_slot(&self, store: &Store, alias: &str, slot: usize, policies: &[crate::controller_probe::ProbePolicy<'_>],
-        output: Option<bool>, max_seconds: u64, draining: Option<&AtomicBool>, cache: &AliasSession, counts: Option<(&AtomicUsize, &AtomicUsize)>, expected: Option<(&str, Option<&str>, &AliasConfig)>, scope_start: Option<usize>) -> Result<bool> {
+        output: Option<bool>, max_seconds: u64, draining: Option<&AtomicBool>, cache: &AliasSession, counts: Option<(&AtomicUsize, &AtomicUsize, &AtomicUsize)>, expected: Option<(&str, Option<&str>, &AliasConfig)>, scope_start: Option<usize>) -> Result<bool> {
         use crate::controller_guard::{GuardState, LeaseUpdate, attempt, supervise};
         use crate::controller_jobs::{ControllerScope, JobLedger};
         use crate::controller_probe::{
@@ -1058,6 +1106,7 @@ impl Client {
         let scope = ControllerScope::with_incarnation(alias, &session.registration_id, binding.incarnation.as_deref())?;
         let ledger = JobLedger::open(store.state.root())?;
         let record = ledger.accept_offer(&scope, &claim.offer)?;
+        crate::observability::job_log(alias,&session.registration_id,&claim.offer,"claim_recorded");
         // A duplicate concurrent controller claim may refer to an in-flight
         // job. Do not settle it unknown while the original worker is alive.
         // Wait asynchronously for the same immutable job to settle; otherwise
@@ -1073,7 +1122,7 @@ impl Client {
             eprintln!("[alias:{alias}] Stale claim for already acknowledged job; no execution.");
             return Ok(false);
         }
-        let _active = ActiveJob::new(counts.map(|(active, _)| active));
+        let _active = ActiveJob::new(counts.map(|(active, _, _)| active));
         let registration = session.registration_id.clone();
         let durable = if record.receipt().is_some() {
             record
@@ -1176,7 +1225,8 @@ impl Client {
                         ),
                         RestartState::New => {
                             let work = async {
-                                let _executing = ActiveJob::new(counts.map(|(_, executing)| executing));
+                                crate::observability::job_log(alias,&registration,&claim.offer,"execution_started");
+                                let _executing = ActiveJob::new(counts.map(|(_, executing, _)| executing));
                                 #[cfg(test)]
                                 if let Some(fixture) = &self.1 {
                                     return fixture.execute(&job).await;
@@ -1186,7 +1236,7 @@ impl Client {
                                     if request.get("input_artifacts").is_some() || request["output"]["kind"] == "artifacts"
                                         || request.get("tool_grant_refs").is_some() || request["output"]["kind"]=="text" {
                                         Box::pin(self.execute_artifact_workspace(store, alias, &base, cache, &registration,
-                                            &claim, &job, &policy, &request, reservation)).await
+                                            &claim, &job, &policy, &request, reservation,counts.map(|(_,_,transferring)|transferring))).await
                                     } else {
                                         crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"], reservation).await
                                     }
@@ -1284,6 +1334,7 @@ impl Client {
             ledger.commit_receipt(&scope, &receipt)?
         };
         drop(reservation);
+        crate::observability::job_log(alias,&registration,&claim.offer,"receipt_persisted");
         let receipt = durable
             .receipt()
             .context("missing durable probe receipt")?
@@ -1306,6 +1357,7 @@ impl Client {
             }
         };
         ReceiptAck::decode(&ack)?;
+        crate::observability::job_log(alias,&registration,&claim.offer,"receipt_acknowledged");
         ledger.acknowledge(&scope, claim.offer["job_key"].as_str().context("missing job key")?, &receipt_id, unix_now()?)?;
         outbox.clear(alias)?;
         Ok(true)
@@ -1419,7 +1471,7 @@ impl Client {
     async fn execute_artifact_workspace(&self, store:&Store, alias:&str, base:&Url,
         cache:&AliasSession, registration:&str, claim:&crate::controller_probe::PendingProbe,
         job:&crate::execution::Job, policy:&crate::controller_probe::ProbePolicy<'_>,
-        request:&serde_json::Value, reservation:&crate::cli_inference::SubscriptionGuard) -> Result<serde_json::Value> {
+        request:&serde_json::Value, reservation:&crate::cli_inference::SubscriptionGuard,transferring:Option<&AtomicUsize>) -> Result<serde_json::Value> {
         // Both transfers remain within the supervised attempt. The sandbox
         // receives only a fresh workspace, never controller credentials.
         let limits = crate::artifact_transfer::Limits::from_env()?;
@@ -1437,6 +1489,8 @@ impl Client {
         let inputs = request.get("input_artifacts").cloned().unwrap_or(json!([]));
         let manifests: Vec<crate::artifact_transfer::Manifest> = serde_json::from_value(inputs)?;
         for manifest in &manifests {
+            let _transfer=ActiveJob::new(transferring);
+            crate::observability::job_log(alias,registration,&claim.offer,"artifact_download");
             remaining = remaining.checked_sub(manifest.bytes).context("input artifacts exceed limit")?;
             if let Err(error)=transfer.download(&input, manifest).await {
                 let mut result=json!({"outcome":"failed","agent_error":"artifact_transfer_failed"});
@@ -1470,6 +1524,8 @@ impl Client {
         let transfer = crate::artifact_transfer::Transfer { access:&session.access_token, ..transfer };
         let mut delivered = Vec::new();
         for (manifest, file) in outputs {
+            let _transfer=ActiveJob::new(transferring);
+            crate::observability::job_log(alias,registration,&claim.offer,"artifact_upload");
             if let Err(error)=transfer.upload(&manifest, file).await {
                 let mut result=crate::controller_probe::agent_failure(response, "artifact_transfer_failed");
                 if let Some(status)=crate::artifact_transfer::rejected_status(&error) {result["error_http_status"]=json!(status);}

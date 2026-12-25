@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from native_update import DRAIN_LINE, NativeUnit, UpdateError, activate, fetch_release, parse_release
+from native_update import DRAIN_LINE, NativeUnit, UpdateError, activate, fetch_release, parse_release, validate_transition, state_contract
 
 
 class NativeUpdateTest(unittest.TestCase):
@@ -131,3 +131,32 @@ class NativeUpdateTest(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "rollback"):
             activate(self.current, self.new, self.unit, self.old.name, migrate_unit=True)
         self.unit.drain.assert_not_called()
+
+    def test_state_compatibility_is_bidirectional_for_automatic_rollback(self):
+        v1={"minimum_read":1,"maximum_read":1,"write":1}
+        v2={"minimum_read":1,"maximum_read":2,"write":2}
+        with patch("native_update.verify_installed_release"), patch("native_update.state_contract",side_effect=[v1,v2]):
+            validate_transition(self.old,self.new)
+        with patch("native_update.verify_installed_release"), patch("native_update.state_contract",side_effect=[v1,v2]):
+            with self.assertRaisesRegex(UpdateError,"automatic rollback forbidden"):
+                validate_transition(self.old,self.new,rollback=True)
+        with patch("native_update.verify_installed_release"), patch("native_update.state_contract",side_effect=[v2,v1]):
+            with self.assertRaisesRegex(UpdateError,"cannot read"):
+                validate_transition(self.old,self.new)
+
+    def test_legacy_unknown_requires_reviewed_one_way_upgrade(self):
+        v2={"minimum_read":1,"maximum_read":2,"write":2}
+        with patch("native_update.verify_installed_release"), patch("native_update.state_contract",side_effect=[None,v2]):
+            with self.assertRaisesRegex(UpdateError,"Legacy state compatibility"):
+                validate_transition(self.old,self.new)
+        with patch("native_update.verify_installed_release"), patch("native_update.state_contract",side_effect=[None,v2]):
+            validate_transition(self.old,self.new,legacy_approved=True)
+        with patch("native_update.verify_installed_release"), patch("native_update.state_contract",side_effect=[None,v2]):
+            with self.assertRaisesRegex(UpdateError,"automatic rollback"):
+                validate_transition(self.old,self.new,legacy_approved=True,rollback=True)
+
+    def test_state_contract_rejects_unknown_or_impossible_format(self):
+        with patch("native_update.run",return_value='{"minimum_read":1,"maximum_read":2,"write":3}'):
+            self.assertIsNone(state_contract(self.new/"ap-runner"))
+        with patch("native_update.run",return_value='{"minimum_read":1,"maximum_read":2,"write":2}'):
+            self.assertEqual(state_contract(self.new/"ap-runner")["write"],2)
