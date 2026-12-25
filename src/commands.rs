@@ -283,50 +283,109 @@ async fn stop() -> laravel::Result<()> { service_action("stop").await }
 #[command("restart")]
 async fn restart() -> laravel::Result<()> { service_action("restart").await }
 
+/// Machine-readable compatibility contract for the root-owned release updater.
+/// Format 2 adds optional acknowledged/compacted job records; it reads legacy
+/// format 1 but old binaries cannot be assumed to read new format-2 records.
+#[command("state-format")]
+async fn state_format(console:&mut Console)->laravel::Result<()> {
+    console.line(json!({"minimum_read":1,"maximum_read":2,"write":2}).to_string());
+    Ok(())
+}
+
 /// Display sanitized current daemon and per-controller capacity/status.
 #[command("status")]
-async fn status(#[arg(long)] state: Option<String>, console: &mut Console) -> laravel::Result<()> {
+async fn status(#[arg(long)] state: Option<String>, #[arg(long)] json: bool, console: &mut Console) -> laravel::Result<()> {
     let root = state_path(state);
     let local = State::open(&root).map_err(failure)?;
     let running = manager_running(&local).map_err(failure)?;
     let store = crate::controller::Store::open(&root).map_err(failure)?;
-    console.line(format!("Runner: {}", if running {"Running"} else {"Stopped"}));
-    console.line(format!("Version: {}", env!("CARGO_PKG_VERSION")));
-    console.line("Controllers:");
-    console.line("Alias  Status  Claimed  Executing  Configured  Effective  Advertised");
-    let mut total_active = 0usize;
-    let mut total_capacity = 0usize;
-    let mut incomplete = false;
+    let (pid,uptime)=crate::observability::daemon_uptime(&local,running);
+    let service=if root==PathBuf::from(DEFAULT_STATE) {crate::observability::service_status().await} else {Value::Null};
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_secs());
+    let resources=crate::resources::status_snapshot(&root).await;
+    let mut controllers=Vec::new();
+    let mut total_active=0usize;
+    let mut total_capacity=0usize;
+    let mut incomplete=false;
     for alias in store.aliases().map_err(failure)? {
-        let info = match store.alias_info(&alias) {
-            Ok(info) => info,
-            Err(_) => { console.line(format!("{alias}  Invalid local registration or configuration")); incomplete = true; continue; }
+        let info=match store.alias_info(&alias) {
+            Ok(info)=>info,
+            Err(_)=>{controllers.push(json!({"alias":alias,"registration":"invalid_local_state","connection":"unknown"}));incomplete=true;continue;}
         };
-        let active = if running { info.active } else { 0 };
-        let advertised = if running { info.advertised_capacity.map(|n| n.to_string()).unwrap_or_else(|| "unverified".to_owned()) } else { "n/a".to_owned() };
-        let state = if running { info.status.as_str() } else { "Daemon stopped" };
-        console.line(format!("{}  {}  {}  {}  {}  {}  {}", alias, state, active, if running {info.executing} else {0}, info.config.capacity, if running {info.effective_capacity} else {0}, advertised));
-        if running && matches!(state, "registration_revoked_or_invalid" | "credential_expired") {
-            console.line(format!("  Register {alias} again with a fresh token."));
-        } else if state == "provider_unavailable" {
-            console.line("  No approved profile has local runtime/network prerequisites; run doctor.");
-        } else if store.resolved_profiles(&info.config).map_err(failure)?.is_empty() {
-            console.line(format!("  Approve shared profiles or configure {alias}; registration-only."));
+        let observed=running && info.status!="not_running";
+        let active=observed.then_some(info.active);
+        let effective=observed.then_some(info.effective_capacity);
+        let advertised=if observed {info.advertised_capacity} else {None};
+        if running && !observed { incomplete=true; }
+        let state=if running {info.status.as_str()} else {"daemon_stopped"};
+        let limitation=match state {
+            "resource_unavailable"=>"host_resource_pressure",
+            "provider_unavailable"=>"local_provider_prerequisites",
+            "needs_configuration"=>"no_approved_profiles",
+            "connected_legacy"=>"legacy_controller_single_claim",
+            "registration_revoked_or_invalid"|"credential_expired"=>"registration_credentials",
+            "draining"|"daemon_stopped"=>"not_admitting",
+            "connecting"|"reconnecting"|"not_running"=>"connection_unverified",
+            _ if effective.is_some_and(|n|n<info.config.capacity)=>"provider_or_account_limit",
+            _ if advertised.zip(effective).is_some_and(|(a,e)|a<e)=>"temporary_profile_availability",
+            _=>"none_observed"
+        };
+        let policies=store.resolved_profiles(&info.config).ok();
+        let providers:Option<Vec<Value>>=policies.as_ref().map(|profiles|profiles.iter().map(|p|{
+            let prerequisites=crate::cli_inference::profile_configured(&local,&p.profile,&p.driver);
+            let network=crate::managed_network::policy_name(&p.profile).ok();
+            let verified=crate::cli_inference::verified_models(&local,&p.profile,&p.driver);
+            json!({"profile":p.profile,"driver":p.driver,"model_policy":p.model,
+                "authorized":true,"local_prerequisites":prerequisites,
+                "sandbox_policy_present":crate::managed_jail::configured(&p.profile),
+                "network_policy":network,"recorded_native_verified_models":verified,
+                "live_readiness":"not_inferred_from_configuration"})
+        }).collect());
+        let pending=store.pending_status(&alias).ok();
+        if pending.is_none() || policies.is_none(){incomplete=true;}
+        controllers.push(json!({"alias":alias,"registration":"enrolled","registration_id":info.registration_id,
+            "connection":state,"credential_state":if now==0{"unknown"}else if info.refresh_expires_at<=now{"expired"}else if state=="registration_revoked_or_invalid"{"rejected"}else{"refresh_not_expired"},
+            "credential_generation":info.credential_generation,"refresh_expires_at":info.refresh_expires_at,
+            "last_heartbeat_at":info.last_heartbeat_at,"configured_capacity":info.config.capacity,
+            "effective_capacity":effective,"advertised_capacity":advertised,"claimed":active,
+            "executing":observed.then_some(info.executing),"active_artifact_transfers":observed.then_some(info.active_artifact_transfers),
+            "capacity_limitation":limitation,"pending":pending,"providers":providers}));
+        total_active+=active.unwrap_or(0);
+        total_capacity+=info.config.capacity;
+    }
+    let shared=store.shared_profiles().map_err(failure)?;
+    let inventory:Vec<_>=crate::cli_inference::configured_inventory(&local).map_err(failure)?.into_iter().map(|(profile,driver)|{
+        let approved=shared.iter().any(|p|p.profile==profile && p.driver==driver);
+        let prerequisites=crate::cli_inference::profile_configured(&local,&profile,&driver);
+        json!({"profile":profile,"driver":driver,"shared_allowed":approved,"local_prerequisites":prerequisites,"live_readiness":"not_inferred"})
+    }).collect();
+    let observation=json!({"runner_version":env!("CARGO_PKG_VERSION"),"build_commit":option_env!("RUNNER_BUILD_COMMIT"),
+        "daemon_running":running,"daemon_pid":pid,"uptime_seconds":uptime,"service":service,
+        "controllers":controllers,"total_claimed":if running{Some(total_active)}else{None},
+        "total_configured_capacity":total_capacity,"partial":incomplete,"host_resources":resources,
+        "integrated_profiles":inventory});
+    if json {console.line(serde_json::to_string_pretty(&observation)?);}
+    else {
+        console.line(format!("Runner: {}  Version: {}  Uptime: {}",if running{"Running"}else{"Stopped"},env!("CARGO_PKG_VERSION"),
+            uptime.map(|v|format!("{v}s")).unwrap_or_else(||"unknown".into())));
+        console.line(format!("Service: {}",observation["service"]));
+        console.line("Controllers: Alias | State | Claimed / Executing | Config / Effective / Advertised");
+        for c in observation["controllers"].as_array().unwrap() {
+            let field=|key:&str|c[key].as_str().map(str::to_owned).unwrap_or_else(||if c[key].is_null(){"unknown".into()}else{c[key].to_string()});
+            console.line(format!("{}  {}  {}/{}  {}/{}/{}",field("alias"),field("connection"),field("claimed"),field("executing"),
+                field("configured_capacity"),field("effective_capacity"),field("advertised_capacity")));
+            console.line(format!("  Registration: {}  Credential: {}  Heartbeat epoch: {}  Limit: {}",
+                field("registration"),field("credential_state"),field("last_heartbeat_at"),field("capacity_limitation")));
+            console.line(format!("  Pending: {}  Active transfers: {}",field("pending"),field("active_artifact_transfers")));
+            console.line(format!("  Providers: {}",field("providers")));
         }
-        total_active += active;
-        total_capacity += info.config.capacity;
+        console.line(format!("Total active jobs: {total_active}"));
+        console.line(format!("Total configured capacity: {total_capacity}"));
+        console.line(format!("Host resources: {}",observation["host_resources"]));
+        console.line("Integrated provider profiles (discovery does not grant access):");
+        for profile in inventory {console.line(profile.to_string());}
+        if incomplete {console.line("Some local observations are incomplete; unknown values are not zero.");}
     }
-    console.line(format!("Total active jobs: {total_active}"));
-    console.line(format!("Total configured capacity: {total_capacity}"));
-    let shared = store.shared_profiles().map_err(failure)?;
-    console.line("Integrated provider profiles (discovery does not grant access):");
-    for (profile,driver) in crate::cli_inference::configured_inventory(&local).map_err(failure)? {
-        let approved = shared.iter().any(|p| p.profile == profile && p.driver == driver);
-        let prerequisites = crate::cli_inference::profile_configured(&local, &profile, &driver);
-        console.line(serde_json::to_string(&json!({"profile":profile,"driver":driver,
-            "shared_allowed":approved,"local_prerequisites":prerequisites,"live_readiness":"not_inferred"}))?);
-    }
-    if incomplete { console.line("Totals exclude invalid local registrations."); }
     Ok(())
 }
 
@@ -540,11 +599,24 @@ async fn doctor(
         "cli_agent" => Route::NativeCli,
         _ => return Err(laravel::Error::msg("Unknown managed execution mode.")),
     };
-    if (live_model.is_some() || driver.is_some()) && !matches!(route, Route::NativeCli) {
-        return Err(laravel::Error::msg("Use --mode cli_agent for --driver or --live-model."));
+    if live_model.is_some() && (mode.is_none() || !matches!(route, Route::NativeCli|Route::Api)) {
+        return Err(laravel::Error::msg("Use --mode cli_agent or api_inference for --live-model."));
+    }
+    if driver.is_some() && !matches!(route,Route::NativeCli|Route::Api) {
+        return Err(laravel::Error::msg("Use --mode cli_agent or api_inference for --driver."));
     }
     let profile = profile.as_deref().unwrap_or("default");
+    State::validate_id(profile).map_err(|_|laravel::Error::msg("Invalid managed profile identifier."))?;
+    if live_model.as_deref().is_some_and(|model|model.is_empty()||model=="*"||model.len()>256||model.chars().any(char::is_control)) {
+        return Err(laravel::Error::msg("Select one exact live model."));
+    }
     let root = PathBuf::from(state.as_deref().unwrap_or("/var/lib/ap-runner"));
+    let selected_driver=driver.clone().or_else(||match route {
+        Route::NativeCli=>Some("codex".into()),
+        Route::Api=>State::open(&root).ok().and_then(|s|s.path("providers",profile).ok())
+            .and_then(|p|State::read::<Provider>(&p).ok()).map(|p|p.driver),
+        _=>None,
+    });
     crate::managed_jail::doctor(profile, route, online).await
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
     console.line("Runtime / Sandbox: executable; NsJail workspace read/write and host marker checks passed.");
@@ -552,15 +624,21 @@ async fn doctor(
     if online {
         console.line("HTTPS probe passed for the configured network route.");
     }
-    if let Some(alias) = alias {
+    if let Some(alias) = alias.as_deref() {
         let store = crate::controller::Store::open(&root).map_err(failure)?;
+        let info=store.alias_info(alias).map_err(failure)?;
+        let allowed=store.resolved_profiles(&info.config).map_err(failure)?;
+        let selected=allowed.iter().any(|p|p.profile==profile && selected_driver.as_deref().is_some_and(|d|d==p.driver)
+            && live_model.as_deref().is_none_or(|model|p.model=="*"||p.model==model));
+        console.line(format!("Authorization: {}.",if selected{"profile/model allowed by alias policy"}else{"not authorized for this alias"}));
+        if live_model.is_some()&&!selected {return Err(laravel::Error::msg("Selected profile/model is not approved for this alias."));}
         if manager_running(&State::open(&root).map_err(failure)?).map_err(failure)? {
-            let info = store.alias_info(&alias).map_err(failure)?;
+            let info = store.alias_info(alias).map_err(failure)?;
             console.line(format!("Controller {}: {} (observed daemon state)", info.alias, info.status));
         } else {
             let _diagnostic = standalone_diagnostic(&root).map_err(|_| laravel::Error::msg("Daemon started; inspect its status instead."))?;
             let client = crate::controller::Client::new().map_err(failure)?;
-            client.registration_heartbeat(&store, &alias).await.map_err(failure)?;
+            client.registration_heartbeat(&store, alias).await.map_err(failure)?;
             console.line("Controller heartbeat acknowledged.");
         }
     }
@@ -576,9 +654,10 @@ async fn doctor(
             crate::cli_inference::doctor_native(&root, &job, driver)).await
             .map_err(|_| laravel::Error::msg("Unavailable: native check timed out."))?
             .map_err(|error| laravel::Error::msg(error.to_string()))?;
-        console.line("Installed / Compatible: in-jail CLI version verified.");
+        console.line("Installed / Discovered / Configured / Compatible: staged in-jail CLI version verified.");
+        console.line(format!("Verified CLI version: {}", preflight.version));
         if preflight.authenticated {
-            console.line("Authenticated locally; official account status verified.");
+            console.line("Authenticated locally; official account status verified (not proof of live execution).");
             if preflight.local_boundary { console.line("Native sandbox canary passed."); }
             else { console.line("Nested native boundary requires explicit live acceptance; no readiness claim."); }
         } else {
@@ -596,7 +675,42 @@ async fn doctor(
             }
             console.line("Live Verified / Ready for the tested model. Live workspace challenge passed.");
         } else {
-            console.line("Pending acceptance. Add --live-model MODEL to run a billable workspace verification.");
+            let verified=crate::cli_inference::verified_models(&State::open(&root).map_err(failure)?,profile,driver);
+            console.line(format!("Previously verified native models for unchanged runtime: {}",json!(verified)));
+            console.line("Model / Execution readiness: not live checked now. Add --live-model MODEL for explicit billable verification.");
+        }
+    } else if matches!(route,Route::Api) {
+        // API credentials may be lease-only. A configuration check is never
+        // authentication or model verification, and no paid call is made by default.
+        let state=State::open(&root).ok();
+        let provider=state.as_ref().and_then(|s|s.path("providers",profile).ok())
+            .and_then(|path|State::read::<Provider>(&path).ok());
+        let driver=driver.as_deref().or_else(||provider.as_ref().map(|p|p.driver.as_str()));
+        if let (Some(state),Some(driver))=(state.as_ref(),driver) {
+            let local=crate::controller_probe::config_for(state,profile,driver).is_ok();
+            let lease=crate::controller_probe::lease_profile(state,profile,driver).is_ok();
+            console.line(format!("Configured API profile: {}.",if local{"local provider configuration valid"}else if lease{"lease-scoped credential required"}else{"unavailable"}));
+            if let Some(model)=live_model.as_deref() {
+                if !local {return Err(laravel::Error::msg("Live API check needs a valid locally configured credential. Lease-only profiles require a live controller job."));}
+                let nonce=uuid::Uuid::new_v4().to_string();
+                let job:Job=serde_json::from_value(json!({"provider":profile,"model":model,
+                    "input":format!("Return exactly a JSON object with proof equal to {nonce}."),"instructions":"Return only JSON; no tools.",
+                    "timeout":60,"max_steps":1,"max_tokens":128}))?;
+                job.validate().map_err(failure)?;
+                let result=tokio::time::timeout(Duration::from_secs(60),
+                    crate::controller_probe::execute_api(&root,&job,driver,None,None)).await
+                    .map_err(|_|laravel::Error::msg("Live API inference timed out."))?.map_err(failure)?;
+                let proof=result["text"].as_str().and_then(|s|crate::controller_jobs::parse_unique(s).ok());
+                if result["outcome"]!="completed" || proof!=Some(json!({"proof":nonce})) {
+                    let receipt=crate::controller_probe::from_execution(&json!({"job_key":"doctor","attempt_id":"operator","request_sha256":"0".repeat(64)}),driver,model,&result);
+                    console.line(format!("Sanitized live result: {}",receipt["error"]));
+                    return Err(laravel::Error::msg("Live API verification did not complete the challenge."));
+                }
+                console.line("Live Verified / Ready for the tested API model. Authentication/connection and exact result verified.");
+            } else { console.line("Authenticated / Model verified / Execution ready: not live checked. Use --live-model MODEL explicitly."); }
+        } else {
+            if live_model.is_some(){return Err(laravel::Error::msg("Configure an API provider profile before live verification."));}
+            console.line("API provider configuration and model readiness: not verified; select a configured profile to check.");
         }
     }
     Ok(())
@@ -750,6 +864,7 @@ async fn run_daemon(root: PathBuf, local_capacity: Option<usize>) -> Result<()> 
     let state = State::open(&root)?;
     let _owner = state.lock("manager")?;
     let _daemon = state.lock("daemon")?;
+    crate::observability::record_daemon(&state)?;
     let legacy_queue = state.root().join("identity.json").is_file() || local_capacity.is_some();
     let capacity = local_capacity.unwrap_or(4);
     ensure!((1..=256).contains(&capacity), "invalid local queue capacity");

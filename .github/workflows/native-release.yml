@@ -16,6 +16,8 @@ jobs:
   package:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUNNER_BUILD_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -28,6 +30,11 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Reject release dependency vulnerabilities
+        if: github.ref_type == 'tag'
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file Cargo.lock
       - name: Build once and verify the shipped binary fails closed without a policy
         shell: bash
         run: |
@@ -36,12 +43,13 @@ jobs:
           python3 -m unittest discover -s deploy -p "test_*.py"
           cargo build --locked --release --bin ap-runner
           install -D -m 0755 target/release/ap-runner dist/ap-runner-linux-x86_64
-          install -m 0644 deploy/managed_setup.py deploy/managed_cli.py dist/
+          install -m 0644 deploy/managed_setup.py deploy/managed_cli.py deploy/native_update.py deploy/acceptance.py dist/
+          dist/ap-runner-linux-x86_64 state-format
           dist/ap-runner-linux-x86_64 doctor --help
           python3 deploy/check_native.py dist/ap-runner-linux-x86_64 --expect-no-policy
           (
             cd dist
-            sha256sum ap-runner-linux-x86_64 managed_setup.py managed_cli.py > SHA256SUMS
+            sha256sum ap-runner-linux-x86_64 managed_setup.py managed_cli.py native_update.py acceptance.py > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
       - name: Exercise the separate systemd drain fixture
@@ -75,10 +83,13 @@ jobs:
             dist/ap-runner-linux-x86_64
             dist/managed_setup.py
             dist/managed_cli.py
+            dist/native_update.py
+            dist/acceptance.py
+            dist/SHA256SUMS
       - name: Publish once without replacing release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes dist/ap-runner-linux-x86_64 dist/SHA256SUMS \
-            dist/managed_setup.py dist/managed_cli.py
+            dist/managed_setup.py dist/managed_cli.py dist/native_update.py dist/acceptance.py

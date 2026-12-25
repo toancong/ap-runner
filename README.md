@@ -49,7 +49,8 @@ See [native deployment](docs/deployment.md) for the full register, configure,
 re-register and upgrade flow, [managed setup](docs/managed-setup.md) for
 operator CLI authentication and sandbox readiness, and
 [verified native release updates](docs/native-release.md) for the drain-first
-binary updater.
+binary updater. See [production operations and acceptance](docs/production-operations.md)
+for JSON status, explicit provider checks, release compatibility and evidence collection.
 
 ## Library integration
 
