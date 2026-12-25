@@ -25,6 +25,7 @@ from urllib import request
 CONFIG = Path('/etc/ap-runner')
 RUNTIME = Path('/opt/ap-runner/managed-runtime')
 NSJAIL = Path('/usr/bin/nsjail')
+HOST_CA = Path('/etc/ssl/certs/ca-certificates.crt')
 # Native service template is embedded so the standalone binary can pipe
 # this reviewed script to isolated Python without a source checkout. The
 # packaged unit is checked against the default template in regression tests.
@@ -148,13 +149,80 @@ def package_name(value):
     return value
 
 
-def bootstrap_command(distribution, target, packages=()):
+def bootstrap_command(distribution, target):
     return ('/usr/bin/unshare', '--mount', '--propagation', 'private', '--',
             '/usr/sbin/debootstrap', '--variant=minbase', '--force-check-gpg',
             f'--keyring=/usr/share/keyrings/{distribution.keyring}.gpg',
             '--components=' + ('main,universe' if distribution.keyring.startswith('ubuntu-') else 'main'),
-            '--include=' + ','.join(dict.fromkeys((*RUNTIME_PACKAGES, *packages))),
             distribution.codename, str(target), distribution.mirror)
+
+
+# Run APT in a separate private mount and PID namespace. No host device
+# directory, keyring sockets or host proc is exposed to maintainer scripts.
+# The namespace also disappears on abrupt exit; the trap handles normal
+# success/failure so the staged root can be safely removed or published.
+APT_BOOTSTRAP = r'''
+root=$1; shift
+proc_mounted=0
+dev_mounted=0
+cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    if [ "$dev_mounted" = 1 ]; then umount -R "$root/dev" || result=1; fi
+    if [ "$proc_mounted" = 1 ]; then umount "$root/proc" || result=1; fi
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+mount -t proc -o nosuid,nodev,noexec proc "$root/proc"
+proc_mounted=1
+mount -t tmpfs -o nosuid,noexec,mode=0755,size=16M tmpfs "$root/dev"
+dev_mounted=1
+for device in null zero full random urandom tty; do
+    : > "$root/dev/$device"
+    mount --bind "/dev/$device" "$root/dev/$device"
+done
+mkdir "$root/dev/pts"
+mkdir -m 1777 "$root/dev/shm"
+mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,nosuid,noexec devpts "$root/dev/pts"
+ln -s pts/ptmx "$root/dev/ptmx"
+ln -s /proc/self/fd "$root/dev/fd"
+ln -s /proc/self/fd/0 "$root/dev/stdin"
+ln -s /proc/self/fd/1 "$root/dev/stdout"
+ln -s /proc/self/fd/2 "$root/dev/stderr"
+# minbase may be missing distro CA certificates on an HTTPS mirror. The
+# temporary trusted CA bundle is removed before publishing the rootfs.
+apt() {
+    if [ -f "$root/runner-bootstrap-ca.crt" ]; then
+        chroot "$root" /usr/bin/apt-get -o Acquire::https::CaInfo=/runner-bootstrap-ca.crt "$@"
+    else
+        chroot "$root" /usr/bin/apt-get "$@"
+    fi
+}
+export DEBIAN_FRONTEND=noninteractive
+apt -o APT::Update::Error-Mode=any update
+apt -o Dpkg::Use-Pty=0 install -y --no-install-recommends -- "$@"
+# dpkg --audit can exit zero even when it lists inconsistent packages.
+if ! audit=$(chroot "$root" /usr/bin/dpkg --audit); then
+    printf '%s\n' "$audit" >&2
+    exit 1
+fi
+if [ -n "$audit" ]; then
+    printf 'dpkg --audit: %s\n' "$audit" >&2
+    exit 1
+fi
+apt check
+'''.strip()
+
+
+def apt_bootstrap_command(target, packages=()):
+    selected = tuple(dict.fromkeys((*RUNTIME_PACKAGES, *packages)))
+    for name in selected:
+        package_name(name)
+    return ('/usr/bin/unshare', '--mount', '--pid', '--fork', '--kill-child',
+            '--propagation', 'private', '--', '/bin/sh', '-eu', '-c',
+            APT_BOOTSTRAP, 'runner-bootstrap', str(target), *selected)
 
 
 def env():
@@ -164,6 +232,27 @@ def env():
 
 def run(argv):
     return subprocess.run(argv, env=env(), check=True, stdin=subprocess.DEVNULL)
+
+
+def run_logged(argv, path):
+    with path.open('wb') as log:
+        os.fchmod(log.fileno(), 0o600)
+        subprocess.run(argv, env=env(), check=True, stdin=subprocess.DEVNULL,
+                       stdout=log, stderr=subprocess.STDOUT)
+
+
+def preserve_debootstrap_log(staged, logs):
+    # debootstrap retains its detailed log at the first path after failure,
+    # and normally moves it to /var/log/bootstrap.log on success.
+    for source in (staged / 'debootstrap/debootstrap.log', staged / 'var/log/bootstrap.log',
+                   logs / 'debootstrap-console.log'):
+        if source.is_file() and not source.is_symlink():
+            with source.open('rb') as src, (logs / 'debootstrap.log').open('wb') as dst:
+                os.fchmod(dst.fileno(), 0o600)
+                shutil.copyfileobj(src, dst)
+            return
+    install_new(logs / 'debootstrap.log', b'debootstrap did not produce a log.\n', 0o600)
+
 
 
 def installed(package):
@@ -403,22 +492,63 @@ mount {{ src: "/dev/urandom" dst: "/dev/urandom" is_bind: true rw: false nosuid:
 def rootfs(distribution, create=False, packages=()):
     root = RUNTIME / 'rootfs'
     # Stage under the trusted parent, never mount or copy the real host root.
+    # Log outside the disposable stage so a failed setup leaves diagnostics
+    # without retaining a partial rootfs or marking it valid.
     if create and not os.path.lexists(root):
-        with tempfile.TemporaryDirectory(prefix='bootstrap-', dir=RUNTIME) as work:
-            staged = Path(work) / 'rootfs'
-            run(bootstrap_command(distribution, staged, packages))
-            for entry in ('workspace', 'runner-home', 'runner-input', 'runner-output', 'runner-bridge'):
-                (staged / entry).mkdir(mode=0o755)
-            # The Runner mounts its executable as a file, not a directory.
-            install_new(staged / 'runner-bin', b'', 0o644)
-            # Bootstrap tools can copy these from the host; never expose host names or DNS settings.
-            for entry, data in (('hostname', b'runner-jail\n'), ('hosts', b'127.0.0.1 localhost\n'),
-                                ('resolv.conf', b'# No direct DNS in managed mode.\n')):
-                target = staged / 'etc' / entry
-                target.unlink(missing_ok=True)
-                install_new(target, data, 0o644)
-            install_new(staged / '.runner-managed-image', (distribution.codename + '\n').encode(), 0o644)
-            staged.rename(root)
+        log_parent = RUNTIME / 'bootstrap-logs'
+        trusted_dir(log_parent, create=True)
+        logs = Path(tempfile.mkdtemp(prefix='attempt-', dir=log_parent))
+        install_new(logs / 'apt-install.log', b'APT phase not started.\n', 0o600)
+        print(f'Provisioning managed runtime; bootstrap logs: {logs}', flush=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix='bootstrap-', dir=RUNTIME) as work:
+                staged = Path(work) / 'rootfs'
+                try:
+                    run_logged(bootstrap_command(distribution, staged), logs / 'debootstrap-console.log')
+                finally:
+                    preserve_debootstrap_log(staged, logs)
+                # Prevent service starts during package installation. Fresh
+                # base images may already have the same policy; never execute
+                # an unknown existing policy under root.
+                policy = staged / 'usr/sbin/policy-rc.d'
+                deny = b'#!/bin/sh\nexit 101\n'
+                install_new(policy, deny, 0o755)
+                if policy.read_bytes() != deny:
+                    raise ValueError('unexpected service-start policy in fresh runtime')
+                temporary_ca = staged / 'runner-bootstrap-ca.crt'
+                if (distribution.mirror.startswith('https://')
+                        and not (staged / 'etc/ssl/certs/ca-certificates.crt').is_file()):
+                    trusted_file(HOST_CA)
+                    install_new(temporary_ca, HOST_CA.read_bytes(), 0o644)
+                print('Installing managed runtime packages with APT.', flush=True)
+                run_logged(apt_bootstrap_command(staged, packages), logs / 'apt-install.log')
+                temporary_ca.unlink(missing_ok=True)
+                for entry in ('workspace', 'runner-home', 'runner-input', 'runner-output', 'runner-bridge'):
+                    (staged / entry).mkdir(mode=0o755)
+                # The Runner mounts its executable as a file, not a directory.
+                install_new(staged / 'runner-bin', b'', 0o644)
+                # Bootstrap tools can copy these from the host; never expose host names or DNS settings.
+                for entry, data in (('hostname', b'runner-jail\n'), ('hosts', b'127.0.0.1 localhost\n'),
+                                    ('resolv.conf', b'# No direct DNS in managed mode.\n')):
+                    target = staged / 'etc' / entry
+                    target.unlink(missing_ok=True)
+                    install_new(target, data, 0o644)
+                install_new(staged / '.runner-managed-image', (distribution.codename + '\n').encode(), 0o644)
+                # Validate package state and required files before publishing.
+                validate_rootfs(staged, distribution, packages=(*RUNTIME_PACKAGES, *packages))
+                staged.rename(root)
+        except BaseException:
+            print(f'Managed runtime bootstrap failed. Logs: {logs / "debootstrap.log"}; '
+                  f'{logs / "apt-install.log"} (console: {logs / "debootstrap-console.log"}). '
+                  'No partial rootfs was published. Retry setup after resolving the logged error.',
+                  file=sys.stderr, flush=True)
+            raise
+        else:
+            shutil.rmtree(logs)
+    validate_rootfs(root, distribution, create=create, packages=packages)
+
+
+def validate_rootfs(root, distribution, create=False, packages=()):
     trusted_dir(root)
     marker = root / '.runner-managed-image'
     trusted_file(marker)

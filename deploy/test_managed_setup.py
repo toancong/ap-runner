@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline host-setup policy and command tests. Never mutate the real host."""
+import os
 import pathlib
 import subprocess
 import sys
@@ -23,6 +24,7 @@ class ManagedSetupTest(unittest.TestCase):
         self.assertIn('--force-check-gpg', args)
         self.assertIn('--keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg', args)
         self.assertIn('--variant=minbase', args)
+        self.assertFalse(any(arg.startswith('--include') for arg in args))
         self.assertEqual(args[-3:], ('noble', '/opt/ap-runner/tmp/rootfs', 'https://archive.ubuntu.com/ubuntu'))
         with self.assertRaises(ValueError):
             setup.distro('ID=unknown\nVERSION_CODENAME=stable\n', 'x86_64')
@@ -182,13 +184,155 @@ class ManagedSetupTest(unittest.TestCase):
 
     def test_runtime_package_arguments_are_data_and_deduplicated(self):
         distro = setup.distro('ID=debian\nVERSION_CODENAME=trixie\n', 'x86_64')
-        args = setup.bootstrap_command(distro, pathlib.Path('/tmp/rootfs'), ['ffmpeg', 'python3'])
-        included = next(arg for arg in args if arg.startswith('--include='))
-        self.assertIn('ffmpeg', included.removeprefix('--include=').split(','))
-        self.assertEqual(included.removeprefix('--include=').split(',').count('python3'), 1)
+        args = setup.apt_bootstrap_command(pathlib.Path('/tmp/rootfs'), ['ffmpeg', 'python3'])
+        self.assertIn('ffmpeg', args)
+        self.assertEqual(args.count('python3'), 1)
+        self.assertEqual(set(args[args.index('/tmp/rootfs')+1:]), {*setup.RUNTIME_PACKAGES, 'ffmpeg'})
         for invalid in ('-y', 'ffmpeg,remote', 'file:/tmp/example'):
             with self.assertRaises(setup.argparse.ArgumentTypeError):
                 setup.package_name(invalid)
+
+    def test_apt_mount_cleanup_and_audit_are_executed_by_shell(self):
+        # Execute the production shell with fake OS commands, not real mounts
+        # or package installation on the unit-test host.
+        command = setup.apt_bootstrap_command(pathlib.Path('/unused'), ['ffmpeg'])
+        self.assertEqual(command[:8], ('/usr/bin/unshare', '--mount', '--pid', '--fork', '--kill-child',
+                                       '--propagation', 'private', '--'))
+        for failure in ('', 'install', 'audit', 'mount'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory)
+                root = base / 'rootfs'
+                root.mkdir()
+                for name in ('dev', 'proc'):
+                    (root / name).mkdir()
+                (root / 'runner-bootstrap-ca.crt').touch()
+                fake = base / 'bin'
+                fake.mkdir()
+                trace = base / 'trace'
+                scripts = {
+                    'mount': 'printf "mount %s\\n" "$*" >> "$TRACE"\n'
+                             'if [ "$FAIL" = mount ] && [ "$2" = tmpfs ]; then exit 19; fi\n',
+                    'umount': 'printf "umount %s\\n" "$*" >> "$TRACE"\n',
+                    'chroot': 'printf "chroot %s\\n" "$*" >> "$TRACE"\n'
+                              'case "$*" in *" install "*) [ "$FAIL" != install ] || exit 17;;\n'
+                              '*"dpkg --audit"*) if [ "$FAIL" = audit ]; then echo "half configured package"; fi;; esac\n',
+                }
+                for name, body in scripts.items():
+                    script = fake / name
+                    script.write_text('#!/bin/sh\n' + body + 'exit 0\n')
+                    script.chmod(0o755)
+                environment = {**setup.env(), 'PATH': f'{fake}:/usr/bin:/bin', 'TRACE': str(trace), 'FAIL': failure}
+                result = subprocess.run(('/bin/sh', '-eu', '-c', setup.APT_BOOTSTRAP,
+                                         'runner-bootstrap', str(root), *setup.RUNTIME_PACKAGES, 'ffmpeg'),
+                                        env=environment, capture_output=True, text=True)
+                output = trace.read_text()
+                if failure:
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertNotIn('/usr/bin/apt-get -o Acquire::https::CaInfo=/runner-bootstrap-ca.crt check', output)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('/usr/bin/apt-get -o Acquire::https::CaInfo=/runner-bootstrap-ca.crt check', output)
+                self.assertIn(f'umount {root / "proc"}', output)
+                if failure != 'mount':
+                    self.assertIn(f'umount -R {root / "dev"}', output)
+                    self.assertNotIn(f'mount --rbind /dev {root / "dev"}', output)
+                    self.assertIn('install -y --no-install-recommends -- ca-certificates', output)
+                else:
+                    self.assertNotIn('chroot ', output)
+                if failure == 'audit':
+                    self.assertIn('dpkg --audit: half configured package', result.stderr)
+
+    def test_bootstrap_two_phases_publish_only_after_validation_and_reuse(self):
+        self._exercise_bootstrap()
+
+    def test_bootstrap_failure_logs_and_retry(self):
+        for failure in ('base', 'apt', 'validation'):
+            with self.subTest(failure=failure):
+                self._exercise_bootstrap(failure)
+
+    def _exercise_bootstrap(self, failure=None):
+        # Simulate only external distro commands; exercise real filesystem
+        # publication, log retention and recovery logic in a disposable root.
+        distro = setup.distro('ID=ubuntu\nVERSION_CODENAME=noble\n', 'x86_64')
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = pathlib.Path(directory)
+            published = runtime / 'rootfs'
+            calls = []
+            failures = [failure]
+            target = None
+            ca = runtime / 'host-ca.crt'
+            ca.write_text('test trust bundle')
+
+            def check_dir(path, create=False):
+                if create:
+                    path.mkdir(parents=True, exist_ok=True)
+                self.assertTrue(path.is_dir(), path)
+
+            def check_file(path, executable=False):
+                self.assertTrue(path.is_file(), path)
+
+            def execute(argv, **options):
+                nonlocal target
+                self.assertNotIn(str(published), argv)
+                self.assertFalse(published.exists())
+                self.assertEqual(options['env'], setup.env())
+                calls.append(argv)
+                if '/usr/sbin/debootstrap' in argv:
+                    target = pathlib.Path(argv[-2])
+                    for subdir in ('debootstrap', 'etc', 'usr/bin', 'usr/sbin', 'var/lib/dpkg'):
+                        (target / subdir).mkdir(parents=True, exist_ok=True)
+                    (target / 'debootstrap/debootstrap.log').write_text('base detail')
+                    (target / 'usr/bin/true').touch()
+                    if failures[0] == 'base':
+                        raise subprocess.CalledProcessError(13, argv)
+                else:
+                    self.assertIn(str(target), argv)
+                    self.assertEqual((target / 'usr/sbin/policy-rc.d').read_text(), '#!/bin/sh\nexit 101\n')
+                    self.assertTrue((target / 'runner-bootstrap-ca.crt').is_file())
+                    options['stdout'].write(b'apt detail\n')
+                    if failures[0] == 'apt':
+                        raise subprocess.CalledProcessError(17, argv)
+                    (target / 'etc/ssl/certs').mkdir(parents=True)
+                    (target / 'etc/ssl/certs/ca-certificates.crt').write_text('distro CA')
+                    installed = set(setup.RUNTIME_PACKAGES) | {'ffmpeg'}
+                    if failures[0] == 'validation':
+                        installed.remove('npm')
+                    (target / 'var/lib/dpkg/status').write_text('\n\n'.join(
+                        f'Package: {name}\nStatus: install ok installed' for name in sorted(installed)))
+                return subprocess.CompletedProcess(argv, 0)
+
+            with patch.object(setup, 'RUNTIME', runtime), patch.object(setup, 'HOST_CA', ca, create=True), \
+                 patch.object(setup, 'trusted_file', side_effect=check_file), \
+                 patch.object(setup, 'trusted_dir', side_effect=check_dir), \
+                 patch.object(setup.subprocess, 'run', side_effect=execute), \
+                 patch('sys.stderr') as err:
+                if failure:
+                    with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+                        setup.rootfs(distro, create=True, packages=['ffmpeg'])
+                    self.assertFalse(published.exists())
+                    self.assertFalse(list(runtime.glob('bootstrap-*')) and
+                                     any(p.name != 'bootstrap-logs' for p in runtime.glob('bootstrap-*')))
+                    logs = list((runtime / 'bootstrap-logs').iterdir())
+                    self.assertEqual(len(logs), 1)
+                    self.assertEqual((logs[0] / 'debootstrap.log').read_text(), 'base detail')
+                    self.assertTrue((logs[0] / 'apt-install.log').is_file())
+                    if failure != 'base':
+                        self.assertIn('apt detail', (logs[0] / 'apt-install.log').read_text())
+                    self.assertIn(str(logs[0]), str(err.write.call_args_list))
+                    failures[0] = None
+                    calls.clear()
+                setup.rootfs(distro, create=True, packages=['ffmpeg'])
+                self.assertEqual(len(calls), 2)
+                self.assertNotIn('--include=', ' '.join(calls[0]))
+                self.assertTrue(published.is_dir())
+                self.assertFalse((published / 'runner-bootstrap-ca.crt').exists())
+                self.assertEqual((published / 'etc/resolv.conf').read_text(), '# No direct DNS in managed mode.\n')
+                marker = (published / '.runner-managed-image').stat().st_ino
+                setup.rootfs(distro, create=True, packages=['ffmpeg'])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual((published / '.runner-managed-image').stat().st_ino, marker)
+                logs = list((runtime / 'bootstrap-logs').iterdir())
+                self.assertEqual(len(logs), 1 if failure else 0)
 
     def test_nonroot_application_is_rejected_before_any_changes(self):
         with patch.object(setup.os, 'geteuid', return_value=1000), patch.object(setup, 'trusted_dir') as path:
