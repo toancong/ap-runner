@@ -512,3 +512,44 @@ async fn prestart_authoritative_cancellation_survives_duplicate_offer_and_restar
     assert_eq!(*fake.receipt_ids.lock().unwrap(),vec![id]);
     server.abort();
 }
+
+#[test]
+fn resource_pressure_regression_runs_in_isolated_process() {
+    let status=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored","--exact","controller::daemon_tests::resource_pressure_helper","--nocapture"])
+        .env("RUNNER_MIN_FREE_DISK_BYTES",u64::MAX.to_string()).status().unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="executed by resource_pressure_regression_runs_in_isolated_process with private environment"]
+async fn resource_pressure_helper() {
+    let (url,fake,server)=server("pressure").await;
+    fake.release.store(true,Ordering::Release);
+    let tmp=tempfile::tempdir().unwrap();
+    let path=tmp.path().join("state");
+    let store=Store::open(&path).unwrap();
+    store.enroll("pressure",&url,&seed("pressure")).unwrap();
+    store.configure_alias("pressure",config(2)).unwrap();
+    // Prepare an already settled job with an unacknowledged ticket. Resource
+    // pressure must not block transmission of its durable receipt.
+    let binding=store.binding("pressure").unwrap();
+    let mut offer:Value=serde_json::from_str::<Value>(include_str!("../../tests/fixtures/controller_job_offers.json")).unwrap()[0].clone();
+    offer["job_key"]=json!("pressure-settled");
+    let scope=store.job_scope("pressure").unwrap();
+    let ledger=crate::controller_jobs::JobLedger::open(&path).unwrap();
+    ledger.accept_offer(&scope,&offer).unwrap();
+    let receipt=crate::controller_probe::error_receipt(&offer,"failed","probe_policy_denied","validation","operator_action");
+    ledger.commit_receipt(&scope,&receipt).unwrap();
+    let outbox=crate::controller_probe::ProbeOutbox::for_slot(&path,"pressure",&binding.registration_id,binding.incarnation.as_deref(),0).unwrap();
+    outbox.save("pressure",&binding.registration_id,&offer,"proof-pressure-0",now()+120).unwrap();
+    let stop=Arc::new(AtomicBool::new(false));
+    let service=daemon(path.clone(),"pressure",stop.clone());
+    wait(||store.alias_info("pressure").is_ok_and(|info|info.status=="resource_unavailable")).await;
+    wait(||fake.receipts.load(Ordering::Acquire)==1).await;
+    assert_eq!(fake.latest_capacity.load(Ordering::Acquire),0);
+    assert_eq!(fake.polls.load(Ordering::Acquire),0);
+    stop.store(true,Ordering::Release);
+    service.await.unwrap().unwrap();
+    server.abort();
+}

@@ -215,3 +215,52 @@ async fn real_managed_runner_crash_recovery() {
     assert!(status.success());
     assert_eq!(fs::read(new.path().join("result")).unwrap(), b"fresh");
 }
+
+#[tokio::test]
+#[ignore = "requires provisioned default offline policy, service identity, NsJail and user namespaces"]
+async fn real_managed_workspace_quota_stops_descendants() {
+    let scratch=private_scratch("runner-quota-test-").unwrap();
+    let path=scratch.path().join("heartbeat");
+    let jail=offline_jail(scratch.path(),12).await;
+    let mut process=Process::start(&mut heartbeat_command(&jail)).unwrap();
+    wait_for_heartbeat(&path).await;
+    let result=tokio::time::timeout(START_LIMIT,crate::resources::guard_workspace_limit(scratch.path(),16,async move {
+        process.require_success().await
+    })).await.expect("workspace limit must interrupt the attempt");
+    assert!(result.is_err());
+    drop(jail);
+    assert_heartbeat_stopped(&path).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly delegated cgroup v2 subtree and dedicated offline resource test profile"]
+async fn real_managed_aggregate_cgroup_limits_are_applied() {
+    let parent=PathBuf::from(std::env::var("RUNNER_TEST_CGROUP_PARENT").expect("operator delegated cgroup required")).canonicalize().unwrap();
+    assert!(parent.starts_with("/sys/fs/cgroup") && parent!=Path::new("/sys/fs/cgroup"));
+    let profile="resource-cgroup";
+    let policy=Path::new("/etc/ap-runner/network-profiles/resource-cgroup.json");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(operator_file(policy).unwrap()).unwrap()).unwrap(),serde_json::json!({"mode":"offline"}));
+    let scratch=private_scratch("runner-cgroup-test-").unwrap();
+    let mut jail=build_jail(profile,10,"/workspace",Route::Api).await.expect("configure delegated profile");
+    jail.bind_rw(scratch.path(),"/workspace").unwrap();
+    let mut command=jail.command(Path::new("/bin/sh"));
+    command.args(["-ec","printf xx > /workspace/heartbeat; sleep 3"]);
+    let mut process=Process::start(&mut command).unwrap();
+    wait_for_heartbeat(&scratch.path().join("heartbeat")).await;
+    let launcher=process.child.id().expect("launcher still running");
+    let group=managed_children(launcher).into_iter().filter_map(|(pid,_)| {
+        let cgroup=fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let member=cgroup.lines().find_map(|line|line.strip_prefix("0::/"))?;
+        let group=Path::new("/sys/fs/cgroup").join(member).canonicalize().ok()?;
+        (group.starts_with(&parent) && group!=parent && group.file_name().is_some_and(|n| n.to_string_lossy().starts_with("NSJAIL."))).then_some(group)
+    }).next().expect("actual jail process must be in its own delegated child cgroup");
+    assert_eq!(fs::read_to_string(group.join("pids.max")).unwrap().trim(),"16");
+    assert_eq!(fs::read_to_string(group.join("memory.max")).unwrap().trim(),"268435456");
+    let quota=fs::read_to_string(group.join("cpu.max")).unwrap();
+    let fields:Vec<u64>=quota.split_whitespace().map(|value|value.parse().unwrap()).collect();
+    assert_eq!(fields.len(),2);
+    assert_eq!(fields[0]*1000,fields[1]*500);
+    let status=tokio::time::timeout(START_LIMIT,process.wait()).await.unwrap().unwrap();
+    assert!(status.success());
+    assert!(!group.exists(),"normal NsJail exit should remove its child cgroup");
+}

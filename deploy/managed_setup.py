@@ -344,7 +344,35 @@ def account(name, create=False):
     return user
 
 
-def jail_policy(uid, gid):
+def jail_policy(uid, gid, *, limits=None):
+    # Operator-only numeric limits. Preserve default policy bytes for existing
+    # installations; existing customized profiles are never overwritten.
+    limits = limits or {}
+    allowed = {'cpu_seconds': (1, 21600, 120), 'address_space_mib': (64, 1048576, 8192),
+               'file_mib': (1, 16384, 128), 'max_cpus': (0, 256, 0),
+               'cgroup_pids': (0, 65536, 0), 'cgroup_memory_mib': (0, 1048576, 0),
+               'cgroup_cpu_ms': (0, 256000, 0)}
+    if set(limits) - (set(allowed) | {'cgroup_parent'}):
+        raise ValueError('unknown jail resource limit')
+    selected = {}
+    for key, (minimum, maximum, default) in allowed.items():
+        value = limits.get(key, default)
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError(f'invalid jail resource limit: {key}')
+        selected[key] = value
+    cpu_count = f"max_cpus: {selected['max_cpus']}\n" if selected['max_cpus'] else ''
+    cgroup = ''
+    parent = limits.get('cgroup_parent')
+    hard_limits = any(selected[key] for key in ('cgroup_pids','cgroup_memory_mib','cgroup_cpu_ms'))
+    if parent or hard_limits:
+        if not hard_limits or not isinstance(parent, str) or not re.fullmatch(r'/sys/fs/cgroup/(?:[A-Za-z0-9_@.-]+/)*[A-Za-z0-9_@.-]+', parent) or any(part in ('.','..') for part in parent.split('/')):
+            raise ValueError('per-attempt cgroup limits require an explicit delegated child under /sys/fs/cgroup')
+        # Never mount the hierarchy into the jail or change host delegation.
+        # NsJail creates the job cgroup; if delegation is missing, launch fails.
+        cgroup = f'use_cgroupv2: true\ncgroupv2_mount: "{parent}"\n'
+        for key, field, unit in [('cgroup_pids','cgroup_pids_max',1),('cgroup_memory_mib','cgroup_mem_max',1048576),('cgroup_cpu_ms','cgroup_cpu_ms_per_sec',1)]:
+            if selected[key]:
+                cgroup += f'{field}: {selected[key]*unit}\n'
     return f'''name: "runner-managed"
 mode: ONCE
 time_limit: 120
@@ -357,10 +385,10 @@ clone_newuts: true
 keep_caps: false
 keep_env: false
 mount_proc: true
-rlimit_as: 8192
-rlimit_cpu: 120
+{cgroup}{cpu_count}rlimit_as: {selected['address_space_mib']}
+rlimit_cpu: {selected['cpu_seconds']}
 rlimit_core: 0
-rlimit_fsize: 128
+rlimit_fsize: {selected['file_mib']}
 rlimit_nofile: 256
 uidmap {{ inside_id: "{uid}" outside_id: "{uid}" count: 1 }}
 gidmap {{ inside_id: "{gid}" outside_id: "{gid}" count: 1 }}
@@ -639,7 +667,7 @@ def tool_domain(value):
     return value.lower()
 
 
-def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False, revalidate=False, tool_domains=()):
+def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False, revalidate=False, tool_domains=(), jail_limits=None):
     """Stage only an operator-installed executable; preserve account and policies."""
     if driver not in ('codex', 'agy', 'claude') or not version or not re.fullmatch(
             r'[A-Za-z0-9. ()_+-]{1,128}', version):
@@ -731,7 +759,7 @@ def integrate_cli(profile, driver, binary, version, user, *, allow_internet=Fals
         mounts += f'mount {{ src: "{account_dir}" dst: "{destination}" is_bind: true rw: true nosuid: true nodev: true }}\n'
     # Bubblewrap must write the UID map of its own child. Mount a fresh
     # procfs after the image, scoped to the jail PID namespace.
-    policy = jail_policy(user.pw_uid, user.pw_gid).replace(b'mount_proc: true', b'mount_proc: false')
+    policy = jail_policy(user.pw_uid, user.pw_gid, limits=jail_limits).replace(b'mount_proc: true', b'mount_proc: false')
     policy += b'mount { dst: "/proc" fstype: "proc" rw: true nosuid: true nodev: true }\n'
     policy += mounts.encode()
     jail, network = paths(profile)
@@ -757,7 +785,7 @@ def integrate_cli(profile, driver, binary, version, user, *, allow_internet=Fals
         print(f'CLI profile {profile} revalidated locally; run Doctor before accepting jobs.')
 
 
-def apply(profile, source, digest, build=True, packages=(), cli=None, allow_internet=False, revalidate=False, tool_domains=()):
+def apply(profile, source, digest, build=True, packages=(), cli=None, allow_internet=False, revalidate=False, tool_domains=(), jail_limits=None):
     if os.geteuid() != 0:
         raise ValueError('apply must run as root; use plan or check without root')
     distribution = distro(Path('/etc/os-release').read_text(), platform.machine())
@@ -782,11 +810,11 @@ def apply(profile, source, digest, build=True, packages=(), cli=None, allow_inte
         if cli:
             if revalidate:
                 with idle_subscription(user):
-                    integrate_cli(profile, *cli, user, allow_internet=allow_internet, revalidate=True, tool_domains=tool_domains)
+                    integrate_cli(profile, *cli, user, allow_internet=allow_internet, revalidate=True, tool_domains=tool_domains, **({"jail_limits": jail_limits} if jail_limits else {}))
             else:
-                integrate_cli(profile, *cli, user, allow_internet=allow_internet, tool_domains=tool_domains)
+                integrate_cli(profile, *cli, user, allow_internet=allow_internet, tool_domains=tool_domains, **({"jail_limits": jail_limits} if jail_limits else {}))
         else:
-            policy = jail_policy(user.pw_uid, user.pw_gid)
+            policy = jail_policy(user.pw_uid, user.pw_gid, limits=jail_limits)
             if allow_internet:
                 # Same public DNS as native CLI profiles; never copy host resolver state.
                 stage = RUNTIME / 'providers' / profile
@@ -796,8 +824,8 @@ def apply(profile, source, digest, build=True, packages=(), cli=None, allow_inte
                 policy += f'mount {{ src: "{dns}" dst: "/etc/resolv.conf" is_bind: true rw: false nosuid: true nodev: true }}\n'.encode()
             install_new(jail, policy, 0o644)
             install_new(network, PUBLIC_INTERNET if allow_internet else OFFLINE, 0o644)
-            if allow_internet and (network.read_bytes() != PUBLIC_INTERNET or jail.read_bytes() != policy):
-                raise ValueError('existing operator API policy preserved; review network and DNS mounts before enabling Internet')
+            if (allow_internet and network.read_bytes() != PUBLIC_INTERNET) or ((allow_internet or jail_limits) and jail.read_bytes() != policy):
+                raise ValueError('existing operator API policy preserved; review the profile before changing network or resource limits')
     return inspect(profile)
 
 
@@ -819,12 +847,28 @@ def main(argv=None):
                         help='add a signed distro package to the initial jail image (repeatable)')
     parser.add_argument('--install-service', action='store_true', help='after successful setup, install the single native systemd unit without starting it')
     parser.add_argument('--runner-binary', type=Path, help='trusted absolute executable path for the native service')
+    parser.add_argument('--job-cpu-seconds', type=int, help='per-process CPU time limit for a new jail profile')
+    parser.add_argument('--job-address-space-mib', type=int, help='per-process virtual memory limit for a new jail profile')
+    parser.add_argument('--job-file-mib', type=int, help='per-file size limit for a new jail profile')
+    parser.add_argument('--job-max-cpus', type=int, help='CPU affinity count limit for a new jail profile')
+    parser.add_argument('--job-cgroup-parent', help='operator-delegated cgroup v2 child for per-attempt aggregate limits')
+    parser.add_argument('--job-cgroup-pids', type=int, help='per-attempt process/thread count, requires delegated cgroup')
+    parser.add_argument('--job-cgroup-memory-mib', type=int, help='per-attempt aggregate memory limit, requires delegated cgroup')
+    parser.add_argument('--job-cgroup-cpu-ms', type=int, help='per-attempt CPU milliseconds per second, requires delegated cgroup')
     args = parser.parse_args(argv)
     try:
         if args.install_service and args.action != 'apply':
             raise ValueError('--install-service only applies to apply')
         if args.runner_binary is not None and not args.install_service:
             raise ValueError('--runner-binary requires --install-service')
+        jail_limits={key: value for key, value in (
+            ('cpu_seconds',args.job_cpu_seconds),('address_space_mib',args.job_address_space_mib),
+            ('file_mib',args.job_file_mib),('max_cpus',args.job_max_cpus),
+            ('cgroup_parent',args.job_cgroup_parent),('cgroup_pids',args.job_cgroup_pids),
+            ('cgroup_memory_mib',args.job_cgroup_memory_mib),('cgroup_cpu_ms',args.job_cgroup_cpu_ms)) if value is not None}
+        if jail_limits:
+            jail_policy(1,1,limits=jail_limits)  # validate before host changes
+            if args.action=='check': raise ValueError('jail resource options apply to plan or apply')
         cli = (args.cli, args.binary, args.cli_version)
         profile = args.profile if args.profile is not None else args.cli or 'default'
         if any(cli) and (not args.cli or not args.cli_version or args.action != 'apply' or profile == 'default'):
@@ -841,6 +885,7 @@ def main(argv=None):
             raise ValueError('--runtime-package applies to plan or apply')
         jail, network = paths(profile)
         if args.action == 'plan':
+            if jail_limits: print('New jail resource limits: ' + ', '.join(f'{k}={v}' for k,v in jail_limits.items()))
             print(f'Provision distro packages, dedicated accounts ({", ".join(USERS)}), '
                   f'NsJail at {NSJAIL}, and a signed distro runtime in {RUNTIME}.')
             print('Build pinned official NsJail if needed, or supply a reviewed binary with its digest.')
@@ -853,7 +898,8 @@ def main(argv=None):
         result = apply(profile, args.nsjail_binary, args.nsjail_sha256, packages=args.runtime_package,
                      **({"cli": cli, "allow_internet": args.allow_internet} if args.cli else {"allow_internet": True} if args.allow_internet else {}),
                      **({"revalidate": True} if args.revalidate else {}),
-                     **({"tool_domains": args.tool_domain} if args.tool_domain else {}))
+                     **({"tool_domains": args.tool_domain} if args.tool_domain else {}),
+                     **({"jail_limits": jail_limits} if jail_limits else {}))
         if result == 0 and args.install_service:
             install_service(args.runner_binary or RELEASE_BINARY)
         return result

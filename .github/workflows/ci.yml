@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, feature/remote-execution, feature/runtime-security]
   workflow_dispatch:
     inputs:
       managed_host_offline:
@@ -104,7 +104,7 @@ jobs:
           chmod 0755 "$acceptance_dir"
           trap 'rm -rf -- "$acceptance_dir"' EXIT
           install -m 0755 "$test_bin" "$acceptance_dir/managed-runtime-tests"
-          for case in real_managed_deadline_stops_descendants real_managed_lease_stop_cancels_descendants real_managed_shell_failure_and_kernel_deadline real_managed_runner_crash_recovery; do
+          for case in real_managed_deadline_stops_descendants real_managed_lease_stop_cancels_descendants real_managed_shell_failure_and_kernel_deadline real_managed_runner_crash_recovery real_managed_workspace_quota_stops_descendants; do
             sudo -u ap-runner -- "$acceptance_dir/managed-runtime-tests" --ignored --exact "managed_jail::lifecycle_runtime::$case" | tee "$RUNNER_TEMP/managed-host-test.log"
             grep -Fq '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/managed-host-test.log"
           done

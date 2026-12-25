@@ -15,7 +15,7 @@ const MAX_RESULT: usize = 64 * 1024;
 const PROMPT: &str = "Read /workspace/request.json with your workspace tools. Complete that task using the instructions and output schema in that file. Write exactly one JSON object to /workspace/result.json using your workspace file tools. Do not write credentials or logs to the result. A final chat message alone is not an output.";
 
 fn read_result(path: &Path) -> Result<String> {
-    let text = managed_jail::read_result(path, MAX_RESULT)?;
+    let text = managed_jail::read_result(path, crate::resources::output_limit(MAX_RESULT)?)?;
     ensure!(
         parse_unique(&text).is_ok_and(|v| v.is_object()),
         "invalid workspace JSON"
@@ -170,6 +170,19 @@ pub(crate) async fn execute_workspace(root: &Path, job: &Job, driver: &str,
 }
 async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acceptance: bool,
     artifact_workspace: Option<(&Path, &Value)>, bridge_dir:Option<&Path>) -> Result<Value> {
+    let owned;
+    let (scratch, artifact_request) = if let Some((workspace, request)) = artifact_workspace {
+        (workspace, Some(request))
+    } else {
+        owned = managed_jail::private_scratch("runner-agent-")?;
+        (owned.path(), None)
+    };
+    crate::resources::guard_workspace(scratch, Box::pin(execute_sandbox(root, job, driver, schema, acceptance, scratch, artifact_request, bridge_dir))).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, acceptance: bool,
+    scratch: &Path, artifact_request: Option<&Value>, bridge_dir: Option<&Path>) -> Result<Value> {
     ensure!(
         supports(driver),
         "provider native sandbox is not supported for workspace jobs"
@@ -191,13 +204,6 @@ async fn execute_mode(root: &Path, job: &Job, driver: &str, schema: &Value, acce
         "invalid operator-pinned model"
     );
     let profile = cli_inference::load_profile(&state, &job.provider, driver)?;
-    let owned;
-    let (scratch, artifact_request) = if let Some((workspace, request)) = artifact_workspace {
-        (workspace, Some(request))
-    } else {
-        owned = managed_jail::private_scratch("runner-agent-")?;
-        (owned.path(), None)
-    };
     let mut descriptor = json!({"input":job.input, "instructions":job.instructions, "output_schema":schema});
     if let Some(request) = artifact_request {
         descriptor["input_artifacts"] = request.get("input_artifacts").cloned().unwrap_or(json!([]));
