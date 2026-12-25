@@ -12,6 +12,27 @@ sudo -u ap-runner -- /usr/local/bin/ap-runner doctor
 
 Setup uses the reviewed host helper embedded in the native binary. It installs the single systemd unit without starting or enabling it, installs distro dependencies, provisions the dedicated service account and isolated provider homes, and builds the signed distro image with an offline jail policy. It verifies and builds the pinned NsJail and Kafel sources under a separate unprivileged identity when a trusted NsJail binary is absent. An administrator can supply a reviewed binary with `--nsjail-binary PATH --nsjail-sha256 SHA256`. Subsequent setup runs preserve root-owned policies and custom systemd units and add the empty CLI home mountpoint to earlier managed images. For a gateway upgrade, use a new profile name to generate the current jail policy.
 
+On the first setup, the signed distro rootfs is bootstrapped with
+`debootstrap --variant=minbase`; APT inside that staged root then resolves
+and installs all runtime packages (including npm and gnome-keyring) with
+`--no-install-recommends`. Maintainer service starts are denied, and private
+proc/dev mounts disappear before publication. The setup requires both
+`dpkg --audit` to report no problems and `apt-get check` to succeed.
+An existing healthy runtime is reused, not reinstalled.
+
+If either phase fails, no incomplete rootfs is published. Setup prints the
+specific root-only diagnostic directory under
+`/opt/ap-runner/managed-runtime/bootstrap-logs/attempt-*/`. It contains
+`debootstrap.log`, `debootstrap-console.log`, and `apt-install.log`
+(the last indicates if APT had not started). After resolving the logged
+error, rerun `sudo ap-runner setup`; there is no need to repair a partial
+rootfs manually. Logs from failed attempts are retained.
+
+The hosted `managed-bootstrap` CI job exercises the real two-stage rootfs
+setup and a deliberately missing package in a disposable directory on
+Ubuntu 24.04, then retries and verifies reuse. This is separate from live
+NsJail and provider acceptance.
+
 For advanced configuration, the reviewed helper remains available: use `managed_setup.py apply --runtime-package ffmpeg --runtime-package fonts-noto-core` on the first setup to include extra signed distro packages in the jail image. Use `--profile NAME` to create a separate jail and network policy for a selected controller profile. The generated jail gives each execution a private workspace, a read-only base image and a bounded temporary filesystem. The packaged systemd unit also caps host-side workspace scratch at 1 GiB. Use a dedicated quota or bounded temporary filesystem when running outside that unit.
 
 `managed_setup.py check` checks host files and accounts. Run `ap-runner doctor` as the service identity to verify the actual kernel, NsJail and workspace path. If the namespace fails, check whether the kernel and per-program AppArmor policy allow nested user namespaces for the service. An online profile also needs `/dev/net/tun`, slirp4netns and nftables. Doctor does not make an external HTTPS probe by default. Use `--online` to verify public web access or the configured CLI gateway HTTPS origin. Single-destination API and inference proxies do not define a probe origin. A provider call and native tools are verified separately with an explicit live job.

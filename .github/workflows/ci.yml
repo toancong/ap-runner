@@ -76,6 +76,21 @@ jobs:
           dc run -T --rm --no-deps runner register --state /var/lib/runner/state
           dc run -T --rm --no-deps runner summary --state /var/lib/runner/state
 
+  managed-bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise real signed rootfs bootstrap and failure recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debootstrap ubuntu-keyring ca-certificates
+          sudo /usr/bin/python3 deploy/check_managed_bootstrap.py
+
   managed-host-offline:
     if: github.event_name == 'workflow_dispatch' && inputs.managed_host_offline
     runs-on: ubuntu-24.04
