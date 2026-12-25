@@ -129,11 +129,19 @@ impl<'a> Invocation<'a> {
         profile: &'a Profile,
         scratch: &'a Path,
         job: &Job,
+        bridge_dir: Option<&Path>,
     ) -> Result<Self> {
         jail.bind_rw(scratch, WORKSPACE)?;
+        if let Some(bridge)=bridge_dir {
+            jail.bind_ro(&std::env::current_exe()?, "/runner-bin")?;
+            jail.bind_ro(bridge, "/runner-bridge")?;
+        }
         let agy_config_guard = if profile.driver == "agy" {
             fs::create_dir(scratch.join(".agents"))?;
             let empty = managed_jail::private_scratch("runner-empty-configuration-")?;
+            if bridge_dir.is_some() {
+                State::write(&empty.path().join("mcp_config.json"), &crate::native_mcp::server_config())?;
+            }
             jail.bind_ro(empty.path(), "/workspace/.agents")?;
             Some(empty)
         } else { None };
@@ -251,6 +259,30 @@ exec "$@""#, "runner-native-boundary"])
     pub(crate) async fn capture(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         capture_command(self.command()?.args(args), input).await
     }
+
+    pub(crate) async fn capture_observed(&self, args:&[&str], input:&[u8]) -> Result<(std::process::ExitStatus,Vec<u8>)> {
+        capture_observed(self.command()?.args(args), input).await
+    }
+
+    /// Native CLI event streams can exceed the small inference response cap
+    /// during legitimate tool work. Bound individual frames and keep only
+    /// terminal observations; never retain an entire native trace in RAM.
+    pub(crate) async fn observe_lines(&self, args:&[&str], mut observe:impl FnMut(Value)->Result<()> + Send) -> Result<std::process::ExitStatus> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut command=self.command()?;
+        command.args(args);
+        let mut process=Process::start(&mut command)?;
+        drop(process.take_stdin());
+        let mut reader=BufReader::new(process.child.stdout.take().context("missing CLI stdout")?);
+        loop {
+            let mut line=Vec::new();
+            let n=(&mut reader).take((4*MAX_WIRE_BYTES+1) as u64).read_until(b'\n',&mut line).await?;
+            if n==0 { break; }
+            ensure!(n<=4*MAX_WIRE_BYTES && line.last()==Some(&b'\n'),"invalid or oversized native event");
+            observe(decode(&line)?)?;
+        }
+        Ok(process.wait().await?)
+    }
 }
 pub(crate) use crate::managed_jail::Process;
 
@@ -352,6 +384,7 @@ pub(crate) fn profile_configured(state: &State, profile: &str, driver: &str) -> 
     } else {
         if !matches!(network, "public_internet" | "provider_proxy") { return false; }
         crate::controller_probe::config_for(state, profile, driver).is_ok()
+            || crate::controller_probe::lease_profile(state, profile, driver).is_ok()
     }
 }
 
@@ -455,6 +488,12 @@ pub(crate) fn configure(root: &Path, name: &str, file: &Path) -> Result<()> {
 }
 
 async fn capture_command(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
+    let (status, bytes) = capture_observed(cmd, input).await?;
+    if !status.success() { return Err(managed_jail::ExecutionExit { code: status.code() }.into()); }
+    Ok(bytes)
+}
+
+async fn capture_observed(cmd: &mut Command, input: &[u8]) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut process = Process::start(cmd)?;
     let mut stdin = process.take_stdin().context("missing CLI stdin")?;
     let stdout = process.child.stdout.take().context("missing CLI stdout")?;
@@ -472,11 +511,8 @@ async fn capture_command(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
         Ok::<_, anyhow::Error>(result)
     };
     let (_, bytes) = tokio::try_join!(async { write.await.map_err(anyhow::Error::from) }, read)?;
-    ensure!(
-        process.wait().await?.success(),
-        "CLI returned nonzero status"
-    );
-    Ok(bytes)
+    let status=process.wait().await?;
+    Ok((status,bytes))
 }
 
 fn decode(bytes: &[u8]) -> Result<Value> {
@@ -516,7 +552,7 @@ pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Resul
     let direct = jail.public_internet();
     let gateway_tool_network = jail.gateway().map(|(_, tool_network)| tool_network);
     let scratch = managed_jail::private_scratch("runner-verify-")?;
-    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None)?;
     check_version(&invocation).await.context("Unavailable: check runtime libraries and revalidate the installed CLI version.")?;
     if !direct {
         let tool_network = gateway_tool_network.context("Unavailable: missing native CLI gateway policy.")?;
@@ -817,7 +853,7 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
         return Ok(missing_managed());
     }
     let scratch = managed_jail::private_scratch("runner-cli-")?;
-    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job)?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None)?;
     execute_with(&invocation, job, driver, schema).await
 }
 

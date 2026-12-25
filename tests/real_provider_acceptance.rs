@@ -164,3 +164,82 @@ fn live_concurrent_controller_jobs() {
     }
     assert!(overlapped,"six provider executions were never observed simultaneously");
 }
+
+/// Observe a fresh operator-authorized controller job, not a previously stored
+/// receipt. Run the observer before allowing the dedicated daemon to poll.
+fn observe_remote_receipt(alias:&str, key:&str, timeout:u64)->serde_json::Value {
+    let root=state();
+    let store=Store::open(&root).unwrap();
+    let scope=store.job_scope(alias).unwrap();
+    let ledger=JobLedger::open(&root).unwrap();
+    assert!(ledger.get(&scope,key).unwrap().is_none(),"require a fresh controller job");
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(timeout);
+    loop {
+        if let Some(record)=ledger.get(&scope,key).unwrap() {
+            if let Some(receipt)=record.receipt() { return receipt.clone(); }
+        }
+        assert!(std::time::Instant::now()<deadline,"fresh remote attempt timed out");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn remote_tool_check(native:bool) {
+    let alias=required("RUNNER_ACCEPTANCE_TOOL_ALIAS");
+    let key=required("RUNNER_ACCEPTANCE_TOOL_JOB");
+    let driver=required("RUNNER_ACCEPTANCE_TOOL_DRIVER");
+    let expected=required("RUNNER_ACCEPTANCE_TOOL_PROOF");
+    if native { assert!(matches!(driver.as_str(),"codex"|"claude"|"agy")); }
+    else { assert!(!matches!(driver.as_str(),"codex"|"claude"|"agy")); }
+    // The controller fixture must only disclose the fresh random proof via
+    // the authorized tool itself, never in input, schema, or instructions.
+    let receipt=observe_remote_receipt(&alias,&key,300);
+    assert_eq!(receipt["outcome"],"completed");
+    assert_eq!(receipt["provider_driver"],driver);
+    assert_eq!(receipt["result"]["json_value"]["proof"],expected);
+    // Controller-side action ledger/receipt acceptance is checked separately.
+}
+
+#[test]
+#[ignore="explicit live remote API tool acceptance; fresh controller challenge job"]
+fn live_remote_api_tool() { remote_tool_check(false); }
+#[test]
+#[ignore="explicit live native CLI MCP acceptance; fresh controller challenge job"]
+fn live_native_cli_mcp() { remote_tool_check(true); }
+
+#[test]
+#[ignore="explicit controller approval pause acceptance; verify action was not executed in controller ledger"]
+fn live_remote_tool_approval_pause() {
+    let receipt=observe_remote_receipt(&required("RUNNER_ACCEPTANCE_TOOL_ALIAS"),&required("RUNNER_ACCEPTANCE_TOOL_JOB"),300);
+    assert_eq!(receipt["outcome"],"approval_required");
+    assert_eq!(receipt["approval_ref"],required("RUNNER_ACCEPTANCE_APPROVAL_REF"));
+    assert!(receipt.get("result").is_none());
+}
+
+#[test]
+#[ignore="explicit live native artifact upload; verify fresh file downloaded from the authorized controller"]
+fn live_remote_artifact_receipt() {
+    use std::io::Read;
+    let file=PathBuf::from(required("RUNNER_ACCEPTANCE_ARTIFACT_FILE"));
+    let path=required("RUNNER_ACCEPTANCE_ARTIFACT_PATH");
+    assert!(!file.exists(),"require a fresh file downloaded only after controller settlement");
+    let receipt=observe_remote_receipt(&required("RUNNER_ACCEPTANCE_ARTIFACT_ALIAS"),&required("RUNNER_ACCEPTANCE_ARTIFACT_JOB"),600);
+    assert_eq!(receipt["outcome"],"completed");
+    let manifest=receipt["result"]["artifacts"].as_array().unwrap().iter().find(|v|v["path"]==path).expect("missing expected artifact");
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(180);
+    while !file.is_file() {
+        assert!(std::time::Instant::now()<deadline,"controller artifact was not delivered");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // Operator supplies the final downloaded file, not a partially written path.
+    let mut f=std::fs::File::open(file).unwrap();
+    let mut bytes=0u64;
+    let mut ctx=ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer=[0u8;65536];
+    loop {
+        let n=f.read(&mut buffer).unwrap(); if n==0 {break;}
+        bytes+=n as u64;ctx.update(&buffer[..n]);
+    }
+    let hash=ctx.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+    assert_eq!(manifest["bytes"],bytes);
+    assert_eq!(manifest["sha256"],hash);
+}

@@ -187,6 +187,22 @@ impl JobLedger {
             ensure!(existing == wire, "conflicting terminal job receipt");
             return Ok(record);
         }
+        // Historical identical receipts remain readable/replayable. New
+        // artifact results must correspond to every declared path, not a
+        // subset or additional files from the workspace.
+        if wire["outcome"] == "completed" {
+            let request = parse_unique(&record.offer.request_json)?;
+            if request["output"]["kind"] == "artifacts" {
+                let paths = request["output"]["artifact_paths"].as_array().context("missing declared artifacts")?;
+                let delivered = wire["result"]["artifacts"].as_array().context("missing delivered artifacts")?;
+                let expected = paths.iter().filter_map(Value::as_str).collect::<std::collections::HashSet<_>>();
+                let observed = delivered.iter().filter_map(|v| v["path"].as_str()).collect::<std::collections::HashSet<_>>();
+                ensure!(expected.len() == paths.len() && observed.len() == delivered.len()
+                    && expected == observed, "receipt artifacts differ from declared output");
+            } else {
+                ensure!(wire["result"].get("artifacts").is_none(), "undeclared artifact receipt");
+            }
+        }
         record.receipt = Some(wire.clone());
         State::write(&path, &record)?;
         Ok(record)
@@ -234,7 +250,7 @@ impl JobLedger {
     }
 }
 
-fn opaque(value: &str) -> bool {
+pub(crate) fn opaque(value: &str) -> bool {
     value.len() <= 128
         && value
             .as_bytes()
@@ -291,7 +307,8 @@ fn manifest(value: Option<&Value>) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for artifact in artifacts {
         let entry = object(artifact)?;
-        fields(entry, &["path", "sha256", "bytes"])?;
+        fields(entry, &["path", "sha256", "bytes", "content_type"])?;
+        ensure!(entry.get("content_type").is_none_or(|v| v.as_str().is_some_and(crate::artifact_transfer::type_ok)), "invalid artifact content type");
         let path = string(entry, "path")?;
         let hash = string(entry, "sha256")?;
         ensure!(
@@ -329,8 +346,10 @@ fn validate_request(value: &Value) -> Result<()> {
             "output",
             "workspace",
             "tool_grant_refs",
+            "receipt_details",
         ],
     )?;
+    ensure!(request.get("receipt_details").is_none_or(Value::is_boolean),"invalid receipt details opt-in");
     let mode = string(request, "mode")?;
     ensure!(
         matches!(mode, "api_inference" | "cli_inference" | "cli_agent"),
@@ -360,11 +379,12 @@ fn validate_request(value: &Value) -> Result<()> {
             .get("resolution")
             .context("missing provider resolution")?,
     )?;
-    fields(resolution, &["type", "ref"])?;
+    fields(resolution, &["type", "ref", "profile"])?;
     let source = string(resolution, "type")?;
     ensure!(
         (source == "local_profile" || (source == "lease_reference" && mode == "api_inference"))
-            && opaque(string(resolution, "ref")?),
+            && opaque(string(resolution, "ref")?)
+            && resolution.get("profile").is_none_or(|p|source=="lease_reference" && p.as_str().is_some_and(opaque)),
         "invalid provider reference"
     );
 
@@ -452,6 +472,7 @@ fn validate_receipt(value: &Value) -> Result<&Map<String, Value>> {
             "provider_driver",
             "model",
             "duration_ms",
+            "exit_code",
             "usage",
             "result",
             "error",
@@ -552,6 +573,9 @@ fn validate_receipt(value: &Value) -> Result<&Map<String, Value>> {
         }
         "cancelled" if result.is_none() && error.is_none() && approval.is_none() => {}
         _ => anyhow::bail!("contradictory receipt outcome"),
+    }
+    if let Some(value)=receipt.get("exit_code") {
+        ensure!(value.as_u64().is_some_and(|v|v<=255),"invalid observed exit code");
     }
     if let Some(value) = receipt.get("provider_driver") {
         ensure!(

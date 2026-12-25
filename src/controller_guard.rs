@@ -6,6 +6,9 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 pub enum GuardState<T> {
     Finished(T),
     Stopped,
+    Cancelled,
+    TimedOut,
+    LeaseExpired,
     Uncertain,
 }
 
@@ -13,12 +16,13 @@ pub enum GuardState<T> {
 /// The timeout encloses renewal as well as work so a hung controller request
 /// cannot extend the attempt budget. Dropping work releases its owned resources.
 pub async fn attempt<T>(budget: Duration, work: impl Future<Output = GuardState<T>>) -> GuardState<T> {
-    tokio::time::timeout(budget, work).await.unwrap_or(GuardState::Uncertain)
+    tokio::time::timeout(budget, work).await.unwrap_or(GuardState::TimedOut)
 }
 
 pub enum LeaseUpdate {
     Continue { revision: u64, remaining: Duration },
     Stop,
+    Cancel,
     Unavailable,
 }
 
@@ -35,9 +39,8 @@ where
     W: Future<Output = T>,
     R: Future<Output = LeaseUpdate>,
 {
-    if remaining.is_zero() || interval.is_zero() {
-        return GuardState::Uncertain;
-    }
+    if remaining.is_zero() { return GuardState::LeaseExpired; }
+    if interval.is_zero() { return GuardState::Uncertain; }
     tokio::pin!(work);
     let Some(mut deadline) = Instant::now().checked_add(remaining) else {
         return GuardState::Uncertain;
@@ -46,7 +49,7 @@ where
         let now = Instant::now();
         let left = deadline.saturating_duration_since(now);
         if left.is_zero() {
-            return GuardState::Uncertain;
+            return GuardState::LeaseExpired;
         }
         let next = now + interval.min(left / 2);
         tokio::select! {
@@ -55,11 +58,13 @@ where
             result = &mut work => {
                 return if Instant::now() < deadline {
                     GuardState::Finished(result)
-                } else { GuardState::Uncertain };
+                } else { GuardState::LeaseExpired };
             }
         }
         match timeout_at(deadline, renew(revision)).await {
             Ok(LeaseUpdate::Stop) => return GuardState::Stopped,
+            Ok(LeaseUpdate::Cancel) => return GuardState::Cancelled,
+            Err(_) => return GuardState::LeaseExpired,
             Ok(LeaseUpdate::Continue {
                 revision: accepted,
                 remaining,

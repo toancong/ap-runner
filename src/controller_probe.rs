@@ -20,12 +20,55 @@ pub struct ProbePolicy<'a> {
 /// Select the exact locally approved tuple; the wire cannot supply new policy.
 pub fn select_policy<'a>(policies: &[ProbePolicy<'a>], request: &'a Value) -> Option<ProbePolicy<'a>> {
     let provider = &request["provider"];
-    if provider["resolution"]["type"] != "local_profile" { return None; }
     let model = provider["model"].as_str()?;
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) || model == "*" { return None; }
-    policies.iter().find(|policy| provider["driver"] == policy.driver
-        && (provider["model"] == policy.model || policy.model == "*") && provider["resolution"]["ref"] == policy.profile)
-        .map(|policy| ProbePolicy { profile: policy.profile, driver: policy.driver, model })
+    let resolution=&provider["resolution"];
+    let mut matching=policies.iter().filter(|policy| provider["driver"]==policy.driver
+        && (model==policy.model || policy.model=="*") && match resolution["type"].as_str() {
+            Some("local_profile")=>resolution["ref"]==policy.profile,
+            Some("lease_reference")=>request["mode"]=="api_inference" && !policy.cli_driver()
+                && resolution.get("profile").is_none_or(|p|p==policy.profile),
+            _=>false,
+        });
+    let selected=matching.next()?;
+    if resolution["type"]=="lease_reference" && matching.next().is_some() { return None; }
+    Some(ProbePolicy{profile:selected.profile,driver:selected.driver,model})
+}
+
+/// Keep the short v1 registration probe compatible with controllers that
+/// have not implemented renewable execution. Larger text jobs use a lease.
+pub(crate) fn legacy_text_probe(request:&Value)->bool {
+    let limits=&request["limits"];
+    request["mode"]=="api_inference" && request["provider"]["resolution"]["type"]=="local_profile"
+        && request.get("tool_grant_refs").is_none() && request.get("input_artifacts").is_none()
+        && request.get("workspace").is_none() && request["receipt_details"]!=true && request["output"]["kind"]=="text"
+        && limits["timeout_ms"].as_u64().is_some_and(|n|(1000..=15000).contains(&n) && n%1000==0)
+        && limits["max_output_tokens"].as_u64().is_some_and(|n|(1..=128).contains(&n))
+        && limits["max_steps"]==1 && request["input"].as_str().is_some_and(|s|s.len()<=2048)
+        && request.get("instructions").is_none_or(|v|v.as_str().is_some_and(|s|s.len()<=2048))
+}
+pub(crate) fn text_schema()->Value {
+    json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})
+}
+/// Native/restricted CLI adapters use the existing JSON output guarantee.
+pub(crate) fn unwrap_cli_text(mut response:Value)->Value {
+    if response["outcome"]!="completed" { return response; }
+    let text=response["text"].as_str().and_then(|s|parse_unique(s).ok()).and_then(|v|
+        v.as_object().filter(|m|m.len()==1).and_then(|m|m.get("text").and_then(Value::as_str)).map(str::to_owned));
+    match text.filter(|s|!s.is_empty() && s.len()<=JSON_VALUE_BYTES) {
+        Some(text)=>{response["text"]=json!(text);response},
+        None=>agent_failure(response, "invalid_workspace_result"),
+    }
+}
+
+/// Preserve only the observed metadata when a completed candidate fails
+/// validation, artifact delivery or bridge evidence requirements.
+pub(crate) fn agent_failure(response:Value, code:&str)->Value {
+    let mut failure=json!({"outcome":"failed","agent_error":code});
+    for key in ["meta","usage","duration_ms","exit_code"] {
+        if let Some(value)=response.get(key) { failure[key]=value.clone(); }
+    }
+    failure
 }
 
 const JSON_INPUT_BYTES: usize = 64 * 1024;
@@ -112,13 +155,20 @@ impl ProbePolicy<'_> {
             .as_object()
             .context("expected JSON request object")?;
         let agent = request["mode"] == "cli_agent";
+        let remote_tools = !agent && !self.cli_driver() && renewable
+            && request.get("tool_grant_refs").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
+        let lease_credential = !agent && !self.cli_driver() && renewable
+            && request["provider"]["resolution"]["type"]=="lease_reference";
         let inference_mode = if self.cli_driver() { "cli_inference" } else { "api_inference" };
         ensure!(
             fields.keys().all(|key| matches!(
                 key.as_str(),
                 "mode" | "provider" | "input" | "instructions" | "limits" | "output"
-            ) || (agent && key == "workspace"))
-                && request["output"]["kind"] == "json"
+            ) || (agent && key == "workspace") || (agent && renewable && key == "input_artifacts")
+                || ((agent || !self.cli_driver()) && renewable && key == "tool_grant_refs")
+                || (renewable && key=="receipt_details"))
+                && (request["output"]["kind"] == "json" || (agent && renewable && request["output"]["kind"] == "artifacts")
+                    || (renewable && request["output"]["kind"] == "text"))
                 && if agent {
                     crate::cli_agent::supports(self.driver)
                         && request["workspace"] == json!({"ref":"job-scratch","access":"read_write"})
@@ -131,8 +181,9 @@ impl ProbePolicy<'_> {
         ensure!(
             provider["driver"] == self.driver
                 && provider["model"] == self.model
-                && provider["resolution"]["type"] == "local_profile"
-                && provider["resolution"]["ref"] == self.profile,
+                && ((provider["resolution"]["type"] == "local_profile"
+                    && provider["resolution"]["ref"] == self.profile)
+                    || (lease_credential && provider["resolution"].get("profile").is_none_or(|p|p==self.profile))),
             "structured inference does not change operator provider, profile or model"
         );
 
@@ -147,7 +198,7 @@ impl ProbePolicy<'_> {
                 && ms == timeout * 1000
                 && (if renewable { lease_seconds > 5 } else { timeout.saturating_add(5) <= lease_seconds })
                 && (1..=8192).contains(&tokens)
-                && limits["max_steps"] == 1,
+                && (limits["max_steps"] == 1 || (remote_tools && limits["max_steps"].as_u64().is_some_and(|v|(1..=100).contains(&v)))),
             "structured inference exceeds runtime, lease or output limits"
         );
         let input = request["input"].as_str().context("missing text input")?;
@@ -159,14 +210,21 @@ impl ProbePolicy<'_> {
             input.len() <= JSON_INPUT_BYTES && instructions.len() <= JSON_INSTRUCTIONS_BYTES,
             "structured inference prompt is too large"
         );
-        let schema = &request["output"]["json_schema"];
+        let schema = if renewable && request["output"]["kind"] == "text" { text_schema() }
+        else if request["output"]["kind"] == "artifacts" {
+            // Ledger validates the full declaration; enforce this separately for direct callers.
+            ensure!(agent && renewable && request["output"]["artifact_paths"].as_array().is_some_and(|paths|
+                !paths.is_empty() && paths.len() <= 256 && paths.iter().all(|p| p.as_str().is_some_and(crate::artifact_transfer::path_ok))),
+                "invalid artifact output declaration");
+            json!({"type":"object"})
+        } else { request["output"]["json_schema"].clone() };
         ensure!(schema.is_object(), "missing JSON schema object");
-        let schema = serde_json::to_string(schema)?;
+        let schema = serde_json::to_string(&schema)?;
         ensure!(
             schema.len() <= JSON_SCHEMA_BYTES,
             "JSON schema is too large"
         );
-        let instructions = if self.cli_driver() {
+        let instructions = if self.cli_driver() || request["output"]["kind"] == "text" {
             instructions.to_owned()
         } else {
             format!(
@@ -176,7 +234,7 @@ impl ProbePolicy<'_> {
         };
         let job: Job = serde_json::from_value(json!({
             "provider":self.profile, "model":self.model, "input":input,
-            "instructions":instructions, "timeout":timeout, "max_steps":1, "max_tokens":tokens,
+            "instructions":instructions, "timeout":timeout, "max_steps":limits["max_steps"], "max_tokens":tokens,
         }))?;
         job.validate()?;
         Ok(job)
@@ -214,6 +272,24 @@ pub fn reserve_probe(root: &Path, id: &str) -> Result<RestartState> {
 mod api_jail_tests {
     use super::*;
 
+    #[test]
+    fn lease_resolution_never_accepts_remote_endpoints_or_unapproved_profile() {
+        let local=|| serde_json::from_value::<Provider>(json!({"driver":"openai-compatible",
+            "url":"https://models.example.invalid/","allow_lease_credentials":true})).unwrap();
+        let mut response=json!({"version":1,"credential_ref":"ref-a","key":"synthetic-secret","expires_at":200});
+        let profile=resolve_lease_profile(local(),&response,"ref-a",100,90).unwrap();
+        assert_eq!(profile.url.as_deref(),Some("https://models.example.invalid/"));
+        assert_eq!(profile.key.as_deref(),Some("synthetic-secret"));
+        assert!(!profile.allow_lease_credentials);
+        assert!(resolve_lease_profile(local(),&response,"ref-b",100,90).is_err());
+        assert!(resolve_lease_profile(local(),&response,"ref-a",100,101).is_err());
+        response["url"]=json!("http://untrusted.invalid");
+        assert!(resolve_lease_profile(local(),&response,"ref-a",100,90).is_err());
+        response.as_object_mut().unwrap().remove("url");
+        let mut unapproved=local();unapproved.allow_lease_credentials=false;
+        assert!(resolve_lease_profile(unapproved,&response,"ref-a",100,90).is_err());
+    }
+
     #[tokio::test]
     async fn remote_api_stops_before_provider_configuration_when_no_jail_exists() {
         let temp = tempfile::tempdir().unwrap();
@@ -236,6 +312,7 @@ pub(crate) fn config_for(state: &State, name: &str, driver: &str) -> Result<Prov
     let path = state.path("providers", name)?;
     let mut profile: Provider = State::read(&path)?;
     ensure!(profile.driver == driver, "operator profile driver does not match probe");
+    ensure!(!profile.allow_lease_credentials, "lease-only profile requires a lease reference");
     ensure!(profile.key.is_none() || profile.key_env.is_none(), "ambiguous operator profile");
     if let Some(name) = profile.key_env.take() {
         ensure!(
@@ -254,13 +331,43 @@ pub(crate) fn config_for(state: &State, name: &str, driver: &str) -> Result<Prov
     Ok(profile)
 }
 
-pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result<Value> {
+pub(crate) fn lease_profile(state:&State, name:&str, driver:&str)->Result<Provider> {
+    let provider:Provider=State::read(&state.path("providers",name)?)?;
+    ensure!(provider.driver==driver && provider.allow_lease_credentials && provider.key.is_none()
+        && provider.key_env.is_none(), "lease credential resolution is not operator approved");
+    Ok(provider)
+}
 
+/// Only the secret comes from the controller. The approved local profile
+/// controls provider, endpoint and options; never accept remote endpoint data.
+pub(crate) fn resolve_lease_profile(mut provider:Provider, response:&Value, reference:&str,
+    now:u64, timeout:u64)->Result<Provider> {
+    ensure!(provider.allow_lease_credentials && provider.key.is_none() && provider.key_env.is_none(),
+        "invalid local credential policy");
+    ensure!(response.as_object().is_some_and(|m|m.len()==4) && response["version"]==1
+        && response["credential_ref"]==reference
+        && response["expires_at"].as_u64().is_some_and(|v|v>=now.saturating_add(timeout)),
+        "invalid or insufficiently scoped lease credential response");
+    let secret=response["key"].as_str().filter(|key|!key.is_empty() && key.len()<=32*1024
+        && !key.chars().any(char::is_control)).context("invalid lease credential")?;
+    provider.key=Some(secret.to_owned());
+    provider.allow_lease_credentials=false;
+    Ok(provider)
+}
+
+pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result<Value> {
+    execute_api(root, job, driver, None, None).await
+}
+
+pub(crate) async fn execute_api(root: &Path, job: &Job, driver: &str, bridge_dir:Option<&Path>, resolved:Option<Provider>) -> Result<Value> {
     let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output", crate::managed_network::Route::Api).await? else {
         return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
     };
     let state = State::open(root)?;
-    let profile = config_for(&state, &job.provider, driver)?;
+    let profile = match resolved {
+        Some(profile) => { ensure!(profile.driver==driver && !profile.allow_lease_credentials && profile.key.is_some() && profile.key_env.is_none(),"invalid resolved API credential"); profile },
+        None => config_for(&state, &job.provider, driver)?,
+    };
 
     // Only these two private per-job directories cross the boundary. No
     // controller binding, outbox, address book, state or inherited environment.
@@ -277,6 +384,10 @@ pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result
     jail.bind_ro(&std::env::current_exe()?, "/runner-bin")?;
     jail.bind_ro(&input, "/runner-input")?;
     jail.bind_rw(&output, "/runner-output")?;
+    if let Some(bridge) = bridge_dir {
+        jail.bind_ro(bridge, "/runner-bridge")?;
+        jail.set_env("RUNNER_CONTROLLER_SOCKET", "/runner-bridge/control.sock")?;
+    }
     jail.set_env("RUNNER_PROVIDER_STDIN", "1")?;
     let mut command = jail.command(Path::new("/runner-bin"));
     command.stdin(Stdio::piped()).args(["execute-job", "--job", "/runner-input/job.json", "--result", "/runner-output/result.json"]);
@@ -285,19 +396,29 @@ pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result
     stdin.write_all(&credential).await?;
     stdin.shutdown().await?;
     drop(stdin);
-    ensure!(process.wait().await?.success(), "API execution outcome is uncertain");
+    process.require_success().await?;
     drop(process);
     let result = crate::managed_jail::read_result(&output.join("result.json"), 1024 * 1024)?;
-    let value = parse_unique(&result).map_err(|_| anyhow::anyhow!("invalid jailed API result"))?;
+    let mut value = parse_unique(&result).map_err(|_| anyhow::anyhow!("invalid jailed API result"))?;
     ensure!(value.is_object(), "invalid jailed API result");
+    value["exit_code"]=json!(0);
     Ok(value)
 }
 
 pub(crate) fn from_execution(offer: &Value, driver: &str, model: &str, response: &Value) -> Value {
+    if response["outcome"] == "approval_required" {
+        if let Some(reference) = response["approval_ref"].as_str().filter(|s| crate::controller_jobs::opaque(s)) {
+            let mut receipt = envelope(offer);
+            receipt["outcome"] = json!("approval_required");
+            receipt["approval_ref"] = json!(reference);
+            append_observation(&mut receipt, driver, model, response);
+            return receipt;
+        }
+    }
     if response["outcome"] == "completed"
         && let Some(text) = response["text"].as_str()
         && !text.is_empty()
-        && text.len() <= 2048
+        && text.len() <= if offer["request_json"].as_str().and_then(|s|parse_unique(s).ok()).is_some_and(|request|!legacy_text_probe(&request)) { JSON_VALUE_BYTES } else { 2048 }
     {
         let mut receipt = envelope(offer);
         receipt["outcome"] = json!("completed");
@@ -306,21 +427,71 @@ pub(crate) fn from_execution(offer: &Value, driver: &str, model: &str, response:
         return receipt;
     }
     if response["outcome"] == "failed" {
-        return error_receipt(
-            offer,
-            "failed",
-            "incomplete_generation",
-            "provider",
-            "operator_action",
-        );
+        if let Some((code, category)) = response["agent_error"].as_str().and_then(|code| match code {
+            "managed_agent_unavailable" | "native_tool_bridge_unverified" => Some((code, "runtime")),
+            "invalid_workspace_result" => Some((code, "validation")),
+            "credential_resolution_denied" => Some((code, "auth")),
+            "artifact_transfer_failed" => Some((code, "transport")),
+            _ => None,
+        }) {
+            let mut receipt = error_receipt(offer, "failed", code, category, "operator_action");
+            if let Some(status)=response["error_http_status"].as_u64().filter(|s|(100..=599).contains(s)) {
+                receipt["error"]["http_status"]=json!(status);
+            }
+            append_observation(&mut receipt, driver, model, response);
+            return receipt;
+        }
+        if let Some(detail) = response["provider_error"].as_object() {
+            let code=detail.get("code").and_then(Value::as_str);
+            let category=detail.get("category").and_then(Value::as_str);
+            if matches!((code,category),
+                (Some("authentication_failed"),Some("auth")) |
+                (Some("quota_exhausted"|"api_key_spend_limit_exceeded"|"project_spend_limit_exceeded"|"organization_spend_limit_exceeded"|"gateway_spend_limit_exceeded"),Some("quota_exhausted")) |
+                (Some("rate_limited"),Some("rate_limited")) |
+                (Some("provider_unavailable"|"model_unavailable"|"session_budget_exceeded"),Some("provider")) |
+                (Some("invalid_provider_request"|"context_window_exceeded"),Some("validation")) |
+                (Some("managed_agent_unavailable"),Some("runtime")) |
+                (Some("tool_not_granted"|"provider_permission_denied"),Some("permission"))) {
+                let mut receipt=error_receipt(offer,"failed",code.unwrap(),category.unwrap(),"operator_action");
+                if let Some(status)=detail.get("http_status").and_then(Value::as_u64).filter(|s|(100..=599).contains(s)) {
+                    receipt["error"]["http_status"]=json!(status);
+                }
+                if let Some(step) = detail.get("model_step").and_then(Value::as_u64).filter(|s|(1..=100).contains(s)) {
+                    receipt["error"]["model_step"] = json!(step);
+                }
+                // Only an explicit, validated provider reset timestamp may
+                // justify after_reset; never recommend replay of execution.
+                if matches!(category, Some("quota_exhausted"|"rate_limited")) && detail.get("recovery") == Some(&json!("after_reset")) {
+                    if let Some(at) = detail.get("retry_at").and_then(Value::as_u64).filter(|n|(1..=9_007_199_254_740_991).contains(n)) {
+                        receipt["error"]["retry_at"] = json!(at);
+                        receipt["error"]["recovery"] = json!("after_reset");
+                    }
+                }
+                append_observation(&mut receipt, driver, model, response);
+                return receipt;
+            }
+        }
+        let mut receipt = error_receipt(offer, "failed", "incomplete_generation", "provider", "operator_action");
+        append_observation(&mut receipt, driver, model, response);
+        return receipt;
     }
-    error_receipt(
-        offer,
-        "unknown",
-        "worker_outcome_uncertain",
-        "outcome_uncertain",
-        "unknown",
-    )
+    let code = match response["error"].as_str() {
+        Some("provider_connection_uncertain") => "provider_connection_uncertain",
+        Some("controller_outcome_uncertain") => "controller_outcome_uncertain",
+        Some("native_cli_terminal_failed") => "native_cli_terminal_failed",
+        Some("execution_timeout") => "execution_timeout",
+        Some("lease_expired") => "lease_expired",
+        _ => "worker_outcome_uncertain",
+    };
+    let mut receipt = error_receipt(offer, "unknown", code, "outcome_uncertain", "unknown");
+    if let Some(status)=response["provider_error"]["http_status"].as_u64().filter(|s|(100..=599).contains(s)) {
+        receipt["error"]["http_status"]=json!(status);
+    }
+    if let Some(step)=response["provider_error"]["model_step"].as_u64().filter(|s|(1..=100).contains(s)) {
+        receipt["error"]["model_step"]=json!(step);
+    }
+    append_observation(&mut receipt, driver, model, response);
+    receipt
 }
 
 /// A completed result here only means there is a parseable object candidate.
@@ -358,7 +529,20 @@ pub(crate) fn from_json_execution(
     receipt
 }
 
-fn append_observation(receipt: &mut Value, driver: &str, model: &str, response: &Value) {
+pub(crate) fn from_artifact_execution(offer: &Value, driver: &str, model: &str, response: &Value) -> Value {
+    if response["artifacts"].as_array().is_none_or(|items| items.is_empty()) {
+        let mut receipt=error_receipt(offer, "failed", "invalid_workspace_result", "validation", "operator_action");
+        append_observation(&mut receipt, driver, model, response);
+        return receipt;
+    }
+    let mut receipt = envelope(offer);
+    receipt["outcome"] = json!("completed");
+    receipt["result"] = json!({"artifacts":response["artifacts"]});
+    append_observation(&mut receipt, driver, model, response);
+    receipt
+}
+
+pub(crate) fn append_observation(receipt: &mut Value, driver: &str, model: &str, response: &Value) {
     receipt["provider_driver"] = json!(driver);
     receipt["model"] = json!(
         response["meta"]["model"]
@@ -366,6 +550,9 @@ fn append_observation(receipt: &mut Value, driver: &str, model: &str, response: 
             .filter(|m| !m.is_empty() && m.len() <= 256)
             .unwrap_or(model)
     );
+    if let Some(code)=response["exit_code"].as_u64().filter(|v|*v<=255) {
+        receipt["exit_code"]=json!(code);
+    }
     if let Some(ms) = response["duration_ms"].as_u64() {
         receipt["duration_ms"] = json!(ms.min(9_007_199_254_740_991));
     }
@@ -740,5 +927,35 @@ mod cli_policy_tests {
         bad["mode"] = json!("api_inference");
         assert!(p.prepare_json(&offer(&bad), 40).is_err());
         assert!(p.prepare_json(&offer(&request), 24).is_err());
+    }
+}
+
+#[cfg(test)]
+mod terminal_metadata_tests {
+    use super::*;
+    #[test]
+    fn failed_and_unknown_receipts_keep_observed_model_usage_and_exit_code() {
+        let offer=json!({"job_key":"job","attempt_id":"attempt","request_sha256":"a".repeat(64)});
+        for (outcome, code) in [("failed","incomplete_generation"),("unknown","worker_outcome_uncertain")] {
+            let response=json!({"outcome":outcome,"meta":{"model":"observed"},"usage":{"input_tokens":30,"output_tokens":5,"cache_read_input_tokens":10},"exit_code":1});
+            let receipt=from_execution(&offer,"codex","requested",&response);
+            assert_eq!(receipt["error"]["code"],code);
+            assert_eq!(receipt["model"],"observed");
+            assert_eq!(receipt["usage"]["input_tokens"],30);
+            assert_eq!(receipt["usage"]["cached_input_tokens"],10);
+            assert_eq!(receipt["exit_code"],1);
+        }
+    }
+
+    #[test]
+    fn typed_provider_metadata_preserves_only_valid_fields_and_conservative_recovery() {
+        let offer=json!({"job_key":"job","attempt_id":"attempt","request_sha256":"a".repeat(64)});
+        let response=json!({"outcome":"failed","provider_error":{"code":"model_unavailable","category":"provider","recovery":"operator_action","http_status":404,"model_step":2,"message":"private body"},"usage":{"input_tokens":32}});
+        let receipt=from_execution(&offer,"openai","requested",&response);
+        assert_eq!(receipt["error"]["code"],"model_unavailable");
+        assert_eq!(receipt["error"]["http_status"],404);
+        assert_eq!(receipt["error"]["model_step"],2);
+        assert_eq!(receipt["usage"]["input_tokens"],32);
+        assert!(receipt["error"].get("message").is_none());
     }
 }

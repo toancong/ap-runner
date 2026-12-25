@@ -27,7 +27,8 @@
       "properties": {
         "path": {"$ref": "#/$defs/relative_path"},
         "sha256": {"$ref": "#/$defs/sha256"},
-        "bytes": {"$ref": "#/$defs/uint"}
+        "bytes": {"$ref": "#/$defs/uint"},
+        "content_type": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$"}
       }
     },
     "artifacts": {
@@ -45,8 +46,10 @@
           "required": ["type", "ref"],
           "properties": {
             "type": {"enum": ["local_profile", "lease_reference"]},
-            "ref": {"$ref": "#/$defs/identifier"}
-          }
+            "ref": {"$ref": "#/$defs/identifier"},
+            "profile": {"$ref": "#/$defs/identifier"}
+          },
+          "allOf": [{"if":{"properties":{"type":{"const":"local_profile"}}},"then":{"not":{"required":["profile"]}}}]
         }
       }
     },
@@ -103,6 +106,7 @@
         "limits": {"$ref": "#/$defs/limits"},
         "output": {"$ref": "#/$defs/output_contract"},
         "workspace": {"$ref": "#/$defs/workspace"},
+        "receipt_details": {"type":"boolean"},
         "tool_grant_refs": {
           "type": "array", "maxItems": 256, "uniqueItems": true,
           "items": {"$ref": "#/$defs/identifier"}
@@ -217,6 +221,7 @@
         "provider_driver": {"$ref": "#/$defs/identifier"},
         "model": {"type": "string", "minLength": 1, "maxLength": 256},
         "duration_ms": {"$ref": "#/$defs/uint"},
+        "exit_code": {"type":"integer","minimum":0,"maximum":255},
         "usage": {
           "allOf": [
             {"$ref": "#/$defs/usage"},

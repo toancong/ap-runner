@@ -222,3 +222,54 @@ fn bounded_diagnostic_can_reserve_absent_cli_only_as_serial_never_parallel() {
     let _permit=reserve_profiles(&state,&[p]).unwrap();
     assert!(subscription_lock(&state,"missing-test-cli","codex").is_err());
 }
+
+#[tokio::test]
+async fn nonzero_cli_exit_is_typed_without_leaking_output() {
+    let mut cmd=tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c","printf private-output; exit 23"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null()).process_group(0).kill_on_drop(true);
+    let error=super::capture_command(&mut cmd,b"").await.unwrap_err();
+    assert_eq!(error.downcast_ref::<crate::managed_jail::ExecutionExit>().and_then(|e|e.code),Some(23));
+    assert!(!error.to_string().contains("private-output"));
+}
+
+#[tokio::test]
+async fn native_stream_process_preserves_terminal_usage_after_large_tool_trace() {
+    let dir=tempfile::tempdir().unwrap();
+    let script=dir.path().join("native.py");
+    fs::write(&script,r#"
+import json,sys
+def event(value):
+    print(json.dumps(value),flush=True)
+event({"type":"thread.started","thread_id":"fixture"})
+event({"type":"turn.started"})
+for n in range(20):
+    event({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"x"*100000}})
+event({"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":7,"output_tokens":3}})
+"#).unwrap();
+    let profile=Profile {driver:"codex".into(),executable:script,home:dir.path().into(),version:"fixture".into(),tool_domains:vec![]};
+    let invocation=Invocation{profile:&profile,scratch:dir.path(),transport:Transport::Fixture,_agy_config_guard:None};
+    let result=codex::native_agent(&invocation,&[]).await.unwrap();
+    assert_eq!(result["outcome"],"completed");
+    assert_eq!(result["usage"]["cache_read_input_tokens"],7);
+    assert!(result.to_string().len()<512,"raw tool trace must not enter result");
+}
+
+#[tokio::test]
+async fn native_process_nonzero_exit_keeps_terminal_json_without_leaking_body() {
+    let dir=tempfile::tempdir().unwrap();
+    let script=dir.path().join("native.py");
+    fs::write(&script,r#"
+import json,sys
+print(json.dumps({"type":"result","is_error":True,"subtype":"error_during_execution","api_error_status":401,"result":"private upstream body"}))
+sys.exit(1)
+"#).unwrap();
+    let profile=Profile{driver:"claude".into(),executable:script,home:dir.path().into(),version:"fixture".into(),tool_domains:vec![]};
+    let invocation=Invocation{profile:&profile,scratch:dir.path(),transport:Transport::Fixture,_agy_config_guard:None};
+    let (status,bytes)=invocation.capture_observed(&[],b"").await.unwrap();
+    let result=headless::claude_observation(&decode(&bytes).unwrap(),"fixture",status.code().unwrap());
+    assert_eq!(result["provider_error"]["category"],"auth");
+    assert_eq!(result["exit_code"],1);
+    assert!(!result.to_string().contains("private"));
+}

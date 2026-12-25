@@ -2,6 +2,7 @@
 use crate::state::State;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::json;
 use std::fmt;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::collections::HashSet;
@@ -222,7 +223,7 @@ impl fmt::Display for ControllerError {
 
 impl std::error::Error for ControllerError {}
 
-fn validate_transport_url(url: &Url) -> Result<()> {
+pub(crate) fn validate_transport_url(url: &Url) -> Result<()> {
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host == "localhost",
         Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
@@ -1051,6 +1052,7 @@ impl Client {
         let durable = if record.receipt().is_some() {
             record
         } else {
+            let attempt_started=std::time::Instant::now();
             let request = crate::controller_jobs::parse_unique(
                 claim.offer["request_json"]
                     .as_str()
@@ -1061,7 +1063,8 @@ impl Client {
             let json_output = output.unwrap_or(request["output"]["kind"] != "text");
             ensure!(output.is_none_or(|json| request["output"]["kind"] == if json { "json" } else { "text" }),
                 "pending job requires a different controller command");
-            let receipt = if has_probe_start(store.state.root(), record.id())? {
+            let started_before=has_probe_start(store.state.root(), record.id())?;
+            let mut receipt = if started_before {
                 error_receipt(
                     &claim.offer,
                     "unknown",
@@ -1084,7 +1087,9 @@ impl Client {
                 let original_remaining = claim
                     .lease_expires_at
                     .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-                let active_lease = if json_output {
+                let renewable_text = output.is_none() && !json_output
+                    && !crate::controller_probe::legacy_text_probe(&request);
+                let active_lease = if json_output || renewable_text {
                     let renewal = tokio::time::timeout(
                         Duration::from_secs(original_remaining),
                         self.renew_active_lease(
@@ -1102,7 +1107,12 @@ impl Client {
                             revision,
                             remaining,
                         } => Some((revision, remaining)),
-                        LeaseUpdate::Stop => {
+                        stop @ (LeaseUpdate::Stop | LeaseUpdate::Cancel) => {
+                            // Persist an authoritative terminal marker even if
+                            // execution never started, so a stale re-offer is
+                            // not eligible for execution after restart.
+                            let code=if matches!(stop,LeaseUpdate::Cancel) {"controller_cancelled_before_execution"} else {"controller_fenced_before_execution"};
+                            ledger.commit_receipt(&scope, &error_receipt(&claim.offer,"failed",code,"permission","never"))?;
                             outbox.clear(alias)?;
                             anyhow::bail!("controller fenced the claim before execution")
                         }
@@ -1145,12 +1155,22 @@ impl Client {
                                     return fixture.execute(&job).await;
                                 }
                                 if request["mode"] == "cli_agent" {
-                                    crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"], reservation.as_ref().context("missing execution reservation")?).await
+                                    let reservation = reservation.as_ref().context("missing execution reservation")?;
+                                    if request.get("input_artifacts").is_some() || request["output"]["kind"] == "artifacts"
+                                        || request.get("tool_grant_refs").is_some() || request["output"]["kind"]=="text" {
+                                        Box::pin(self.execute_artifact_workspace(store, alias, &base, cache, &registration,
+                                            &claim, &job, &policy, &request, reservation)).await
+                                    } else {
+                                        crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"], reservation).await
+                                    }
                                 } else if policy.cli_driver() {
-                                    crate::cli_inference::execute(
-                                        store.state.root(), &job, policy.driver,
-                                        &request["output"]["json_schema"], reservation.as_ref().context("missing execution reservation")?,
-                                    ).await
+                                    let schema=if request["output"]["kind"]=="text" { crate::controller_probe::text_schema() }
+                                        else { request["output"]["json_schema"].clone() };
+                                    crate::cli_inference::execute(store.state.root(), &job, policy.driver,
+                                        &schema, reservation.as_ref().context("missing execution reservation")?).await
+                                } else if request["provider"]["resolution"]["type"]=="lease_reference"
+                                    || request.get("tool_grant_refs").and_then(serde_json::Value::as_array).is_some_and(|v| !v.is_empty()) {
+                                    Box::pin(self.execute_remote_api(store, alias, &base, cache, &registration, &claim, &job, &policy, &request)).await
                                 } else {
                                     execute_once(store.state.root(), &job, policy.driver).await
                                 }
@@ -1165,20 +1185,27 @@ impl Client {
                                 }
                             }).await;
                             let execution = match supervised {
-                                GuardState::Finished(result) => result,
+                                GuardState::Finished(result) => {
+                                    if policy.cli_driver() && request["output"]["kind"]=="text" {
+                                        result.map(crate::controller_probe::unwrap_cli_text)
+                                    } else { result }
+                                },
                                 GuardState::Uncertain => Err(anyhow::anyhow!("lease or provider outcome uncertain")),
-                                GuardState::Stopped => {
-                                    let fenced = error_receipt(&claim.offer, "unknown", "controller_fenced", "outcome_uncertain", "unknown");
+                                GuardState::TimedOut => Ok(json!({"outcome":"unknown","error":"execution_timeout"})),
+                                GuardState::LeaseExpired => Ok(json!({"outcome":"unknown","error":"lease_expired"})),
+                                stop @ (GuardState::Stopped | GuardState::Cancelled) => {
+                                    let code=if matches!(stop,GuardState::Cancelled) {"controller_cancelled"} else {"controller_fenced"};
+                                    let mut fenced = error_receipt(&claim.offer, "unknown", code, "outcome_uncertain", "unknown");
+                                    crate::controller_probe::append_observation(&mut fenced, policy.driver, policy.model,
+                                        &json!({"duration_ms":attempt_started.elapsed().as_millis().min(9_007_199_254_740_991) as u64}));
                                     ledger.commit_receipt(&scope, &fenced)?;
                                     outbox.clear(alias)?;
                                     anyhow::bail!("controller fenced the running claim");
                                 }
                             };
                             match execution {
-                                Ok(response) if response["agent_error"] == "managed_agent_unavailable" =>
-                                    error_receipt(&claim.offer, "failed", "managed_agent_unavailable", "runtime", "operator_action"),
-                                Ok(response) if response["agent_error"] == "invalid_workspace_result" =>
-                                    error_receipt(&claim.offer, "failed", "invalid_workspace_result", "validation", "operator_action"),
+                                Ok(response) if request["output"]["kind"] == "artifacts" && response["outcome"] == "completed" =>
+                                    crate::controller_probe::from_artifact_execution(&claim.offer, policy.driver, policy.model, &response),
                                 Ok(response) if json_output => from_json_execution(
                                     &claim.offer,
                                     policy.driver,
@@ -1191,13 +1218,19 @@ impl Client {
                                     policy.model,
                                     &response,
                                 ),
-                                Err(_) => error_receipt(
-                                    &claim.offer,
-                                    "unknown",
-                                    "worker_outcome_uncertain",
-                                    "outcome_uncertain",
-                                    "unknown",
-                                ),
+                                Err(error) => {
+                                    let mut receipt=error_receipt(&claim.offer,"unknown","worker_outcome_uncertain","outcome_uncertain","unknown");
+                                    let mut observed=json!({});
+                                    if let Some(code)=error.downcast_ref::<crate::managed_jail::ExecutionExit>().and_then(|e|e.code) {
+                                        observed["exit_code"]=json!(code);
+                                    }
+                                    if let Some(ControllerError::Rejected(status))=error.downcast_ref::<ControllerError>() {
+                                        receipt["error"]["code"]=json!("controller_request_rejected");
+                                        receipt["error"]["http_status"]=json!(status);
+                                    }
+                                    crate::controller_probe::append_observation(&mut receipt, policy.driver, policy.model, &observed);
+                                    receipt
+                                },
                             }
                         }
                     },
@@ -1210,6 +1243,17 @@ impl Client {
                     ),
                 }
             };
+            // Duration measures this observed attempt including setup and
+            // transfers, not the time since a historical crash.
+            if !started_before {
+                receipt["duration_ms"]=json!(attempt_started.elapsed().as_millis().min(9_007_199_254_740_991) as u64);
+            }
+            // Exit code is additive only on a new explicitly understood
+            // execution contract. Legacy strict receipt decoders remain valid.
+            let details=request["receipt_details"]==true || request.get("input_artifacts").is_some()
+                || request.get("tool_grant_refs").is_some() || request["output"]["kind"]=="artifacts"
+                || request["provider"]["resolution"]["type"]=="lease_reference";
+            if !details { receipt.as_object_mut().unwrap().remove("exit_code"); }
             ledger.commit_receipt(&scope, &receipt)?
         };
         drop(reservation);
@@ -1237,6 +1281,172 @@ impl Client {
         ReceiptAck::decode(&ack)?;
         outbox.clear(alias)?;
         Ok(true)
+    }
+
+    /// Only exact active controller identity may receive tool or credential requests.
+    #[allow(clippy::too_many_arguments)]
+    async fn lease_post(&self, store:&Store, alias:&str, base:&Url, cache:&AliasSession,
+        registration:&str, claim:&crate::controller_probe::PendingProbe, endpoint:&str,
+        payload:serde_json::Value) -> Result<serde_json::Value> {
+        ensure!(matches!(endpoint,"tools/catalog" | "tools/dispatch" | "credential/resolve"), "unexpected lease endpoint");
+        let session=self.alias_session(store, alias, cache, Some(registration), Some(base)).await?;
+        let body=json!({"version":1,"registration_id":registration,"lease_token":claim.lease_token,
+            "job_key":claim.offer["job_key"],"attempt_id":claim.offer["attempt_id"],
+            "request_sha256":claim.offer["request_sha256"],"payload":payload});
+        let raw=self.post_bytes_timeout(base.join(endpoint)?,&body,Some(&session.access_token), 1024*1024,Some(Duration::from_secs(300))).await?;
+        crate::controller_jobs::parse_unique(std::str::from_utf8(&raw)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_remote_api(&self, store:&Store, alias:&str, base:&Url, cache:&AliasSession,
+        registration:&str, claim:&crate::controller_probe::PendingProbe, job:&crate::execution::Job,
+        policy:&crate::controller_probe::ProbePolicy<'_>, request:&serde_json::Value) -> Result<serde_json::Value> {
+        let resolved=if request["provider"]["resolution"]["type"]=="lease_reference" {
+            let reference=request["provider"]["resolution"]["ref"].as_str().context("missing credential reference")?;
+            let Ok(profile)=crate::controller_probe::lease_profile(&store.state,&job.provider,policy.driver) else {
+                return Ok(json!({"outcome":"failed","agent_error":"credential_resolution_denied"}));
+            };
+            let Ok(response)=self.lease_post(store,alias,base,cache,registration,claim,"credential/resolve",
+                json!({"credential_ref":reference,"profile":job.provider,"driver":policy.driver,"model":job.model})).await else {
+                return Ok(json!({"outcome":"failed","agent_error":"credential_resolution_denied"}));
+            };
+            let Ok(profile)=crate::controller_probe::resolve_lease_profile(profile,&response,reference,unix_now()?,job.timeout) else {
+                return Ok(json!({"outcome":"failed","agent_error":"credential_resolution_denied"}));
+            };
+            Some(profile)
+        } else { None };
+        let refs:Vec<String>=serde_json::from_value(request.get("tool_grant_refs").cloned().unwrap_or(json!([])))?;
+        if refs.is_empty() { return crate::controller_probe::execute_api(store.state.root(),job,policy.driver,None,resolved).await; }
+        let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",
+            json!({"grant_refs":refs})).await?;
+        let mut catalog=crate::bridge::GrantedCatalog::decode(&catalog,&refs)?;
+        let socket_dir=crate::managed_jail::private_scratch("runner-tool-bridge-")?;
+        let Ok(listener)=tokio::net::UnixListener::bind(socket_dir.path().join("control.sock")) else {
+            return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+        };
+        let mut job=job.clone();
+        job.tools=catalog.definitions();
+        job.validate()?;
+        // The broker and isolated worker are both dropped by the enclosing
+        // lease supervisor. The untrusted sandbox cannot invoke arbitrary URLs.
+        let work=crate::controller_probe::execute_api(store.state.root(),&job,policy.driver,Some(socket_dir.path()),resolved);
+        let response={
+            let broker=catalog.serve(&listener, |payload| async move {
+                let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload).await?;
+                ensure!(response["version"]==1 && response.as_object().is_some_and(|m|m.len()==2)
+                    && response.get("result").is_some(),"invalid tool dispatch response");
+                Ok(response["result"].clone())
+            });
+            tokio::select! {
+                biased;
+                result=broker=>Ok(json!({"outcome":"approval_required","approval_ref":result?})),
+                result=work=>result,
+            }?
+        };
+        ensure!(!catalog.tool_in_flight,"provider exited during an uncertain controller tool action");
+        Ok(response)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_native_tools(&self, store:&Store, alias:&str, base:&Url,
+        cache:&AliasSession, registration:&str, claim:&crate::controller_probe::PendingProbe,
+        job:&crate::execution::Job, policy:&crate::controller_probe::ProbePolicy<'_>,
+        request:&serde_json::Value, workspace:&Path, reservation:&crate::cli_inference::SubscriptionGuard) -> Result<serde_json::Value> {
+        let refs:Vec<String>=serde_json::from_value(request["tool_grant_refs"].clone())?;
+        let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",json!({"grant_refs":refs})).await?;
+        let mut catalog=crate::bridge::GrantedCatalog::decode_native(&catalog,&refs)?;
+        let socket_dir=crate::managed_jail::private_scratch("runner-native-bridge-")?;
+        let Ok(listener)=tokio::net::UnixListener::bind(socket_dir.path().join("control.sock")) else {
+            return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
+        };
+        let mut job=job.clone();
+        job.tools=catalog.definitions();
+        let response={
+            let work=crate::cli_agent::execute_workspace(store.state.root(),&job,policy.driver,request,workspace,Some(socket_dir.path()),reservation);
+            let broker=catalog.serve(&listener, |payload| async move {
+                let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload).await?;
+                ensure!(response["version"]==1 && response.as_object().is_some_and(|m|m.len()==2)
+                    && response.get("result").is_some(),"invalid tool dispatch response");
+                Ok(response["result"].clone())
+            });
+            tokio::select! {
+                // Poll broker first so a captured approval cannot be discarded
+                // in favor of a concurrently completed provider result.
+                biased;
+                result=broker=>Ok(json!({"outcome":"approval_required","approval_ref":result?})),
+                result=work=>result,
+            }?
+        };
+        ensure!(!catalog.tool_in_flight,"provider exited during an uncertain controller tool action");
+        if response["outcome"]=="completed" && !catalog.catalog_seen {
+            // A native provider that silently skipped MCP cannot claim this
+            // capability. A provider invocation may have occurred, so this
+            // is not an automatic retry-safe outcome.
+            return Ok(crate::controller_probe::agent_failure(response, "native_tool_bridge_unverified"));
+        }
+        Ok(response)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_artifact_workspace(&self, store:&Store, alias:&str, base:&Url,
+        cache:&AliasSession, registration:&str, claim:&crate::controller_probe::PendingProbe,
+        job:&crate::execution::Job, policy:&crate::controller_probe::ProbePolicy<'_>,
+        request:&serde_json::Value, reservation:&crate::cli_inference::SubscriptionGuard) -> Result<serde_json::Value> {
+        // Both transfers remain within the supervised attempt. The sandbox
+        // receives only a fresh workspace, never controller credentials.
+        let limits = crate::artifact_transfer::Limits::from_env()?;
+        let workspace = crate::managed_jail::private_scratch("runner-artifact-")?;
+        let input = workspace.path().join("input");
+        let output = workspace.path().join("output");
+        std::fs::create_dir(&input)?;
+        std::fs::create_dir(&output)?;
+        let session = self.alias_session(store, alias, cache, Some(registration), Some(base)).await?;
+        let transfer = crate::artifact_transfer::Transfer { client:&self.0, base,
+            registration, access:&session.access_token, lease:&claim.lease_token,
+            offer:&claim.offer, limits:&limits };
+        let mut remaining = limits.bytes;
+        let inputs = request.get("input_artifacts").cloned().unwrap_or(json!([]));
+        let manifests: Vec<crate::artifact_transfer::Manifest> = serde_json::from_value(inputs)?;
+        for manifest in &manifests {
+            remaining = remaining.checked_sub(manifest.bytes).context("input artifacts exceed limit")?;
+            if let Err(error)=transfer.download(&input, manifest).await {
+                let mut result=json!({"outcome":"failed","agent_error":"artifact_transfer_failed"});
+                if let Some(status)=crate::artifact_transfer::rejected_status(&error) {result["error_http_status"]=json!(status);}
+                return Ok(result);
+            }
+        }
+        let response=if request.get("tool_grant_refs").and_then(serde_json::Value::as_array).is_some_and(|v|!v.is_empty()) {
+            Box::pin(self.execute_native_tools(store,alias,base,cache,registration,claim,job,policy,request,workspace.path(),reservation)).await?
+        } else {
+            crate::cli_agent::execute_workspace(store.state.root(),job,policy.driver,request,workspace.path(),None,reservation).await?
+        };
+        if response["outcome"] != "completed" || request["output"]["kind"] != "artifacts" { return Ok(response); }
+        let Some(paths) = request["output"]["artifact_paths"].as_array() else { anyhow::bail!("missing artifact paths") };
+        // Validate all files before sending any. Access is refreshed after execution.
+        let mut outputs = Vec::new();
+        let mut remaining = limits.bytes;
+        for path in paths {
+            let path = path.as_str().context("invalid output path")?;
+            let Ok((manifest, file)) = crate::artifact_transfer::collect(&output, path, remaining).await else {
+                return Ok(crate::controller_probe::agent_failure(response, "invalid_workspace_result"));
+            };
+            remaining -= manifest.bytes;
+            outputs.push((manifest, file));
+        }
+        let session = self.alias_session(store, alias, cache, Some(registration), Some(base)).await?;
+        let transfer = crate::artifact_transfer::Transfer { access:&session.access_token, ..transfer };
+        let mut delivered = Vec::new();
+        for (manifest, file) in outputs {
+            if let Err(error)=transfer.upload(&manifest, file).await {
+                let mut result=crate::controller_probe::agent_failure(response, "artifact_transfer_failed");
+                if let Some(status)=crate::artifact_transfer::rejected_status(&error) {result["error_http_status"]=json!(status);}
+                return Ok(result);
+            }
+            delivered.push(manifest);
+        }
+        let mut response = response;
+        response["artifacts"] = serde_json::to_value(delivered)?;
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1282,7 +1492,8 @@ impl Client {
                         response.lease_expires_at.unwrap_or(at).saturating_sub(at),
                     ),
                 },
-                LeaseAction::Cancel | LeaseAction::Fence => LeaseUpdate::Stop,
+                LeaseAction::Cancel => LeaseUpdate::Cancel,
+                LeaseAction::Fence => LeaseUpdate::Stop,
             };
         }
         LeaseUpdate::Unavailable
@@ -1299,11 +1510,12 @@ impl Client {
     }
 
     async fn post_bytes<T: Serialize>(
-        &self,
-        endpoint: Url,
-        body: &T,
-        access: Option<&str>,
-        max_body: usize,
+        &self, endpoint: Url, body: &T, access: Option<&str>, max_body: usize,
+    ) -> Result<Vec<u8>> {
+        self.post_bytes_timeout(endpoint,body,access,max_body,None).await
+    }
+    async fn post_bytes_timeout<T: Serialize>(
+        &self, endpoint: Url, body: &T, access: Option<&str>, max_body: usize, timeout:Option<Duration>,
     ) -> Result<Vec<u8>> {
         // Recheck every final endpoint before attaching credentials.
         validate_transport_url(&endpoint)?;
@@ -1315,6 +1527,7 @@ impl Client {
         if let Some(access) = access {
             request = request.bearer_auth(access);
         }
+        if let Some(timeout) = timeout { request = request.timeout(timeout); }
         let mut response = request
             .send()
             .await
@@ -1497,6 +1710,68 @@ mod url_tests {
         let (_guard, path) = store.locked("test").unwrap();
         let binding: Binding = State::read(&path).unwrap();
         assert!(binding.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn lease_catalog_dispatch_and_credential_use_exact_authenticated_scope() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let now=unix_now().unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=controller_url(&format!("http://{}/runner/v1/",listener.local_addr().unwrap())).unwrap();
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("state");
+        let store=Store::open(&root).unwrap();
+        let session=Session{version:1,registration_id:"registration-a".into(),credential_generation:1,
+            token_type:"Bearer".into(),access_token:"access-fixture".into(),refresh_token:"refresh-fixture".into(),
+            access_expires_at:now+600,refresh_expires_at:now+3600};
+        store.enroll("a",base.as_str(),&session).unwrap();
+        let cache=AliasSession::new(Some(session));
+        let offer=json!({"version":1,"type":"job_offer","job_key":"job","attempt_id":"attempt","request_sha256":"a".repeat(64),"request_json":"{}"});
+        let outbox=crate::controller_probe::ProbeOutbox::open(&root).unwrap();
+        outbox.save("a","registration-a",&offer,"lease-fixture",now+120).unwrap();
+        let claim=outbox.load("a","registration-a").unwrap().unwrap();
+        let server=tokio::spawn(async move {
+            for (endpoint,payload,response) in [
+                ("tools/catalog",json!({"grant_refs":["grant"]}),json!({"version":1,"definitions":[]})),
+                ("tools/dispatch",json!({"method":"tool","grant_ref":"grant","params":{"name":"change","call_id":"call","arguments":{}}}),
+                    json!({"version":1,"result":{"outcome":"approval_required","approval_ref":"review"}})),
+                ("credential/resolve",json!({"credential_ref":"opaque","profile":"profile","driver":"fixture","model":"model"}),
+                    json!({"version":1,"credential_ref":"opaque","key":"synthetic-credential","expires_at":now+120})),
+            ] {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let mut headers=Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte=[0u8;1];socket.read_exact(&mut byte).await.unwrap();headers.push(byte[0]);
+                    assert!(headers.len()<8192);
+                }
+                let headers=String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with(&format!("post /runner/v1/{endpoint} ")));
+                assert!(headers.contains("authorization: bearer access-fixture"));
+                let n=headers.lines().find_map(|s|s.strip_prefix("content-length: ")).unwrap().parse::<usize>().unwrap();
+                let mut bytes=vec![0;n];socket.read_exact(&mut bytes).await.unwrap();
+                let value:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value,json!({"version":1,"registration_id":"registration-a","lease_token":"lease-fixture","job_key":"job",
+                    "attempt_id":"attempt","request_sha256":"a".repeat(64),"payload":payload}));
+                let body=response.to_string();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+        });
+        let client=Client::new().unwrap();
+        let c=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"tools/catalog",json!({"grant_refs":["grant"]})).await.unwrap();
+        assert_eq!(c["version"],1);
+        let a=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"tools/dispatch",json!({"method":"tool","grant_ref":"grant","params":{"name":"change","call_id":"call","arguments":{}}})).await.unwrap();
+        assert_eq!(a["result"]["approval_ref"],"review");
+        let key=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"credential/resolve",json!({"credential_ref":"opaque","profile":"profile","driver":"fixture","model":"model"})).await.unwrap();
+        assert_eq!(key["key"],"synthetic-credential");
+        assert!(client.lease_post(&store,"a",&base,&cache,"another-registration",&claim,"tools/catalog",json!({})).await.is_err());
+        assert!(client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"../arbitrary",json!({})).await.is_err());
+        server.await.unwrap();
+        for path in std::fs::read_dir(&root).unwrap().flatten() {
+            if path.path().is_file() {
+                assert!(!std::fs::read_to_string(path.path()).unwrap_or_default().contains("synthetic-credential"));
+            }
+        }
     }
 
 }
