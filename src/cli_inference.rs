@@ -538,6 +538,7 @@ pub(crate) fn direct_agent_compatible(profile: &Profile) -> bool {
 }
 
 pub(crate) struct NativePreflight {
+    pub(crate) version: String,
     pub(crate) authenticated: bool,
     pub(crate) local_boundary: bool,
 }
@@ -558,13 +559,13 @@ pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Resul
         let tool_network = gateway_tool_network.context("Unavailable: missing native CLI gateway policy.")?;
         crate::cli_agent::gateway_preflight(&invocation, driver, &profile.version, tool_network)
             .await.context("Unavailable: check the gateway driver, native sandbox and tool-network policy.")?;
-        return Ok(NativePreflight {authenticated: false, local_boundary: driver == "codex"});
+        return Ok(NativePreflight {version: profile.version.clone(), authenticated: false, local_boundary: driver == "codex"});
     }
     ensure!(direct_agent_compatible(&profile), "Unavailable: validate the installed native CLI version and dedicated managed account directory.");
     preflight(&invocation, true).await?;
     // This check intentionally does not claim a successful nested workspace
     // tool turn for providers without a quota-free native sandbox canary.
-    Ok(NativePreflight { authenticated: true, local_boundary: driver == "codex" })
+    Ok(NativePreflight { version: profile.version.clone(), authenticated: true, local_boundary: driver == "codex" })
 }
 
 async fn check_codex_session(p: &Invocation<'_>) -> Result<()> {

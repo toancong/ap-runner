@@ -48,6 +48,10 @@ sudo python3 -I deploy/managed_setup.py apply --install-service \
   --runner-binary /opt/ap-runner/current/ap-runner
 ```
 
+The release also publishes the updater, acceptance helper and SHA256SUMS as individually
+attested assets. Verify the approved digest and signed source/workflow/tag identity
+of each helper before using it instead of a trusted reviewed checkout.
+
 The unit is root-controlled; the Runner user must not be able to modify
 release files, the updater, or the unit.
 
@@ -102,6 +106,13 @@ worker is confirmed stopped and its state is settled, keep `current` pointed
 at the old release, clear the exited unit and start that same release.
 Retry the upgrade while it is running. If work is still unsettled, stop here
 and do not clear state or force-stop a drain that may yet complete.
+
+Before drain the updater checks both verified binary digests and the state reader/writer
+contract. Re-prepare a prior binary from its original approved release if its verification
+record is absent. If upgrading from a binary without the state-format command, review
+the on-disk compatibility and explicitly use `--legacy-state-compatible` (one-way,
+no automatic rollback). For a normal upgrade the destination must read the previous
+format, and for rollback the prior binary must also read the destination format.
 
 After a clean drain, selection is atomic. The existing enrollment and receipt
 state stays in place. Automatic rollback is opt-in with

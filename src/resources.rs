@@ -191,3 +191,43 @@ async fn growing_workspace_interrupts_owned_attempt_instead_of_returning_success
     }).await;
     assert!(result.is_err() && flag.load(Ordering::Acquire));
 }
+
+fn cpu_ticks()->Option<(u64,u64)> {
+    let stat=fs::read_to_string("/proc/stat").ok()?;
+    let line=stat.lines().next()?.strip_prefix("cpu ")?;
+    let values=line.split_whitespace().take(8).map(str::parse::<u64>).collect::<std::result::Result<Vec<_>,_>>().ok()?;
+    if values.len()<5 {return None;}
+    let total=values.iter().try_fold(0u64,|total,n|total.checked_add(*n))?;
+    Some((total,values[3].checked_add(values[4])?))
+}
+
+fn disk_snapshot(path:&Path)->Option<serde_json::Value> {
+    let path=std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut info=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe{libc::statvfs(path.as_ptr(),info.as_mut_ptr())}!=0{return None;}
+    let info=unsafe{info.assume_init()};
+    Some(serde_json::json!({"total_bytes":info.f_blocks.saturating_mul(info.f_frsize),
+        "used_bytes":info.f_blocks.saturating_sub(info.f_bfree).saturating_mul(info.f_frsize),
+        "available_bytes":info.f_bavail.saturating_mul(info.f_frsize)}))
+}
+
+fn host_memory()->Option<serde_json::Value> {
+    let info=fs::read_to_string("/proc/meminfo").ok()?;
+    let value=|key:&str|info.lines().find_map(|line|line.strip_prefix(key))
+        .and_then(|line|line.split_whitespace().next())?.parse::<u64>().ok()?.checked_mul(1024);
+    let total=value("MemTotal:")?;
+    let free=value("MemAvailable:")?;
+    Some(serde_json::json!({"total_bytes":total,"available_bytes":free,"used_bytes":total.saturating_sub(free)}))
+}
+
+pub(crate) async fn status_snapshot(root:&Path)->serde_json::Value {
+    let first=cpu_ticks();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let busy=first.zip(cpu_ticks()).and_then(|((a,idle_a),(b,idle_b))|{
+        let elapsed=b.checked_sub(a).filter(|n|*n>0)?;
+        let idle=idle_b.checked_sub(idle_a)?;
+        Some((100.0*elapsed.saturating_sub(idle) as f64/elapsed as f64).clamp(0.0,100.0))
+    });
+    serde_json::json!({"scope":"host","cpu_busy_percent_sample":busy,"memory":host_memory(),
+        "state_disk":disk_snapshot(root),"scratch_disk":disk_snapshot(Path::new("/tmp"))})
+}

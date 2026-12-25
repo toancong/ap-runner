@@ -18,6 +18,7 @@ pub mod controller_transport;
 pub mod execution;
 mod state;
 mod resources;
+mod observability;
 mod managed_jail;
 mod managed_network;
 
