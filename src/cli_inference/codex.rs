@@ -700,7 +700,7 @@ mod credential_tests {
             tool_domains: vec![],
         };
         let scratch = tempfile::tempdir().unwrap();
-        let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job, None).unwrap();
+        let invocation = Invocation::with_jail(jail, &profile, scratch.path(), &job, None, false).unwrap();
         super::super::preflight(&invocation, false).await.expect("standalone credential boundary failed");
         // No login or model call: verify the actual RPC process path too.
         initialized_rpc(&invocation).await.expect("app-server credential boundary failed");

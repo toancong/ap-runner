@@ -130,8 +130,9 @@ impl<'a> Invocation<'a> {
         scratch: &'a Path,
         job: &Job,
         bridge_dir: Option<&Path>,
+        artifact_inputs: bool,
     ) -> Result<Self> {
-        jail.bind_rw(scratch, WORKSPACE)?;
+        jail.bind_workspace(scratch, artifact_inputs)?;
         if let Some(bridge)=bridge_dir {
             jail.bind_ro(&std::env::current_exe()?, "/runner-bin")?;
             jail.bind_ro(bridge, "/runner-bridge")?;
@@ -553,7 +554,7 @@ pub(crate) async fn doctor_native(root: &Path, job: &Job, driver: &str) -> Resul
     let direct = jail.public_internet();
     let gateway_tool_network = jail.gateway().map(|(_, tool_network)| tool_network);
     let scratch = managed_jail::private_scratch("runner-verify-")?;
-    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None)?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None, false)?;
     check_version(&invocation).await.context("Unavailable: check runtime libraries and revalidate the installed CLI version.")?;
     if !direct {
         let tool_network = gateway_tool_network.context("Unavailable: missing native CLI gateway policy.")?;
@@ -854,7 +855,7 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
         return Ok(missing_managed());
     }
     let scratch = managed_jail::private_scratch("runner-cli-")?;
-    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None)?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None, false)?;
     crate::resources::guard_workspace(scratch.path(), Box::pin(execute_with(&invocation, job, driver, schema))).await
 }
 

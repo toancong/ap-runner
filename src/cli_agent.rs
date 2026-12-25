@@ -208,7 +208,7 @@ async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, a
     if let Some(request) = artifact_request {
         descriptor["input_artifacts"] = request.get("input_artifacts").cloned().unwrap_or(json!([]));
         descriptor["output"] = request["output"].clone();
-        descriptor["artifact_rules"] = json!("Read declared input files beneath /workspace/input. For an artifacts output, write every declared output path beneath /workspace/output and write an empty JSON object to /workspace/result.json. Do not place credentials in output.");
+        descriptor["artifact_rules"] = json!("Read declared input files beneath the read-only /workspace/input. For an artifacts output, write every declared output path beneath /workspace/output and write an empty JSON object to /workspace/result.json. Do not place credentials in output.");
     }
     State::write(&scratch.join("request.json"), &descriptor)?;
     let direct = jail.public_internet();
@@ -243,7 +243,7 @@ async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, a
         jail.gateway().context("missing native CLI gateway policy")?
     };
     let gateway = gateway.to_owned();
-    let invocation = Invocation::with_jail(jail, &profile, scratch, job, bridge_dir)?;
+    let invocation = Invocation::with_jail(jail, &profile, scratch, job, bridge_dir, artifact_request.is_some())?;
     if !matches!(
         tokio::time::timeout(
             Duration::from_secs(15),
