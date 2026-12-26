@@ -136,6 +136,8 @@ impl<'a> Invocation<'a> {
         if let Some(bridge)=bridge_dir {
             jail.bind_ro(&std::env::current_exe()?, "/runner-bin")?;
             jail.bind_ro(bridge, "/runner-bridge")?;
+            let retrieved=bridge.join("retrieved");
+            if retrieved.is_dir() { jail.bind_ro(&retrieved,"/workspace/retrieved")?; }
         }
         let agy_config_guard = if profile.driver == "agy" {
             fs::create_dir(scratch.join(".agents"))?;
@@ -832,6 +834,11 @@ pub(crate) async fn cli_auth(root: &Path, name: &str, driver: &str, action: &str
 }
 
 pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value, _reservation: &SubscriptionGuard) -> Result<Value> {
+    execute_inputs(root, job, driver, schema, _reservation, None).await
+}
+
+pub(crate) async fn execute_inputs(root: &Path, job: &Job, driver: &str, schema: &Value, _reservation: &SubscriptionGuard,
+    attachments:Option<(&Path,&[crate::artifact_transfer::Manifest])>) -> Result<Value> {
     use crate::managed_network::Route;
     let route = match driver {
         "codex" => Route::CodexInference,
@@ -855,16 +862,23 @@ pub(crate) async fn execute(root: &Path, job: &Job, driver: &str, schema: &Value
         return Ok(missing_managed());
     }
     let scratch = managed_jail::private_scratch("runner-cli-")?;
-    let invocation = Invocation::with_jail(jail, &profile, scratch.path(), job, None, false)?;
-    crate::resources::guard_workspace(scratch.path(), Box::pin(execute_with(&invocation, job, driver, schema))).await
+    let (path, manifests) = attachments.unwrap_or((scratch.path(), &[]));
+    let invocation = Invocation::with_jail(jail, &profile, path, job, None, !manifests.is_empty())?;
+    crate::resources::guard_workspace(path, Box::pin(execute_with_inputs(&invocation, job, driver, schema, manifests))).await
 }
 
+#[cfg(test)]
 async fn execute_with(
     invocation: &Invocation<'_>,
     job: &Job,
     driver: &str,
     schema: &Value,
 ) -> Result<Value> {
+    execute_with_inputs(invocation, job, driver, schema, &[]).await
+}
+
+async fn execute_with_inputs(invocation:&Invocation<'_>, job:&Job,driver:&str,schema:&Value,
+    manifests:&[crate::artifact_transfer::Manifest]) -> Result<Value> {
     let start = Instant::now();
     ensure!(
         job.model
@@ -880,15 +894,20 @@ async fn execute_with(
     ) {
         return Ok(json!({"outcome":"failed","meta":{"model":job.model}}));
     }
-    let prompt = format!(
+    let mut prompt = format!(
         "{}\n\n{}\n\nKeep the JSON response within approximately {} output tokens.",
         job.instructions,
         job.input,
         job.max_tokens.unwrap_or(8192)
     );
+    let (text, media) = match crate::attachment_input::prepare(&invocation.scratch.join("input"), manifests, driver) {
+        Ok(inputs) => inputs,
+        Err(code) => return Ok(json!({"outcome":"failed","agent_error":code})),
+    };
+    prompt.push_str(&text);
     let mut result = match driver {
-        "claude" => headless::claude(invocation, job, schema, &prompt).await,
-        "codex" => codex::codex(invocation, job, schema, &prompt).await,
+        "claude" => headless::claude(invocation, job, schema, &prompt, &media).await,
+        "codex" => codex::codex(invocation, job, schema, &prompt, &media).await,
         _ => anyhow::bail!("unsupported CLI"),
     }?;
     result["duration_ms"] = json!(start.elapsed().as_millis() as u64);

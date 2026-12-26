@@ -1231,12 +1231,15 @@ impl Client {
                                 if let Some(fixture) = &self.1 {
                                     return fixture.execute(&job).await;
                                 }
-                                if request["mode"] == "cli_agent" {
+                                if request.get("input_artifacts").and_then(serde_json::Value::as_array).is_some_and(|v| !v.is_empty()) {
+                                    Box::pin(self.execute_artifact_workspace(store, alias, &base, cache, &registration,
+                                        &claim, &job, &policy, &request, reservation.as_ref(),counts.map(|(_,_,transferring)|transferring))).await
+                                } else if request["mode"] == "cli_agent" {
                                     let reservation = reservation.as_ref().context("missing execution reservation")?;
                                     if request.get("input_artifacts").is_some() || request["output"]["kind"] == "artifacts"
                                         || request.get("tool_grant_refs").is_some() || request["output"]["kind"]=="text" {
                                         Box::pin(self.execute_artifact_workspace(store, alias, &base, cache, &registration,
-                                            &claim, &job, &policy, &request, reservation,counts.map(|(_,_,transferring)|transferring))).await
+                                            &claim, &job, &policy, &request, Some(reservation),counts.map(|(_,_,transferring)|transferring))).await
                                     } else {
                                         crate::cli_agent::execute(store.state.root(), &job, policy.driver, &request["output"]["json_schema"], reservation).await
                                     }
@@ -1247,7 +1250,7 @@ impl Client {
                                         &schema, reservation.as_ref().context("missing execution reservation")?).await
                                 } else if request["provider"]["resolution"]["type"]=="lease_reference"
                                     || request.get("tool_grant_refs").and_then(serde_json::Value::as_array).is_some_and(|v| !v.is_empty()) {
-                                    Box::pin(self.execute_remote_api(store, alias, &base, cache, &registration, &claim, &job, &policy, &request)).await
+                                    Box::pin(self.execute_remote_api(store, alias, &base, cache, &registration, &claim, &job, &policy, &request, None)).await
                                 } else {
                                     execute_once(store.state.root(), &job, policy.driver).await
                                 }
@@ -1377,10 +1380,86 @@ impl Client {
         crate::controller_jobs::parse_unique(std::str::from_utf8(&raw)?)
     }
 
+    /// A successful controller tool receipt can authorize additional immutable
+    /// inputs for this attempt. No agent-supplied URL or host path is trusted.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool_inputs(&self, store:&Store, alias:&str, base:&Url, cache:&AliasSession,
+        registration:&str, claim:&crate::controller_probe::PendingProbe, payload:serde_json::Value,
+        retrieved:&Path, known:&std::sync::Mutex<std::collections::HashMap<String,(String,u64)>>, initial_bytes:u64, driver:&str, native:bool) -> Result<serde_json::Value> {
+        let is_tool=payload["method"]=="tool";
+        let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload).await?;
+        ensure!(response["version"]==1 && response.as_object().is_some_and(|m|m.len()==2)
+            && response.get("result").is_some(),"invalid tool dispatch response");
+        let mut result=response["result"].clone();
+        let Some(raw)=result.get("input_artifacts") else { return Ok(result); };
+        ensure!(is_tool && result.get("outcome").is_none() && result["rejected"]!=true && result["text"].is_string(),
+            "dynamic inputs require a successful granted tool result");
+        let manifests:Vec<crate::artifact_transfer::Manifest>=serde_json::from_value(raw.clone())?;
+        ensure!(!manifests.is_empty() && manifests.len()<=10,"invalid retrieved artifact count");
+        let mut seen=std::collections::HashSet::new();
+        let mut bytes=0u64;
+        for m in &manifests {
+            ensure!(crate::artifact_transfer::path_ok(&m.path) && seen.insert(m.path.as_str())
+                && matches!(m.content_type.as_deref(),Some("image/png"|"image/jpeg"|"image/webp"|"application/pdf")),
+                "invalid retrieved artifact descriptor");
+            bytes=bytes.checked_add(m.bytes).context("retrieved bytes overflow")?;
+        }
+        ensure!(bytes<=20*1024*1024,"retrieved artifact bytes exceed attempt limit");
+        let existing=known.lock().unwrap().clone();
+        let mut projected=existing.clone();
+        for manifest in &manifests {
+            if let Some(previous)=projected.insert(manifest.path.clone(),(manifest.sha256.clone(),manifest.bytes)) {
+                ensure!(previous==(manifest.sha256.clone(),manifest.bytes),"retrieved artifact identity changed");
+            }
+        }
+        let policy_cap=crate::resources::workspace_limit()?.min(if native {u64::MAX} else {32*1024*1024});
+        let available=policy_cap.saturating_sub(initial_bytes).min(20*1024*1024);
+        ensure!(projected.len()<=10 && projected.values().try_fold(0u64,|total,(_,bytes)|total.checked_add(*bytes)).is_some_and(|n| n<=available),
+            "retrieved inputs exceed attempt quota");
+        // Download into a private, unmounted directory until the full receipt
+        // has been validated. Already delivered files may be reused only after
+        // the current controller tool dispatch has authorized the same identity.
+        let staging=crate::managed_jail::private_scratch("runner-retrieved-stage-")?;
+        let limits=crate::artifact_transfer::Limits::from_env()?;
+        let session=self.alias_session(store,alias,cache,Some(registration),Some(base)).await?;
+        let transfer=crate::artifact_transfer::Transfer{client:&self.0,base,registration,
+            access:&session.access_token,lease:&claim.lease_token,offer:&claim.offer,limits:&limits};
+        let mut new_files=Vec::new();
+        for m in &manifests {
+            let root=if existing.contains_key(&m.path) { retrieved } else {
+                crate::observability::job_log(alias,registration,&claim.offer,"artifact_download");
+                transfer.download(staging.path(),m).await?;
+                new_files.push(m);
+                staging.path()
+            };
+            if let Err(code)=crate::attachment_input::prepare(root,std::slice::from_ref(m),if native {"openai"} else {driver}) {
+                return Ok(json!({"text":format!("Attachment retrieval failed: {code}. Select a compatible model or mode."),"rejected":true}));
+            }
+        }
+        // The mounted tree is writable only by this trusted parent, and input
+        // identity has already been checked before any new file is published.
+        for manifest in new_files {
+            let target=retrieved.join(&manifest.path);
+            std::fs::create_dir_all(target.parent().context("retrieved path has no parent")?)?;
+            ensure!(!target.try_exists()?,"retrieved artifact path collision");
+            std::fs::rename(staging.path().join(&manifest.path),target)?;
+        }
+        *known.lock().unwrap()=projected;
+        if native {
+            let mut text=result["text"].as_str().unwrap().to_owned();
+            for m in &manifests { text.push_str(&format!("\nVerified read-only input: /workspace/retrieved/{}",m.path)); }
+            result["text"]=json!(text);
+            // Native CLI reads exact local files using its own harness, not
+            // base64 transported as text or a controller-side inference loop.
+            result.as_object_mut().unwrap().remove("input_artifacts");
+        }
+        Ok(result)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_remote_api(&self, store:&Store, alias:&str, base:&Url, cache:&AliasSession,
         registration:&str, claim:&crate::controller_probe::PendingProbe, job:&crate::execution::Job,
-        policy:&crate::controller_probe::ProbePolicy<'_>, request:&serde_json::Value) -> Result<serde_json::Value> {
+        policy:&crate::controller_probe::ProbePolicy<'_>, request:&serde_json::Value, attachments:Option<(&Path, &[crate::artifact_transfer::Manifest])>) -> Result<serde_json::Value> {
         let resolved=if request["provider"]["resolution"]["type"]=="lease_reference" {
             let reference=request["provider"]["resolution"]["ref"].as_str().context("missing credential reference")?;
             let Ok(profile)=crate::controller_probe::lease_profile(&store.state,&job.provider,policy.driver) else {
@@ -1396,11 +1475,19 @@ impl Client {
             Some(profile)
         } else { None };
         let refs:Vec<String>=serde_json::from_value(request.get("tool_grant_refs").cloned().unwrap_or(json!([])))?;
-        if refs.is_empty() { return crate::controller_probe::execute_api(store.state.root(),job,policy.driver,None,resolved).await; }
+        if refs.is_empty() { return crate::controller_probe::execute_api_inputs(store.state.root(),job,policy.driver,None,resolved,attachments).await; }
         let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",
             json!({"grant_refs":refs})).await?;
         let mut catalog=crate::bridge::GrantedCatalog::decode(&catalog,&refs)?;
         let socket_dir=crate::managed_jail::private_scratch("runner-tool-bridge-")?;
+        let retrieved=socket_dir.path().join("retrieved");
+        std::fs::create_dir(&retrieved)?;
+        let retrieved=&retrieved;
+        let known=std::sync::Mutex::new(std::collections::HashMap::new());
+        let known=&known;
+        let initial_bytes=request.get("input_artifacts").and_then(serde_json::Value::as_array)
+            .map_or(Some(0u64),|inputs|inputs.iter().try_fold(0u64,|total,m|total.checked_add(m["bytes"].as_u64()?)))
+            .context("invalid initial attachment bytes")?;
         let Ok(listener)=tokio::net::UnixListener::bind(socket_dir.path().join("control.sock")) else {
             return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
         };
@@ -1409,13 +1496,10 @@ impl Client {
         job.validate()?;
         // The broker and isolated worker are both dropped by the enclosing
         // lease supervisor. The untrusted sandbox cannot invoke arbitrary URLs.
-        let work=crate::controller_probe::execute_api(store.state.root(),&job,policy.driver,Some(socket_dir.path()),resolved);
+        let work=crate::controller_probe::execute_api_inputs(store.state.root(),&job,policy.driver,Some(socket_dir.path()),resolved,attachments);
         let response={
             let broker=catalog.serve(&listener, |payload| async move {
-                let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload).await?;
-                ensure!(response["version"]==1 && response.as_object().is_some_and(|m|m.len()==2)
-                    && response.get("result").is_some(),"invalid tool dispatch response");
-                Ok(response["result"].clone())
+                self.dispatch_tool_inputs(store,alias,base,cache,registration,claim,payload,retrieved,known,initial_bytes,policy.driver,false).await
             });
             tokio::select! {
                 biased;
@@ -1436,6 +1520,14 @@ impl Client {
         let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",json!({"grant_refs":refs})).await?;
         let mut catalog=crate::bridge::GrantedCatalog::decode_native(&catalog,&refs)?;
         let socket_dir=crate::managed_jail::private_scratch("runner-native-bridge-")?;
+        let retrieved=socket_dir.path().join("retrieved");
+        std::fs::create_dir(&retrieved)?;
+        let retrieved=&retrieved;
+        let known=std::sync::Mutex::new(std::collections::HashMap::new());
+        let known=&known;
+        let initial_bytes=request.get("input_artifacts").and_then(serde_json::Value::as_array)
+            .map_or(Some(0u64),|inputs|inputs.iter().try_fold(0u64,|total,m|total.checked_add(m["bytes"].as_u64()?)))
+            .context("invalid initial attachment bytes")?;
         let Ok(listener)=tokio::net::UnixListener::bind(socket_dir.path().join("control.sock")) else {
             return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
         };
@@ -1444,10 +1536,7 @@ impl Client {
         let response={
             let work=crate::cli_agent::execute_workspace(store.state.root(),&job,policy.driver,request,workspace,Some(socket_dir.path()),reservation);
             let broker=catalog.serve(&listener, |payload| async move {
-                let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload).await?;
-                ensure!(response["version"]==1 && response.as_object().is_some_and(|m|m.len()==2)
-                    && response.get("result").is_some(),"invalid tool dispatch response");
-                Ok(response["result"].clone())
+                self.dispatch_tool_inputs(store,alias,base,cache,registration,claim,payload,retrieved,known,initial_bytes,policy.driver,true).await
             });
             tokio::select! {
                 // Poll broker first so a captured approval cannot be discarded
@@ -1471,12 +1560,12 @@ impl Client {
     async fn execute_artifact_workspace(&self, store:&Store, alias:&str, base:&Url,
         cache:&AliasSession, registration:&str, claim:&crate::controller_probe::PendingProbe,
         job:&crate::execution::Job, policy:&crate::controller_probe::ProbePolicy<'_>,
-        request:&serde_json::Value, reservation:&crate::cli_inference::SubscriptionGuard,transferring:Option<&AtomicUsize>) -> Result<serde_json::Value> {
+        request:&serde_json::Value, reservation:Option<&crate::cli_inference::SubscriptionGuard>,transferring:Option<&AtomicUsize>) -> Result<serde_json::Value> {
         // Both transfers remain within the supervised attempt. The sandbox
         // receives only a fresh workspace, never controller credentials.
         let limits = crate::artifact_transfer::Limits::from_env()?;
         let mut workspace = crate::managed_jail::private_scratch("runner-artifact-")?;
-        workspace.preserve_interrupted_transfer();
+        if request["output"]["kind"] == "artifacts" { workspace.preserve_interrupted_transfer(); }
         let input = workspace.path().join("input");
         let output = workspace.path().join("output");
         std::fs::create_dir(&input)?;
@@ -1499,10 +1588,16 @@ impl Client {
             }
         }
         crate::resources::check_workspace(workspace.path())?;
-        let response=if request.get("tool_grant_refs").and_then(serde_json::Value::as_array).is_some_and(|v|!v.is_empty()) {
-            Box::pin(self.execute_native_tools(store,alias,base,cache,registration,claim,job,policy,request,workspace.path(),reservation)).await?
+        let response=if request["mode"] == "api_inference" {
+            Box::pin(self.execute_remote_api(store,alias,base,cache,registration,claim,job,policy,request,Some((&input,&manifests)))).await?
+        } else if request["mode"] == "cli_inference" {
+            let schema=if request["output"]["kind"]=="text" { crate::controller_probe::text_schema() }
+                else { request["output"]["json_schema"].clone() };
+            crate::cli_inference::execute_inputs(store.state.root(),job,policy.driver,&schema,reservation.context("missing execution reservation")?,Some((workspace.path(),&manifests))).await?
+        } else if request.get("tool_grant_refs").and_then(serde_json::Value::as_array).is_some_and(|v|!v.is_empty()) {
+            Box::pin(self.execute_native_tools(store,alias,base,cache,registration,claim,job,policy,request,workspace.path(),reservation.context("missing execution reservation")?)).await?
         } else {
-            crate::cli_agent::execute_workspace(store.state.root(),job,policy.driver,request,workspace.path(),None,reservation).await?
+            crate::cli_agent::execute_workspace(store.state.root(),job,policy.driver,request,workspace.path(),None,reservation.context("missing execution reservation")?).await?
         };
         if response["outcome"] != "completed" || request["output"]["kind"] != "artifacts" {
             if response["outcome"] == "completed" { workspace.delivered(); }
@@ -1800,6 +1895,78 @@ mod url_tests {
         let (_guard, path) = store.locked("test").unwrap();
         let binding: Binding = State::read(&path).unwrap();
         assert!(binding.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn dynamic_tool_inputs_reauthorize_cache_and_fence_denied_downloads() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let now=unix_now().unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=controller_url(&format!("http://{}/runner/v1/",listener.local_addr().unwrap())).unwrap();
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("state");
+        let store=Store::open(&root).unwrap();
+        let session=Session{version:1,registration_id:"registration-a".into(),credential_generation:1,
+            token_type:"Bearer".into(),access_token:"access-fixture".into(),refresh_token:"refresh-fixture".into(),
+            access_expires_at:now+600,refresh_expires_at:now+3600};
+        store.enroll("a",base.as_str(),&session).unwrap();
+        let cache=AliasSession::new(Some(session));
+        let offer=json!({"version":1,"type":"job_offer","job_key":"job","attempt_id":"attempt","request_sha256":"a".repeat(64),"request_json":"{}"});
+        let outbox=crate::controller_probe::ProbeOutbox::open(&root).unwrap();
+        outbox.save("a","registration-a",&offer,"lease-fixture",now+120).unwrap();
+        let claim=outbox.load("a","registration-a").unwrap().unwrap();
+        let content=b"\x89PNG\r\n\x1a\nfixture";
+        let digest=ring::digest::digest(&ring::digest::SHA256,content).as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let manifest=json!({"path":"history/v1/image.png","sha256":digest,"bytes":content.len(),"content_type":"image/png"});
+        let mut denied=manifest.clone();denied["path"]=json!("history/v2/image.png");
+        let server_manifest=manifest.clone();
+        let server=tokio::spawn(async move {
+            for (index,endpoint) in ["tools/dispatch","artifact/download","tools/dispatch","tools/dispatch","tools/dispatch","artifact/download","tools/dispatch"].into_iter().enumerate() {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let mut header=Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {let mut one=[0];socket.read_exact(&mut one).await.unwrap();header.push(one[0]);assert!(header.len()<16384);}
+                let head=String::from_utf8(header).unwrap().to_ascii_lowercase();
+                assert!(head.starts_with(&format!("post /runner/v1/{endpoint} ")));
+                assert!(head.contains("authorization: bearer access-fixture"));
+                let len=head.lines().find_map(|l|l.strip_prefix("content-length:")).unwrap().trim().parse::<usize>().unwrap();
+                let mut bytes=vec![0;len];socket.read_exact(&mut bytes).await.unwrap();
+                let body:Value=serde_json::from_slice(&bytes).unwrap();
+                if endpoint=="tools/dispatch" {
+                    assert_eq!(body["lease_token"],"lease-fixture");
+                    assert_eq!(body["registration_id"],"registration-a");
+                    assert_eq!(body["payload"]["grant_ref"],"grant");
+                } else {
+                    assert!(head.contains("x-runner-lease: lease-fixture"));
+                    assert!(head.contains("x-runner-attempt: attempt"));
+                    assert_eq!(body,if index==1 {server_manifest.clone()} else {denied.clone()});
+                }
+                let (status,mime,msg)=match index {
+                    0|2|6=>(200,"application/json",json!({"version":1,"result":{"text":"verified","input_artifacts":[server_manifest]}}).to_string().into_bytes()),
+                    1=>(200,"image/png",content.to_vec()),
+                    4=>(200,"application/json",json!({"version":1,"result":{"text":"new","input_artifacts":[denied]}}).to_string().into_bytes()),
+                    _=>(403,"application/json",b"{}".to_vec()),
+                };
+                socket.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",msg.len()).as_bytes()).await.unwrap();
+                socket.write_all(&msg).await.unwrap();
+            }
+        });
+        let client=Client::new().unwrap();
+        let retrieved=temp.path().join("retrieved");
+        std::fs::create_dir(&retrieved).unwrap();
+        let known=std::sync::Mutex::new(std::collections::HashMap::new());
+        let payload=|id:&str|json!({"method":"tool","grant_ref":"grant","params":{"name":"read","call_id":id,"arguments":{}}});
+        let native=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-0"),&retrieved,&known,0,"codex",true).await.unwrap();
+        assert!(native["text"].as_str().unwrap().contains("/workspace/retrieved/history/v1/image.png"));
+        assert!(native.get("input_artifacts").is_none());
+        assert_eq!(std::fs::read(retrieved.join("history/v1/image.png")).unwrap(),content);
+        let api=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-1"),&retrieved,&known,0,"openai",false).await.unwrap();
+        assert_eq!(api["input_artifacts"],json!([manifest]));
+        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-2"),&retrieved,&known,0,"openai",false).await.is_err());
+        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-3"),&retrieved,&known,0,"openai",false).await.is_err());
+        assert!(!retrieved.join("history/v2/image.png").exists());
+        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("quota"),&retrieved,&known,32*1024*1024,"openai",false).await.is_err());
+        assert_eq!(known.lock().unwrap().len(),1);
+        server.await.unwrap();
     }
 
     #[tokio::test]

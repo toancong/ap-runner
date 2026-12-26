@@ -34,7 +34,7 @@ fn hex_digest(digest: ring::digest::Digest) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn open_declared(root: &Path, path: &str) -> Result<File> {
+pub(crate) fn open_declared(root: &Path, path: &str) -> Result<File> {
     ensure!(path_ok(path), "invalid logical artifact path");
     let mut root = OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root)?;
@@ -323,6 +323,42 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path().join("nested")).unwrap().count(), 1);
         let (out, file) = collect(root.path(), &manifest.path, limits.bytes).await.unwrap();
         transfer.upload(&out, file).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leased_download_is_consumed_as_native_attachment() {
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=Url::parse(&format!("http://{}/runner/v1/",listener.local_addr().unwrap())).unwrap();
+        let bytes=b"\x89PNG\r\n\x1a\nfixture";
+        let manifest=Manifest{path:"nested/attachment.png".into(),sha256:hex_digest(ring::digest::digest(&SHA256,bytes)),
+            bytes:bytes.len() as u64,content_type:Some("image/png".into())};
+        let expected=manifest.clone();
+        let server=tokio::spawn(async move {
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let (headers,body)=request(&mut socket).await;
+            assert!(headers.starts_with("post /runner/v1/artifact/download "));
+            assert!(headers.contains("x-runner-lease: lease-proof"));
+            let got:Manifest=serde_json::from_slice(&body).unwrap();
+            assert_eq!(got.sha256,expected.sha256);
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await.unwrap();
+            socket.write_all(bytes).await.unwrap();
+        });
+        #[allow(deprecated)]
+        let _=rustls::crypto::ring::default_provider().install_default();
+        let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let offer=json!({"job_key":"job","attempt_id":"attempt","request_sha256":"digest"});
+        let limits=Limits{bytes:64,timeout:Duration::from_secs(5)};
+        let transfer=Transfer{client:&client,base:&base,registration:"reg",access:"token",lease:"lease-proof",offer:&offer,limits:&limits};
+        let scratch=crate::managed_jail::private_scratch("test-attachment").unwrap();
+        transfer.download(scratch.path(),&manifest).await.unwrap();
+        let (text,media)=crate::attachment_input::prepare(scratch.path(),&[manifest],"openai").unwrap();
+        assert!(text.is_empty());
+        assert_eq!(media[0].sdk_file().content().await.unwrap(),bytes);
+        assert_eq!(media[0].claude_block()["source"]["data"],"iVBORw0KGgpmaXh0dXJl");
+        let path=scratch.path().to_owned();
+        drop(scratch);
+        assert!(!path.exists());
         server.await.unwrap();
     }
 

@@ -38,7 +38,15 @@ async fn scenario_with_transport(
             transport: Transport::Fixture,
             _agy_config_guard: None,
         };
-        execute_with(&invocation, &job, driver, &schema).await
+        if case == "attachment" {
+            let input=scratch.join("input");
+            fs::create_dir(&input).unwrap();
+            let bytes=b"\x89PNG\r\n\x1a\nfixture";
+            fs::write(input.join("image.png"),bytes).unwrap();
+            let manifest=crate::artifact_transfer::Manifest {path:"image.png".into(),bytes:bytes.len() as u64,
+                content_type:Some("image/png".into()),sha256:ring::digest::digest(&ring::digest::SHA256,bytes).as_ref().iter().map(|v|format!("{v:02x}")).collect()};
+            execute_with_inputs(&invocation,&job,driver,&schema,&[manifest]).await
+        } else { execute_with(&invocation, &job, driver, &schema).await }
     } else {
         let file = base.path().join("operator-profile.json");
         State::write(
@@ -72,6 +80,15 @@ async fn restricted_codex_and_claude_protocols_return_structured_json_and_usage(
             result["usage"]["input_tokens"],
             if driver == "claude" { 15 } else { 9 }
         );
+    }
+}
+
+#[tokio::test]
+async fn restricted_cli_receives_native_image_input() {
+    for driver in ["codex","claude"] {
+        let (result, tmp)=scenario(driver,"attachment").await;
+        assert_eq!(result.unwrap()["outcome"],"completed");
+        assert!(tmp.path().join("home/called").exists());
     }
 }
 

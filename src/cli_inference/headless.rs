@@ -7,9 +7,10 @@ pub(super) async fn claude(
     job: &Job,
     schema: &Value,
     prompt: &str,
+    media: &[crate::attachment_input::Media],
 ) -> Result<Value> {
     let schema = serde_json::to_string(schema)?;
-    let args = [
+    let mut args = vec![
         "--print",
         "--safe-mode",
         "--no-chrome",
@@ -32,8 +33,25 @@ pub(super) async fn claude(
         "--json-schema",
         &schema,
     ];
-    let (status,bytes)=p.capture_observed(&args,prompt.as_bytes()).await?;
-    let data=decode(&bytes).unwrap_or(Value::Null);
+    let input=if media.is_empty() { prompt.to_owned() } else {
+        let format_index=args.iter().position(|a| *a == "--output-format").unwrap()+1;
+        args[format_index] = "stream-json";
+        args.extend(["--input-format", "stream-json", "--verbose"]);
+        let mut content=vec![json!({"type":"text","text":prompt})];
+        content.extend(media.iter().map(|m|m.claude_block()));
+        format!("{}\n",json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null,"session_id":""}))
+    };
+    let (status,bytes)=p.capture_observed(&args,input.as_bytes()).await?;
+    let data=if media.is_empty() { decode(&bytes).unwrap_or(Value::Null) } else {
+        let mut result=None;
+        for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+            let event=decode(line)?;
+            if event["type"] == "result" {
+                ensure!(result.replace(event).is_none(),"multiple restricted CLI results");
+            }
+        }
+        result.unwrap_or(Value::Null)
+    };
     if !status.success() || data["subtype"]!="success" || data["is_error"]!=false {
         return Ok(claude_observation(&data,&job.model,status.code().unwrap_or(-1)));
     }

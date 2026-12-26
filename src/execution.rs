@@ -134,6 +134,7 @@ impl StepMiddleware for Trace {
                     step.instructions.push_str(instructions);
                 }
                 if control["stop"] == true { return Err(laravel::Error::msg("Execution stopped by controller")); }
+                bridge.inject_pending_inputs(&mut step.messages,self.external_inference)?;
             }
             if step.is_final_step {
                 allowed.clear();
@@ -274,7 +275,22 @@ pub async fn execute(job: &Job) -> Value {
     }
     let agent = RuntimeAgent { job: job.clone(), trace: trace.clone(), bridge:bridge.clone() };
     let start = std::time::Instant::now();
-    let mut value = match agent.prompt(&job.input).provider("worker").model(&job.model).timeout(job.timeout).await {
+    let mut input=job.input.clone();
+    let mut files=Vec::new();
+    if let Some(manifest_path)=std::env::var_os("RUNNER_ATTACHMENTS") {
+        let prepared=(|| {
+            let manifests: Vec<crate::artifact_transfer::Manifest>=State::read(Path::new(&manifest_path))
+                .map_err(|_|"invalid_attachment_content")?;
+            let driver=std::env::var("RUNNER_ATTACHMENT_DRIVER").map_err(|_|"unsupported_attachment")?;
+            let root=std::env::var_os("RUNNER_ATTACHMENT_ROOT").ok_or("invalid_attachment_content")?;
+            crate::attachment_input::prepare(Path::new(&root), &manifests, &driver)
+        })();
+        match prepared {
+            Ok((text,media)) => { input.push_str(&text); files.extend(media.iter().map(|m|m.sdk_file())); },
+            Err(code) => return json!({"outcome":"failed","agent_error":code}),
+        }
+    }
+    let mut value = match agent.prompt(&input).attachments(files).provider("worker").model(&job.model).timeout(job.timeout).await {
         Ok(r) if r.has_pending_approvals() => json!({"outcome":"unknown","error":ExecutionErrorCode::ApprovalRequired}),
         Ok(r) if r.text.trim().is_empty() || r.steps.last().is_none_or(|s| s.finish_reason != laravel_ai::data::FinishReason::Stop) => {
             let mut v=response_value(&r); v["outcome"]=json!("failed"); v["error"]=json!(ExecutionErrorCode::IncompleteGeneration); v

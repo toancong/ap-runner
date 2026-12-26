@@ -242,3 +242,96 @@ rejection codes identify controller/transfer status rather than a model HTTP
 response. The existing receipt-details opt-in governs optional exit_code
 for old strict clients. No worker or controller may promote a required artifact
 until the exact transfer and correlated current-attempt receipt are accepted.
+
+### Attachment inputs for restricted inference
+
+Renewable `api_inference` and `cli_inference` offers can use the same
+`input_artifacts` manifest and lease-scoped download as `cli_agent`.
+Controllers should require authenticated heartbeat runner_version >= 0.1.1 for inference offers with nonempty input manifests. Older binaries reject these offers before execution; avoid claiming work they cannot execute. The heartbeat and protocol remain v1. No workspace grant is required for inference. The input directory is private,
+read-only in the jail, and removed with the attempt. It is separate from
+the API job descriptor and the output directory. The original declared MIME,
+length and SHA-256 are checked before use. Inference has additional local
+bounds (32 MiB combined file bytes, 1 MiB UTF-8 text). Text is projected as
+untrusted quoted content; binary data never becomes text prompt material.
+No mode substitution occurs.
+
+Native API input uses the pinned SDK's image and document content parts.
+PDF input request serialization is implemented by the SDK OpenAI, Azure, Anthropic, Gemini, xAI, Bedrock, Mistral and OpenRouter gateways; image input request serialization also exists for Groq, DeepSeek, Ollama, Cohere and OpenAI-compatible drivers. This is transport support, not a declaration that every model or
+compatible endpoint understands those parts. Controllers still need to select
+a compatible model. Text input uses a UTF-8 reading path for all supported API
+drivers. Unsupported types or malformed files report a validation error
+(`unsupported_attachment`, `invalid_attachment_content`).
+
+Codex restricted inference uses the native app-server `localImage` input,
+not a file-reading tool invocation. Its protocol does not expose a native
+PDF document input; a PDF request fails closed in this mode. Claude restricted
+inference uses print-mode stream-json, with native image/document user content
+blocks and no tools. AGY remains unavailable for restricted tool-free inference
+because its supported headless contract cannot disable every tool. Native
+workspace agents continue using their authorized native harness and read-only
+input paths; the controller must authorize that mode explicitly. No upload or
+tool authority is implied by an input file.
+
+References:
+- [Codex 0.179 native input schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/schema/json/v2/TurnStartParams.json#L659-L689), [0.180 native input schema](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/TurnStartParams.json#L679-L709)
+- [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
+- [Claude streaming structured user input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode)
+- [Claude native image content](https://platform.claude.com/docs/en/build-with-claude/vision)
+- [Pinned SDK native attachment serialization tests](https://github.com/toancong/ap-runner/blob/c207b9b8974e0e6bf4154cb8506ab591cab2fe95/tests/attachments.rs)
+
+Automated fixtures exercise actual native subprocess input and SDK HTTP
+serialization. Live vendor/model comprehension and Linux runtime acceptance
+remain separate operator checks.
+
+### Tool-authorized retrieved inputs
+
+Controllers can return an additive `input_artifacts` field on the successful
+result of an already granted tool dispatch:
+
+```json
+{"version":1,"result":{"text":"Retrieved verified input",
+ "input_artifacts":[{"path":"history/opaque-version/image.png",
+ "sha256":"<64 lowercase SHA-256 hex characters>","bytes":123,
+ "content_type":"image/png"}]}}
+```
+
+Use this extension only with authenticated heartbeat `runner_version` >= 0.1.2
+and a tool-capable execution mode. The controller must independently authorize
+the exact revision, grant, registration, live lease, attempt and request digest
+at each tool call and subsequent artifact download. A rejected, fenced or
+approval-pending tool result cannot carry additional inputs. This extension
+does not grant file access to the runner by path or URL.
+
+The parent uses the same lease-bound `artifact/download` endpoint with the
+exact returned manifest. New files stay in an unmounted private staging directory
+until validated; only verified inputs are published to the attempt-specific
+read-only `/workspace/retrieved/<manifest.path>`. Up to ten distinct images or
+PDFs and twenty MiB total are allowed for retrieved inputs per attempt, also
+bounded by remaining initial-plus-retrieved input byte quota (32 MiB for API
+inference and the configured workspace byte limit for native workspace work).
+These limits do not reduce the pre-existing initial-only artifact policy.
+A later granted tool call must
+authorize the same immutable identity again before cached bytes may be used;
+existing delivered data cannot be retroactively removed from the model's memory.
+The controller should terminate or fence ongoing execution when grants or source
+authorization are revoked. Scratch and cached bytes are scoped to the attempt,
+not retained across retries.
+
+Native workspace agents receive a verified local path via the existing MCP tool
+response and use their own authorized native file tools. The runner does not
+add a harness, PDF extraction engine or new provider invocation. Native reading
+capability still depends on the vendor and configured sandbox tools.
+
+For API inference with granted tools, the worker's pinned SDK `Tool::handle`
+returns text only. The existing public `PendingStep.messages` middleware seam
+allows injecting `Message::user_with` with SDK-typed Image/Document content
+parts into the **immediately following** native request, after the matching
+successful tool result. The runner consumes those pending descriptors once; no
+binary data is put in tool text, controller dispatch receipts, persisted
+conversation history, or replayed on unrelated later inference steps. A fresh
+read is required to obtain the media again. Restricted CLI inference has no
+tools and continues to accept only explicit current native attachments.
+
+Source evidence: [pinned SDK middleware](https://github.com/toancong/ap-runner/blob/c207b9b8974e0e6bf4154cb8506ab591cab2fe95/src/middleware.rs),
+[pinned SDK agent loop](https://github.com/toancong/ap-runner/blob/c207b9b8974e0e6bf4154cb8506ab591cab2fe95/src/agent.rs)
+and [native typed user message](https://github.com/toancong/ap-runner/blob/c207b9b8974e0e6bf4154cb8506ab591cab2fe95/src/messages.rs).
