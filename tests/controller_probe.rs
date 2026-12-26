@@ -292,3 +292,19 @@ fn renewable_text_inference_keeps_legacy_probe_limits_separate() {
     request["mode"]=json!("cli_agent");request["workspace"]=json!({"ref":"job-scratch","access":"read_write"});
     assert!(cli.prepare_renewable_json(&offer(&request),30,60).is_ok());
 }
+
+#[test]
+fn renewable_inference_manifests_use_existing_contract_without_workspace() {
+    let offer = |req: &serde_json::Value| json!({"request_json":req.to_string()});
+    for (mode,driver) in [("api_inference","openai"),("cli_inference","codex"),("cli_inference","claude")] {
+        let policy=ProbePolicy{profile:"fixture",driver,model:"fixture-model"};
+        let req=json!({"mode":mode,"provider":{"driver":driver,"model":"fixture-model",
+            "resolution":{"type":"local_profile","ref":"fixture"}},
+            "input":"Read the file","limits":{"timeout_ms":45000,"max_steps":1,"max_output_tokens":128},
+            "output":{"kind":"json","json_schema":{"type":"object"}},
+            "input_artifacts":[{"path":"test.png","bytes":3,
+                "sha256":"26a66b061e8f48f39927c312f25293959729eee95978e2892d49d3512a5cc092","content_type":"image/png"}]});
+        assert!(policy.prepare_renewable_json(&offer(&req),30,120).is_ok());
+        assert!(policy.prepare_json(&offer(&req),120).is_err(),"old nonrenewable offers cannot transfer files");
+    }
+}

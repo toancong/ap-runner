@@ -284,11 +284,11 @@ impl ManagedJail {
         ensure!(
             matches!(
                 dest,
-                "/workspace" | "/workspace/input" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output" | "/runner-bridge"
+                "/workspace" | "/workspace/input" | "/workspace/retrieved" | "/workspace/.agents" | "/runner-bin" | "/runner-input" | "/runner-output" | "/runner-bridge"
             ),
             "unexpected jail binding"
         );
-        ensure!(!matches!(dest, "/workspace/input" | "/workspace/.agents" | "/runner-bridge") || read_only, "native input/configuration/bridge boundary must be read-only");
+        ensure!(!matches!(dest, "/workspace/input" | "/workspace/retrieved" | "/workspace/.agents" | "/runner-bridge") || read_only, "native input/configuration/bridge boundary must be read-only");
         let source = source.canonicalize()?;
         let source = source.to_str().context("unsupported mount path encoding")?;
         ensure!(
@@ -340,6 +340,10 @@ impl ManagedJail {
                 name,
                 "RUNNER_PROVIDER_STDIN"
                     | "RUNNER_CONTROLLER_SOCKET"
+                    | "RUNNER_ATTACHMENTS"
+                    | "RUNNER_ATTACHMENT_ROOT"
+                    | "RUNNER_RETRIEVED_ROOT"
+                    | "RUNNER_ATTACHMENT_DRIVER"
                     | "PATH"
                     | "HOME"
                     | "CODEX_HOME"
@@ -363,6 +367,10 @@ impl ManagedJail {
             match name {
                 "ANTHROPIC_API_KEY" => value == "ap-runner-gateway",
                 "RUNNER_CONTROLLER_SOCKET" => value == "/runner-bridge/control.sock",
+                "RUNNER_ATTACHMENTS" => value == "/runner-input/attachments.json",
+                "RUNNER_ATTACHMENT_ROOT" => value == "/workspace/input",
+                "RUNNER_RETRIEVED_ROOT" => value == "/workspace/retrieved",
+                "RUNNER_ATTACHMENT_DRIVER" => matches!(value, "openai"|"azure"|"anthropic"|"gemini"|"xai"|"bedrock"|"mistral"|"openrouter"|"groq"|"deepseek"|"ollama"|"cohere"|"openai-compatible"),
                 "DBUS_SESSION_BUS_ADDRESS" => value == "unix:path=/home/provider/.runner-keyring/bus",
                 "CLAUDE_CODE_DISABLE_FILE_MENTIONS" => value == "1",
                 _ => true,
@@ -560,6 +568,32 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
         assert_eq!(fs::read(workspace.join("output/copy.txt")).unwrap(), b"verified input");
         assert!(!workspace.join("output/alias.txt").exists());
         assert!(!root.join("runner-home/jail-state").exists());
+        // API inference has no writable parent workspace, only a read-only
+        // attachment tree, sealed job descriptor/manifest, and output mount.
+        jail.options.clear();
+        jail.cwd="/runner-output".into();
+        jail.bind_ro(&workspace.join("input"), "/workspace/input").unwrap();
+        jail.bind_ro(&workspace.join("input"), "/workspace/retrieved").unwrap();
+        jail.bind_ro(&workspace.join("input"), "/runner-input").unwrap();
+        jail.set_env("RUNNER_RETRIEVED_ROOT", "/workspace/retrieved").unwrap();
+        jail.bind_rw(&workspace.join("output"), "/runner-output").unwrap();
+        jail.set_env("RUNNER_ATTACHMENTS", "/runner-input/attachments.json").unwrap();
+        jail.set_env("RUNNER_ATTACHMENT_ROOT", "/workspace/input").unwrap();
+        jail.set_env("RUNNER_ATTACHMENT_DRIVER", "openai").unwrap();
+        let api=jail.command(Path::new("/bin/busybox")).args(["sh","-ec",r#"
+            test "$RUNNER_ATTACHMENTS" = /runner-input/attachments.json
+            test "$RUNNER_ATTACHMENT_ROOT" = /workspace/input
+            test "$RUNNER_ATTACHMENT_DRIVER" = openai
+            test "$RUNNER_RETRIEVED_ROOT" = /workspace/retrieved
+            test "$(cat /workspace/retrieved/known.txt)" = "verified input"
+            if (echo denied > /workspace/retrieved/known.txt) 2>/dev/null; then exit 4; fi
+            test "$(cat /workspace/input/known.txt)" = "verified input"
+            if (echo denied > /workspace/input/known.txt) 2>/dev/null; then exit 2; fi
+            if (echo denied > /runner-input/known.txt) 2>/dev/null; then exit 3; fi
+            cat /workspace/input/known.txt > /runner-output/api-copy.txt
+        "#]).output().await.unwrap();
+        assert!(api.status.success(),"{}",String::from_utf8_lossy(&api.stderr));
+        assert_eq!(fs::read(workspace.join("output/api-copy.txt")).unwrap(),b"verified input");
     }
 
     #[test]
@@ -627,6 +661,18 @@ sys.stdout.buffer.write(managed_setup.jail_policy(os.geteuid(), os.getegid()))
         assert!(jail.set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus").is_err());
         assert!(jail.set_env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "0").is_err());
         jail.set_env("RUNNER_PROVIDER_STDIN", "1").unwrap();
+        jail.bind_ro(root.path(), "/workspace/input").unwrap();
+        jail.bind_ro(root.path(), "/workspace/retrieved").unwrap();
+        assert!(jail.bind_rw(root.path(), "/workspace/input").is_err());
+        assert!(jail.bind_rw(root.path(), "/workspace/retrieved").is_err());
+        jail.set_env("RUNNER_RETRIEVED_ROOT", "/workspace/retrieved").unwrap();
+        assert!(jail.set_env("RUNNER_RETRIEVED_ROOT", "/home/provider").is_err());
+        jail.set_env("RUNNER_ATTACHMENTS", "/runner-input/attachments.json").unwrap();
+        jail.set_env("RUNNER_ATTACHMENT_ROOT", "/workspace/input").unwrap();
+        jail.set_env("RUNNER_ATTACHMENT_DRIVER", "openai").unwrap();
+        assert!(jail.set_env("RUNNER_ATTACHMENTS", "/etc/shadow").is_err());
+        assert!(jail.set_env("RUNNER_ATTACHMENT_ROOT", "/home/provider").is_err());
+        assert!(jail.set_env("RUNNER_ATTACHMENT_DRIVER", "codex").is_err());
         let command = jail.command(Path::new("/runner-bin"));
         assert_eq!(command.as_std().get_program(), JAIL);
         let args: Vec<_> = command.as_std().get_args().collect();

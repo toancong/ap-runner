@@ -7,6 +7,7 @@
 mod bridge;
 mod native_mcp;
 mod artifact_transfer;
+mod attachment_input;
 mod commands;
 mod cli_agent;
 mod cli_inference;

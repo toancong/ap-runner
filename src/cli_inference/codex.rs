@@ -303,7 +303,7 @@ async fn initialized_rpc(p: &Invocation<'_>) -> Result<Rpc> {
     };
     rpc.call(
         "initialize",
-        json!({"clientInfo":{"name":"runner","version":"0.1.0"},
+        json!({"clientInfo":{"name":"runner","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}}),
     )
     .await?;
@@ -338,6 +338,7 @@ pub(super) async fn codex(
     job: &Job,
     schema: &Value,
     prompt: &str,
+    media: &[crate::attachment_input::Media],
 ) -> Result<Value> {
     let cwd = p.cwd();
     let mut rpc = verified_rpc(p).await?;
@@ -429,12 +430,12 @@ pub(super) async fn codex(
                 .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
         "app-server restrictions not verified"
     );
+    let mut input=vec![json!({"type":"text","text":prompt,"text_elements":[]})];
+    input.extend(media.iter().map(|m|json!({"type":"localImage","path":cwd.join("input").join(&m.path)})));
     let id = rpc
         .request(
             "turn/start",
-            json!({"threadId":thread_id,"input":[
-        {"type":"text","text":prompt,"text_elements":[]}
-    ],"outputSchema":schema}),
+            json!({"threadId":thread_id,"input":input,"outputSchema":schema}),
         )
         .await?;
     let mut reply_turn: Option<String> = None;

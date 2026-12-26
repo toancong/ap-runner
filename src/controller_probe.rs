@@ -164,7 +164,7 @@ impl ProbePolicy<'_> {
             fields.keys().all(|key| matches!(
                 key.as_str(),
                 "mode" | "provider" | "input" | "instructions" | "limits" | "output"
-            ) || (agent && key == "workspace") || (agent && renewable && key == "input_artifacts")
+            ) || (agent && key == "workspace") || (renewable && key == "input_artifacts")
                 || ((agent || !self.cli_driver()) && renewable && key == "tool_grant_refs")
                 || (renewable && key=="receipt_details"))
                 && (request["output"]["kind"] == "json" || (agent && renewable && request["output"]["kind"] == "artifacts")
@@ -360,6 +360,10 @@ pub(crate) async fn execute_once(root: &Path, job: &Job, driver: &str) -> Result
 }
 
 pub(crate) async fn execute_api(root: &Path, job: &Job, driver: &str, bridge_dir:Option<&Path>, resolved:Option<Provider>) -> Result<Value> {
+    execute_api_inputs(root, job, driver, bridge_dir, resolved, None).await
+}
+
+pub(crate) async fn execute_api_inputs(root: &Path, job: &Job, driver: &str, bridge_dir:Option<&Path>, resolved:Option<Provider>, attachments:Option<(&Path, &[crate::artifact_transfer::Manifest])>) -> Result<Value> {
     let Some(mut jail) = crate::managed_jail::prepare(&job.provider, job.timeout, "/runner-output", crate::managed_network::Route::Api).await? else {
         return Ok(json!({"outcome":"failed","agent_error":"managed_agent_unavailable"}));
     };
@@ -382,10 +386,23 @@ pub(crate) async fn execute_api(root: &Path, job: &Job, driver: &str, bridge_dir
     ensure!(credential.len() <= crate::execution::MAX_MANAGED_PROFILE_BYTES,
             "managed provider configuration too large");
     jail.bind_ro(&std::env::current_exe()?, "/runner-bin")?;
+    if let Some((path, manifests)) = attachments {
+        State::write(&input.join("attachments.json"), &manifests)?;
+        jail.bind_ro(path, "/workspace/input")?;
+        jail.set_env("RUNNER_ATTACHMENTS", "/runner-input/attachments.json")?;
+        jail.set_env("RUNNER_ATTACHMENT_ROOT", "/workspace/input")?;
+        jail.set_env("RUNNER_ATTACHMENT_DRIVER", driver)?;
+    }
     jail.bind_ro(&input, "/runner-input")?;
     jail.bind_rw(&output, "/runner-output")?;
     if let Some(bridge) = bridge_dir {
         jail.bind_ro(bridge, "/runner-bridge")?;
+        let retrieved=bridge.join("retrieved");
+        if retrieved.is_dir() {
+            jail.bind_ro(&retrieved, "/workspace/retrieved")?;
+            jail.set_env("RUNNER_RETRIEVED_ROOT", "/workspace/retrieved")?;
+            if attachments.is_none() { jail.set_env("RUNNER_ATTACHMENT_DRIVER", driver)?; }
+        }
         jail.set_env("RUNNER_CONTROLLER_SOCKET", "/runner-bridge/control.sock")?;
     }
     jail.set_env("RUNNER_PROVIDER_STDIN", "1")?;
@@ -429,7 +446,7 @@ pub(crate) fn from_execution(offer: &Value, driver: &str, model: &str, response:
     if response["outcome"] == "failed" {
         if let Some((code, category)) = response["agent_error"].as_str().and_then(|code| match code {
             "managed_agent_unavailable" | "native_tool_bridge_unverified" => Some((code, "runtime")),
-            "invalid_workspace_result" => Some((code, "validation")),
+            "invalid_workspace_result" | "unsupported_attachment" | "invalid_attachment_content" => Some((code, "validation")),
             "credential_resolution_denied" => Some((code, "auth")),
             "artifact_transfer_failed" => Some((code, "transport")),
             _ => None,

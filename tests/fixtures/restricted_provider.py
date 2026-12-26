@@ -30,7 +30,15 @@ elif driver == "claude":
     assert args[args.index("--setting-sources") + 1] == "" and "--no-session-persistence" in args
     assert args[args.index("--model") + 1] == model
     assert os.environ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "128"
-    assert "fixture prompt" in sys.stdin.read()
+    raw = sys.stdin.read()
+    assert "fixture prompt" in raw
+    if case == "attachment":
+        import base64
+        assert args[args.index("--input-format") + 1] == "stream-json"
+        assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" in args
+        item = json.loads(raw)["message"]["content"][1]
+        assert item["type"] == "image" and item["source"]["media_type"] == "image/png"
+        assert base64.b64decode(item["source"]["data"]) == b"\x89PNG\r\n\x1a\nfixture"
     (home / "called").touch()
     emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
           "modelUsage": {model: {}}, "usage": {"input_tokens": 9, "output_tokens": 2,
@@ -65,6 +73,10 @@ else:
                       "sandbox": {"type": "readOnly", "networkAccess": False}}
         elif method == "turn/start":
             assert "fixture prompt" in params["input"][0]["text"]
+            if case == "attachment":
+                item = params["input"][1]
+                assert item["type"] == "localImage"
+                assert pathlib.Path(item["path"]).read_bytes() == b"\x89PNG\r\n\x1a\nfixture"
             (home / "called").touch()
             result = {"turn": {"id": "turn-1"}}
         emit({"id": request["id"], "result": result})
