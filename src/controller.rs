@@ -124,7 +124,7 @@ impl Default for AliasConfig {
 fn legacy_alias_config() -> AliasConfig { AliasConfig { capacity: 1, inherit_shared: false, ..Default::default() } }
 impl AliasConfig {
     pub fn validate(&self) -> Result<()> {
-        ensure!((1..=256).contains(&self.capacity) && (5..=120).contains(&self.interval_seconds)
+        ensure!((1..=256).contains(&self.capacity) && (1..=120).contains(&self.interval_seconds)
             && (1..=crate::execution::MAX_JOB_SECONDS).contains(&self.max_timeout_seconds)
             && self.profiles.len() <= 64, "invalid controller alias configuration");
         for p in &self.profiles {
@@ -731,6 +731,12 @@ impl Client {
                 match result {
                     Ok((slot, result)) => {
                         occupied.remove(&slot);
+                        // A heartbeat may have reported the last slot busy.
+                        // Refresh on settlement, never on an empty poll.
+                        if matches!(result, Ok(true)) && scoped {
+                            next_heartbeat = std::time::Instant::now();
+                            next_admit = next_heartbeat;
+                        }
                         if let Err(error) = result {
                             if let Some(reason) = error.downcast_ref::<ControllerError>() {
                                 if matches!(reason, ControllerError::Rejected(401 | 403)) {
@@ -2036,3 +2042,14 @@ mod url_tests {
 #[cfg(test)]
 #[path = "controller/daemon_tests.rs"]
 mod daemon_tests;
+
+#[cfg(test)]
+#[test]
+fn interactive_poll_interval_is_opt_in_and_bounded() {
+    let mut config = AliasConfig::default();
+    assert_eq!(config.interval_seconds, 15);
+    for (seconds, valid) in [(0,false),(1,true),(15,true),(120,true),(121,false)] {
+        config.interval_seconds = seconds;
+        assert_eq!(config.validate().is_ok(), valid);
+    }
+}

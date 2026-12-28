@@ -180,6 +180,7 @@ async fn controller_enroll(
 async fn configure(
     #[arg(long)] state: Option<String>, #[arg(long)] alias: Option<String>,
     #[arg(long)] shared: bool, #[arg(long)] inherit_shared: bool,
+    #[arg(long)] interval_seconds: Option<u64>,
     #[arg(long)] capacity: Option<usize>, #[arg(long)] profile: Option<String>,
     #[arg(long)] driver: Option<String>, #[arg(long)] model: Option<String>,
     #[arg(long)] profiles_file: Option<String>, console: &mut Console,
@@ -187,8 +188,8 @@ async fn configure(
     let root = state_path(state);
     let store = crate::controller::Store::open(&root).map_err(failure)?;
     if shared {
-        if alias.is_some() || capacity.is_some() || inherit_shared {
-            return Err(laravel::Error::msg("Shared provider policy cannot set alias capacity."));
+        if alias.is_some() || capacity.is_some() || inherit_shared || interval_seconds.is_some() {
+            return Err(laravel::Error::msg("Shared provider policy cannot set alias capacity or polling interval."));
         }
         let local = State::open(&root).map_err(failure)?;
         let _operator = local.lock("operator-shared-policy").map_err(failure)?;
@@ -204,6 +205,12 @@ async fn configure(
     let _operator = local.lock(&format!("operator-{alias}")).map_err(failure)?;
     let store = crate::controller::Store::open(&root).map_err(failure)?;
     let mut config = store.alias_config(&alias).map_err(failure)?;
+    if let Some(seconds) = interval_seconds {
+        if !(1..=120).contains(&seconds) {
+            return Err(laravel::Error::msg("Polling interval must be 1–120 seconds."));
+        }
+        config.interval_seconds = seconds;
+    }
     if inherit_shared {
         if profile.is_some() || driver.is_some() || model.is_some() || profiles_file.is_some() { return Err(laravel::Error::msg("Choose shared inheritance or explicit profiles.")); }
         config.profiles.clear();

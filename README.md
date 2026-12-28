@@ -4,11 +4,17 @@ A reusable Rust runtime library and standalone CLI for executing AI agent worklo
 
 ## Build
 
-Install the pinned stable Rust toolchain (1.100.1); the committed Cargo.lock records the tested dependency resolution.
+Use Git, rustup and a C toolchain on Linux. From the repository root, install the version in `rust-toolchain.toml`. The first build needs access to the pinned Git snapshot and Cargo dependencies.
 
 ```sh
-cargo build --release --locked
+rustup toolchain install 1.100.1 --profile minimal
+cargo build --release --locked --bin ap-runner
+cargo test --release --locked --lib
+./target/release/ap-runner --help
+sha256sum target/release/ap-runner
 ```
+
+The release executable is `target/release/ap-runner`. Building leaves any running service unchanged. For a first installation follow [Managed Linux setup](#managed-linux-setup). For an existing installation drain active jobs before [upgrading](docs/native-release.md). Compare the installed binary digest with the reviewed build because multiple builds can report the same package version.
 
 The `upstream` branch retains a repository-owned snapshot of Laravel AI Rust, including its original license. The runtime on `main` depends on an exact commit of that snapshot, not the moving branch or the original remote repository. This keeps existing builds independent of upstream repository changes or removal. The snapshot is updated only deliberately after review and compatibility testing; existing pinned commits must remain reachable. It is a backup mirror, not a second runtime development branch. Current snapshot `c207b9b8974e0e6bf4154cb8506ab591cab2fe95` preserves the source tree of original revision `2a72ddcfe35dafb71d748ac7cadb5b47ae9717b2` (Laravel AI Rust 0.4.0). Prefer contributing fixes to the original project rather than introducing untracked divergence in the mirror.
 
@@ -51,6 +57,32 @@ operator CLI authentication and sandbox readiness, and
 [verified native release updates](docs/native-release.md) for the drain-first
 binary updater. See [production operations and acceptance](docs/production-operations.md)
 for JSON status, explicit provider checks, release compatibility and evidence collection.
+
+## Native Codex configuration
+
+Follow [managed setup](docs/managed-setup.md#connect-an-operator-installed-cli) for CLI installation, profile creation and authentication. The native adapter checks for `codex-cli 0.180.0`. Run Doctor under the service identity with the name of your configured profile.
+
+```sh
+runner_cli() { (cd / && sudo -u ap-runner -- /usr/local/bin/ap-runner "$@"); }
+runner_cli doctor --mode cli_agent --profile coding --driver codex --online
+runner_cli status
+```
+
+Online Doctor checks connectivity and local readiness. Verify execution with an authorized job before relying on a profile.
+
+### Controller polling
+
+For an existing alias, change only the polling interval with the following command.
+
+```sh
+runner_cli configure --alias controller-a --interval-seconds 1
+```
+
+The daemon reloads the alias configuration and preserves its provider list. Shorter intervals reduce pickup latency and increase idle requests. Valid values are 1 through 120 seconds. The default is 15 seconds.
+
+### Structured responses
+
+Codex native JSON jobs with schema title `runner-structured-response-v1` use structured output after sandbox preflight. The optional description `runner-low-effort-v1` requests low reasoning effort for short jobs. Artifact jobs retain the workspace protocol. If a job reports `invalid_workspace_result`, compare binary digests and check `journalctl -u ap-runner-native.service` for aggregate tool counts. Exit code zero alone cannot confirm a valid result file.
 
 ## Library integration
 
