@@ -308,3 +308,20 @@ fn renewable_inference_manifests_use_existing_contract_without_workspace() {
         assert!(policy.prepare_json(&offer(&req),120).is_err(),"old nonrenewable offers cannot transfer files");
     }
 }
+
+#[test]
+fn native_default_requires_explicit_wildcard_cli_permission_and_never_api() {
+    use ap_runner::controller_probe::select_policy;
+    let mut req = json!({"mode":"cli_inference","provider":{"driver":"codex","model":null,"resolution":{"type":"local_profile","ref":"native"}},"input":"Reply OK","limits":{"timeout_ms":15000,"max_steps":1,"max_output_tokens":50},"output":{"kind":"text"}});
+    let pinned = ProbePolicy { profile:"native",driver:"codex",model:"fixture-model" };
+    assert!(select_policy(&[pinned],&req).is_none());
+    let delegated = ProbePolicy { profile:"native",driver:"codex",model:"*" };
+    let chosen = select_policy(&[delegated],&req).expect("wildcard authorizes native default");
+    let offer=json!({"request_json":req.to_string()});
+    assert_eq!(chosen.prepare_renewable_json(&offer,30,120).unwrap().model, "");
+    req["mode"]=json!("api_inference");
+    assert!(select_policy(&[ProbePolicy { profile:"native",driver:"codex",model:"*" }],&req).is_none());
+    req["mode"]=json!("cli_inference");
+    req["provider"]["model"]=json!("");
+    assert!(select_policy(&[ProbePolicy { profile:"native",driver:"codex",model:"*" }],&req).is_none());
+}

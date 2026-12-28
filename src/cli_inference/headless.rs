@@ -26,13 +26,12 @@ pub(super) async fn claude(
         "dontAsk",
         "--max-turns",
         "1",
-        "--model",
-        &job.model,
         "--output-format",
         "json",
         "--json-schema",
         &schema,
     ];
+    args.extend(job.cli_model_args());
     let input=if media.is_empty() { prompt.to_owned() } else {
         let format_index=args.iter().position(|a| *a == "--output-format").unwrap()+1;
         args[format_index] = "stream-json";
@@ -66,7 +65,7 @@ pub(super) async fn claude(
         .as_object()
         .context("missing observed model")?;
     ensure!(
-        models.len() == 1 && models.contains_key(&job.model),
+        models.len() == 1 && (job.model.is_empty() || models.contains_key(&job.model)),
         "CLI used an unexpected model"
     );
     let usage = &data["usage"];
@@ -79,7 +78,7 @@ pub(super) async fn claude(
             "output_tokens":count(&usage["output_tokens"])?,
             "cache_read_input_tokens":read, "cache_write_input_tokens":write,
         }),
-        &job.model,
+        models.keys().next().context("missing effective model")?,
     )?;
     value["exit_code"]=json!(0);
     Ok(value)
@@ -243,7 +242,7 @@ pub(crate) fn claude_observation(data:&Value, requested:&str, exit:i32)->Value {
     if data["type"]!="result" { return value; }
     let success=exit==0 && data["subtype"]=="success" && data["is_error"]==false;
     let models=data["modelUsage"].as_object();
-    if success && models.is_some_and(|m|m.len()==1 && m.contains_key(requested)) {
+    if success && models.is_some_and(|m|m.len()==1 && (requested.is_empty() || m.contains_key(requested))) {
         value["outcome"]=json!("completed");
         value.as_object_mut().unwrap().remove("error");
     }

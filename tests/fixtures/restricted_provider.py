@@ -28,7 +28,10 @@ elif args == ["auth", "status"]:
 elif driver == "claude":
     assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args
     assert args[args.index("--setting-sources") + 1] == "" and "--no-session-persistence" in args
-    assert args[args.index("--model") + 1] == model
+    if case == "native-default":
+        assert "--model" not in args
+    else:
+        assert args[args.index("--model") + 1] == model
     assert os.environ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "128"
     raw = sys.stdin.read()
     assert "fixture prompt" in raw
@@ -67,6 +70,10 @@ else:
         elif method == "thread/start":
             assert params["approvalPolicy"] == "never" and params["sandbox"] == "read-only"
             assert params["ephemeral"] and params["dynamicTools"] == []
+            if case == "native-default":
+                assert "model" not in params
+            else:
+                assert params["model"] == model
             assert not params["config"]["mcp_servers"]["fixture-disabled"]["enabled"]
             result = {"thread": {"id": "thread-1", "ephemeral": True}, "model": model,
                       "modelProvider": "openai", "cwd": params["cwd"], "approvalPolicy": "never",

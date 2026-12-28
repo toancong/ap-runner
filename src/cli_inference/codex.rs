@@ -396,11 +396,12 @@ pub(super) async fn codex(
     }
     config.insert("web_search".into(), json!("disabled"));
     let mut params = json!({
-        "model":job.model,"modelProvider":"openai","cwd":cwd,
+        "modelProvider":"openai","cwd":cwd,
         "approvalPolicy":"never","sandbox":"read-only","ephemeral":true,
         "runtimeWorkspaceRoots":[],"environments":[],"dynamicTools":[],
         "selectedCapabilityRoots":[],"config":config
     });
+    if !job.model.is_empty() { params["model"] = json!(job.model); }
     if p.is_managed() {
         // Named profiles and legacy sandbox fields are mutually exclusive.
         params.as_object_mut().context("invalid thread parameters")?.remove("sandbox");
@@ -414,9 +415,10 @@ pub(super) async fn codex(
         .as_str()
         .filter(|s| !s.is_empty())
         .context("missing CLI thread")?;
+    let actual_model = start["model"].as_str().filter(|m| !m.is_empty() && m.len() <= 256 && !matches!(*m, "*" | "default") && !m.chars().any(char::is_control)).context("missing effective model")?;
     ensure!(
         verified_thread_profile(&start, p.is_managed())
-            && start["model"] == job.model
+            && (job.model.is_empty() || actual_model == job.model)
             && start["modelProvider"] == "openai"
             && start["approvalPolicy"] == "never"
             && start["sandbox"]["type"] == "readOnly"
@@ -577,7 +579,7 @@ pub(super) async fn codex(
         &decode(wire.as_bytes())?,
         json!({"input_tokens":input,"output_tokens":output,
         "cache_read_input_tokens":cached,"reasoning_tokens":thinking}),
-        &job.model,
+        actual_model,
     )
 }
 

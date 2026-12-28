@@ -218,6 +218,7 @@ impl JobLedger {
         // subset or additional files from the workspace.
         if wire["outcome"] == "completed" {
             let request = parse_unique(&record.offer.request_json)?;
+            ensure!(!wire["model"].is_null() || request["provider"]["model"].is_null(), "missing observed model for pinned request");
             if request["output"]["kind"] == "artifacts" {
                 let paths = request["output"]["artifact_paths"].as_array().context("missing declared artifacts")?;
                 let delivered = wire["result"]["artifacts"].as_array().context("missing delivered artifacts")?;
@@ -457,9 +458,11 @@ fn validate_request(value: &Value) -> Result<()> {
     }
     let provider = object(request.get("provider").context("missing provider")?)?;
     fields(provider, &["driver", "model", "resolution"])?;
-    let model = string(provider, "model")?;
+    let driver = string(provider, "driver")?;
+    let model = provider.get("model").context("missing model selection")?;
+    let native_default = model.is_null() && matches!(mode, "cli_inference" | "cli_agent") && matches!(driver, "codex" | "claude");
     ensure!(
-        opaque(string(provider, "driver")?) && !model.is_empty() && model.chars().count() <= 256,
+        opaque(driver) && (native_default || model.as_str().is_some_and(|m| !m.trim().is_empty() && !matches!(m, "*" | "default") && m.chars().count() <= 256)),
         "invalid provider selection"
     );
     let resolution = object(
@@ -590,7 +593,7 @@ fn validate_receipt(value: &Value) -> Result<&Map<String, Value>> {
             ensure!(
                 !result.is_empty()
                     && opaque(string(receipt, "provider_driver")?)
-                    && !string(receipt, "model")?.is_empty(),
+                    && receipt.contains_key("model"),
                 "invalid successful result"
             );
             ensure!(
@@ -673,9 +676,7 @@ fn validate_receipt(value: &Value) -> Result<&Map<String, Value>> {
     }
     if let Some(value) = receipt.get("model") {
         ensure!(
-            value
-                .as_str()
-                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 256),
+            value.is_null() || value.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= 256 && !matches!(s, "*" | "default")),
             "invalid receipt model"
         );
     }
