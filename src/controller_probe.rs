@@ -20,11 +20,19 @@ pub struct ProbePolicy<'a> {
 /// Select the exact locally approved tuple; the wire cannot supply new policy.
 pub fn select_policy<'a>(policies: &[ProbePolicy<'a>], request: &'a Value) -> Option<ProbePolicy<'a>> {
     let provider = &request["provider"];
-    let model = provider["model"].as_str()?;
-    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) || model == "*" { return None; }
+    // Null means native CLI default, not a model ID. Only an explicit
+    // wildcard grant can authorize an unpinned choice. Direct Claude/AGY
+    // profiles are narrowed to their verified concrete models at admission.
+    let model = match provider.get("model")? {
+        Value::Null if matches!(request["mode"].as_str(), Some("cli_agent" | "cli_inference"))
+            && matches!(provider["driver"].as_str(), Some("codex" | "claude")) => "",
+        Value::String(model) if !model.trim().is_empty() && model.len() <= 256
+            && !model.chars().any(char::is_control) && !matches!(model.as_str(), "*" | "default") => model,
+        _ => return None,
+    };
     let resolution=&provider["resolution"];
     let mut matching=policies.iter().filter(|policy| provider["driver"]==policy.driver
-        && (model==policy.model || policy.model=="*") && match resolution["type"].as_str() {
+        && (policy.model=="*" || (!model.is_empty() && model==policy.model)) && match resolution["type"].as_str() {
             Some("local_profile")=>resolution["ref"]==policy.profile,
             Some("lease_reference")=>request["mode"]=="api_inference" && !policy.cli_driver()
                 && resolution.get("profile").is_none_or(|p|p==policy.profile),
@@ -180,7 +188,8 @@ impl ProbePolicy<'_> {
         let provider = &request["provider"];
         ensure!(
             provider["driver"] == self.driver
-                && provider["model"] == self.model
+                && ((self.model.is_empty() && self.cli_driver() && provider.get("model") == Some(&Value::Null))
+                    || (!self.model.is_empty() && provider["model"] == self.model))
                 && ((provider["resolution"]["type"] == "local_profile"
                     && provider["resolution"]["ref"] == self.profile)
                     || (lease_credential && provider["resolution"].get("profile").is_none_or(|p|p==self.profile))),
@@ -236,7 +245,7 @@ impl ProbePolicy<'_> {
             "provider":self.profile, "model":self.model, "input":input,
             "instructions":instructions, "timeout":timeout, "max_steps":limits["max_steps"], "max_tokens":tokens,
         }))?;
-        job.validate()?;
+        if self.cli_driver() { job.validate_native()?; } else { job.validate()?; }
         Ok(job)
     }
 }
@@ -564,8 +573,8 @@ pub(crate) fn append_observation(receipt: &mut Value, driver: &str, model: &str,
     receipt["model"] = json!(
         response["meta"]["model"]
             .as_str()
-            .filter(|m| !m.is_empty() && m.len() <= 256)
-            .unwrap_or(model)
+            .filter(|m| !m.is_empty() && m.len() <= 256 && !matches!(*m, "*" | "default") && !m.chars().any(char::is_control))
+            .or_else(|| (!model.is_empty()).then_some(model))
     );
     if let Some(code)=response["exit_code"].as_u64().filter(|v|*v<=255) {
         receipt["exit_code"]=json!(code);

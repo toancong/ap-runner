@@ -96,8 +96,20 @@ pub enum History {
 
 impl Job {
     pub fn validate(&self) -> Result<()> {
+        ensure!(!self.model.trim().is_empty() && !matches!(self.model.as_str(), "*" | "default"), "missing concrete API model");
+        self.validate_native()
+    }
+
+    pub(crate) fn cli_model_args(&self) -> impl Iterator<Item = &str> {
+        (!self.model.is_empty()).then_some(["--model", self.model.as_str()]).into_iter().flatten()
+    }
+
+    // Only the authorized CLI adapter uses this path. Empty represents the
+    // internal absence of an override; it is never passed as a CLI argument.
+    pub(crate) fn validate_native(&self) -> Result<()> {
         State::validate_id(&self.provider)?;
-        ensure!(!self.model.trim().is_empty() && !self.input.trim().is_empty(), "missing model or input");
+        ensure!(self.model.is_empty() || (!self.model.trim().is_empty() && !matches!(self.model.as_str(), "*" | "default") && !self.model.chars().any(char::is_control)), "invalid model selection");
+        ensure!(!self.input.trim().is_empty(), "missing input");
         ensure!((1..=MAX_JOB_SECONDS).contains(&self.timeout) && (1..=100).contains(&self.max_steps), "invalid execution limits");
         ensure!(self.max_tokens != Some(0), "invalid token limit");
         ensure!(self.temperature.is_none_or(|t| t.is_finite() && (0.0..=2.0).contains(&t)), "invalid temperature");

@@ -881,18 +881,15 @@ async fn execute_with_inputs(invocation:&Invocation<'_>, job:&Job,driver:&str,sc
     manifests:&[crate::artifact_transfer::Manifest]) -> Result<Value> {
     let start = Instant::now();
     ensure!(
-        job.model
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-            && !job.model.chars().any(char::is_control),
+        job.model.is_empty() || (job.model.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && !job.model.chars().any(char::is_control)),
         "invalid CLI model"
     );
     if !matches!(
         tokio::time::timeout(Duration::from_secs(15), preflight(invocation, false)).await,
         Ok(Ok(()))
     ) {
-        return Ok(json!({"outcome":"failed","meta":{"model":job.model}}));
+        return Ok(json!({"outcome":"failed","meta":{"model":(!job.model.is_empty()).then_some(&job.model)}}));
     }
     let mut prompt = format!(
         "{}\n\n{}\n\nKeep the JSON response within approximately {} output tokens.",

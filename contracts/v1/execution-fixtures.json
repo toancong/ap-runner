@@ -1,5 +1,27 @@
 {
   "valid": {
+    "native_default_offer": {
+      "version": 1,
+      "job_key": "job-native-default",
+      "attempt_id": "attempt-1",
+      "request_sha256": "605e17ca4cf5dcb3c7cffea1c1bb6632d6b3712b11b4ec5cba69b7d256333cd3",
+      "type": "job_offer",
+      "request_json": "{\"mode\":\"cli_agent\",\"provider\":{\"driver\":\"codex\",\"model\":null,\"resolution\":{\"type\":\"local_profile\",\"ref\":\"codex-native\"}},\"input\":\"Reply OK.\",\"limits\":{\"timeout_ms\":30000,\"max_steps\":1,\"max_output_tokens\":1000},\"workspace\":{\"ref\":\"job-scratch\",\"access\":\"read_write\"},\"output\":{\"kind\":\"text\"}}"
+    },
+    "native_default_receipt": {
+      "version": 1,
+      "job_key": "job-native-default",
+      "attempt_id": "attempt-1",
+      "request_sha256": "605e17ca4cf5dcb3c7cffea1c1bb6632d6b3712b11b4ec5cba69b7d256333cd3",
+      "type": "job_receipt",
+      "receipt_id": "receipt-native-default",
+      "outcome": "completed",
+      "provider_driver": "codex",
+      "model": null,
+      "result": {
+        "text": "OK"
+      }
+    },
     "api_lease": {
       "version": 1,
       "type": "job_offer",

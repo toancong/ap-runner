@@ -193,14 +193,14 @@ async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, a
         return Ok(cli_inference::missing_managed());
     };
     ensure!(
-        job.model
+        (job.model.is_empty() && matches!(driver, "codex" | "claude")) || (job.model
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
             && job
                 .model
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b) || (driver == "agy" && b == b' ')),
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b) || (driver == "agy" && b == b' '))),
         "invalid operator-pinned model"
     );
     let profile = cli_inference::load_profile(&state, &job.provider, driver)?;
@@ -283,21 +283,25 @@ async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, a
                 }
                 State::write(&scratch.join("response-schema.json"), schema)?;
                 args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
-                    "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model,
-                    "--output-schema", "/workspace/response-schema.json", "-"]);
+                    "--skip-git-repo-check", "--ephemeral", "--json"]);
+                args.extend(job.cli_model_args());
+                args.extend(["--output-schema", "/workspace/response-schema.json", "-"]);
                 let input = serde_json::to_vec(&descriptor)?;
                 return cli_inference::codex::structured_agent(&invocation, &args, &input).await;
             }
             if native_mcp { args.extend(["-c",crate::native_mcp::codex_config()]); }
             args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
-                "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model, PROMPT]);
+                "--skip-git-repo-check", "--ephemeral", "--json"]);
+            args.extend(job.cli_model_args());
+            args.push(PROMPT);
             cli_inference::codex::native_agent(&invocation,&args).await?
         }
         "codex" => {
             let mut args = vec![
                 "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
-                "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model,
+                "--skip-git-repo-check", "--ephemeral", "--json",
             ];
+            args.extend(job.cli_model_args());
             let codex_options = codex_gateway_options(&gateway, tool_network);
             for option in &codex_options {
                 args.extend(["-c", option]);
@@ -338,11 +342,10 @@ async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, a
                         "acceptEdits",
                         "--settings",
                         &settings,
-                        "--model",
-                        &job.model,
                         "--output-format",
                         if canary.is_some() { "stream-json" } else { "json" },
                     ];
+            args.extend(job.cli_model_args());
             if native_mcp {
                 args.extend(["--allowedTools","mcp__runner_tools__*"]);
             } else {

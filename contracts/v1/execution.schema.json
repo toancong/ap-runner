@@ -40,7 +40,7 @@
       "required": ["driver", "model", "resolution"],
       "properties": {
         "driver": {"$ref": "#/$defs/identifier"},
-        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256},
         "resolution": {
           "type": "object", "additionalProperties": false,
           "required": ["type", "ref"],
@@ -113,6 +113,10 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"provider": {"properties": {"model": {"type": "null"}}}}},
+          "then": {"properties": {"mode": {"enum": ["cli_inference", "cli_agent"]}, "provider": {"properties": {"driver": {"enum": ["codex", "claude"]}, "resolution": {"properties": {"type": {"const": "local_profile"}}}}}}}
+        },
         {
           "if": {"properties": {"mode": {"const": "cli_agent"}}},
           "then": {"required": ["workspace"]},
@@ -219,7 +223,7 @@
         "receipt_id": {"$ref": "#/$defs/identifier"},
         "outcome": {"enum": ["completed", "failed", "cancelled", "approval_required", "unknown"]},
         "provider_driver": {"$ref": "#/$defs/identifier"},
-        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256},
         "duration_ms": {"$ref": "#/$defs/uint"},
         "exit_code": {"type":"integer","minimum":0,"maximum":255},
         "usage": {

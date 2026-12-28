@@ -24,7 +24,7 @@ async fn scenario_with_transport(
         tool_domains: vec![],
     };
     let root = base.path().join("state");
-    let job: Job = serde_json::from_value(json!({"provider":"fixture","model":"fixture-model",
+    let job: Job = serde_json::from_value(json!({"provider":"fixture","model":if case == "native-default" { "" } else { "fixture-model" },
         "input":"fixture prompt","instructions":"","timeout":15,"max_steps":1,"max_tokens":128}))
     .unwrap();
     let schema = json!({"type":"object"});
@@ -80,6 +80,17 @@ async fn restricted_codex_and_claude_protocols_return_structured_json_and_usage(
             result["usage"]["input_tokens"],
             if driver == "claude" { 15 } else { 9 }
         );
+    }
+}
+
+#[tokio::test]
+async fn native_default_omits_override_at_real_restricted_process_boundary() {
+    for driver in ["codex", "claude"] {
+        let (result, tmp) = scenario(driver, "native-default").await;
+        let result = result.unwrap();
+        assert_eq!(result["outcome"], "completed");
+        assert_eq!(result["meta"]["model"], "fixture-model");
+        assert!(tmp.path().join("home/called").exists());
     }
 }
 
@@ -271,6 +282,26 @@ event({"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":
     assert_eq!(result["outcome"],"completed");
     assert_eq!(result["usage"]["cache_read_input_tokens"],7);
     assert!(result.to_string().len()<512,"raw tool trace must not enter result");
+}
+
+#[tokio::test]
+async fn native_agent_process_uses_no_model_flag_for_native_default() {
+    let dir=tempfile::tempdir().unwrap();
+    let script=dir.path().join("native.py");
+    fs::write(&script,r#"
+import json,sys
+assert sys.argv[1:] == [], 'an override reached native CLI'
+print(json.dumps({"type":"thread.started","thread_id":"fixture"}))
+print(json.dumps({"type":"turn.started"}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}))
+"#).unwrap();
+    let profile=Profile {driver:"codex".into(),executable:script,home:dir.path().into(),version:"fixture".into(),tool_domains:vec![]};
+    let invocation=Invocation{profile:&profile,scratch:dir.path(),transport:Transport::Fixture,_agy_config_guard:None};
+    let job:Job=serde_json::from_value(json!({"provider":"fixture","model":"","input":"test","instructions":""})).unwrap();
+    let args:Vec<_>=job.cli_model_args().collect();
+    let response=codex::native_agent(&invocation,&args).await.unwrap();
+    assert_eq!(response["outcome"],"completed");
+    assert!(response.get("meta").is_none());
 }
 
 #[tokio::test]

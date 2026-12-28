@@ -282,3 +282,29 @@ fn acknowledged_retention_preserves_identity_and_never_compacts_unresolved() {
     assert!(!ledger.compact_record(&other, "job-186", 1000, 10).unwrap());
     assert_eq!(ledger.get(&other, "job-186").unwrap().unwrap().receipt(), Some(unknown));
 }
+
+#[test]
+fn null_model_is_bound_to_native_offer_and_unknown_observation_is_not_a_fake_id() {
+    let root=tempfile::tempdir().unwrap();
+    let ledger=JobLedger::open(&root.path().join("private")).unwrap();
+    let binding=scope("native", "native-registration");
+    let fixtures=fixtures();
+    let mut offer=fixtures["valid"]["cli_agent"].clone();
+    let mut req:Value=serde_json::from_str(offer["request_json"].as_str().unwrap()).unwrap();
+    req["provider"]["driver"]=json!("codex");
+    req["provider"]["model"]=Value::Null;
+    offer=offer_with_request(&offer,&req.to_string());
+    ledger.accept_offer(&binding,&offer).unwrap();
+    let mut receipt=fixtures["valid"]["completed"].clone();
+    receipt["request_sha256"]=offer["request_sha256"].clone();
+    receipt["provider_driver"]=json!("codex");
+    receipt["model"]=Value::Null;
+    assert!(ledger.commit_receipt(&binding,&receipt).is_ok());
+    let pinned=scope("pinned", "pinned-registration");
+    ledger.accept_offer(&pinned,&fixtures["valid"]["cli_agent"]).unwrap();
+    receipt["request_sha256"]=fixtures["valid"]["cli_agent"]["request_sha256"].clone();
+    assert!(ledger.commit_receipt(&pinned,&receipt).is_err());
+    let mut api:Value=serde_json::from_str(fixtures["valid"]["api_lease"]["request_json"].as_str().unwrap()).unwrap();
+    api["provider"]["model"]=Value::Null;
+    assert!(ledger.accept_offer(&binding,&offer_with_request(&fixtures["valid"]["api_lease"],&api.to_string())).is_err());
+}

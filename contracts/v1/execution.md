@@ -129,3 +129,22 @@ Separate controller and Runner tests must prove durable submission and
 refresh races, stale-attempt fencing, approval enforcement, no cross-client
 credential or file access, provider-specific readiness, and end-to-end
 behavior.
+
+### Native model default (Runner 0.1.3+)
+
+A `cli_agent` or `cli_inference` offer for Codex or compatible Claude may carry
+`provider.model: null` (an explicit JSON null, not an empty string, wildcard ID, or omitted field).
+Only a matching locally authorized wildcard profile can admit it. A finite
+model allowlist cannot authorize an unresolved native choice. Direct Claude
+and AGY still require model-specific sandbox acceptance: their scoped poll
+reports verified concrete models, not unrestricted default authorization.
+API inference and lease-based credentials require a concrete model.
+
+The CLI does not receive `--model` or a model RPC field for a default choice;
+all existing native permission and sandbox controls remain active. The
+receipt reports the actual effective model if trustworthy provider evidence
+exists. For native CLI streams that do not disclose it, the explicit model
+field is null; attempt usage remains independently reported. Null cannot
+complete a pinned request. Controllers should gate null offers on
+`runner_version >= 0.1.3`; unchanged concrete-model requests and receipts
+remain compatible with existing controllers.
