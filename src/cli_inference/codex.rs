@@ -756,10 +756,51 @@ impl NativeTurn {
     }
 }
 
+// Retain only aggregate tool status for local diagnostics. Never print
+// command lines, model messages, file names, tool output or credentials.
+#[derive(Default)]
+struct ToolCounts {
+    commands: usize,
+    successful: usize,
+    patches: usize,
+}
+
+impl ToolCounts {
+    fn observe(&mut self, event: &Value) {
+        if event["type"] != "item.completed" { return; }
+        let item = &event["item"];
+        match item["type"].as_str() {
+            Some("command_execution") => {
+                self.commands += 1;
+                self.successful += usize::from(item["exit_code"] == 0);
+            }
+            Some("file_change") => self.patches += 1,
+            _ => {}
+        }
+    }
+}
+
 pub(crate) async fn native_agent(p:&Invocation<'_>,args:&[&str])->Result<Value> {
     let mut turn=NativeTurn::default();
-    let status=p.observe_lines(args,|event|turn.observe(event)).await?;
+    let mut counts=ToolCounts::default();
+    let status=p.observe_lines(args,|event| {
+        counts.observe(&event);
+        turn.observe(event)
+    }).await?;
+    eprintln!("Codex workspace: commands={} succeeded={} file_change_events={}",
+        counts.commands, counts.successful, counts.patches);
     Ok(turn.result(status))
+}
+
+#[cfg(test)]
+#[test]
+fn tool_counts_only_record_completed_events() {
+    let mut counts = ToolCounts::default();
+    for (kind, code) in [("item.started",0),("item.completed",0),("item.completed",1)] {
+        counts.observe(&json!({"type":kind,"item":{"type":"command_execution","exit_code":code}}));
+    }
+    counts.observe(&json!({"type":"item.completed","item":{"type":"file_change"}}));
+    assert_eq!((counts.commands,counts.successful,counts.patches),(2,1,1));
 }
 
 #[cfg(test)]
@@ -831,4 +872,55 @@ fn typed_codex_turn_errors_keep_categories_without_raw_message_or_reset_inferenc
     let disconnected=codex_turn_failure(&turn(json!({"responseStreamDisconnected":{"httpStatusCode":502}})));
     assert_eq!(disconnected["outcome"],"unknown");
     assert_eq!(disconnected["provider_error"]["http_status"],502);
+}
+
+/// Explicit structured output only. Workspace and artifact jobs still require
+/// their files. Never promote an arbitrary last chat message or a partial turn.
+pub(crate) async fn structured_agent(
+    p: &Invocation<'_>, args: &[&str], input: &[u8],
+) -> Result<Value> {
+    let (status, bytes) = p.capture_observed(args, input).await?;
+    structured_result(status, &bytes)
+}
+
+fn structured_result(status: std::process::ExitStatus, bytes: &[u8]) -> Result<Value> {
+    let mut turn = NativeTurn::default();
+    let mut candidate = None;
+    ensure!(bytes.ends_with(b"\n"), "truncated structured event");
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let event = decode(line)?;
+        if event["type"] == "item.completed" && event["item"]["type"] == "agent_message" {
+            ensure!(turn.started && turn.completed.is_none() && candidate.is_none(),
+                    "unexpected structured message");
+            candidate = Some(event["item"]["text"].as_str().context("missing structured output")?.to_owned());
+        }
+        turn.observe(event)?;
+    }
+    let mut result = turn.result(status);
+    if result["outcome"] == "completed" {
+        let limit = crate::resources::output_limit(super::MAX_VALUE_BYTES)?;
+        let valid = candidate.filter(|s| s.len() <= limit && super::parse_unique(s).is_ok_and(|v| v.is_object()));
+        match valid {
+            Some(text) => result["text"] = json!(text),
+            None => return Ok(crate::controller_probe::agent_failure(result, "invalid_workspace_result")),
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn structured_agent_requires_complete_successful_turn() {
+    use std::os::unix::process::ExitStatusExt;
+    let run = |code, data: &str| structured_result(std::process::ExitStatus::from_raw(code), data.as_bytes());
+    let events = |text: &str| format!("{}\n{}\n{}\n", json!({"type":"turn.started"}),
+        json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+        json!({"type":"turn.completed","usage":{"input_tokens":12}}));
+    let good = events(r#"{"items":[]}"#);
+    assert_eq!(run(0, &good).unwrap()["text"], r#"{"items":[]}"#);
+    assert!(run(256, &good).unwrap().get("text").is_none());
+    assert!(run(0, good.trim_end()).is_err());
+    for bad in ["not json", "[]", r#"{"a":1,"a":2}"#] {
+        assert!(run(0,&events(bad)).unwrap().get("text").is_none());
+    }
 }

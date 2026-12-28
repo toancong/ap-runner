@@ -273,6 +273,21 @@ async fn execute_sandbox(root: &Path, job: &Job, driver: &str, schema: &Value, a
         }
         "codex" if direct => {
             let mut args = cli_inference::codex::AGENT_ARGS.to_vec();
+            // Only an explicitly marked, JSON-only request can use Codex's
+            // schema output. Keep the exact native sandbox and preflight.
+            if artifact_request.is_none() && !native_mcp && !acceptance
+                && schema["title"] == "runner-structured-response-v1"
+            {
+                if schema["description"] == "runner-low-effort-v1" {
+                    args.extend(["-c", r#"model_reasoning_effort="low""#]);
+                }
+                State::write(&scratch.join("response-schema.json"), schema)?;
+                args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
+                    "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model,
+                    "--output-schema", "/workspace/response-schema.json", "-"]);
+                let input = serde_json::to_vec(&descriptor)?;
+                return cli_inference::codex::structured_agent(&invocation, &args, &input).await;
+            }
             if native_mcp { args.extend(["-c",crate::native_mcp::codex_config()]); }
             args.extend(["--ask-for-approval", "never", "exec", "--ignore-user-config",
                 "--skip-git-repo-check", "--ephemeral", "--json", "--model", &job.model, PROMPT]);
