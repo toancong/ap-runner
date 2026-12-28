@@ -115,6 +115,8 @@ unregistration does not imply controller-side revocation. For explicit
 non-interactive replacement of an existing alias, use
 `register --alias controller-b --url "$CONTROLLER_URL" --replace < "$TOKEN_FILE"`;
 non-interactive local removal requires `unregister --alias controller-b --yes`.
+If the controller retains the public registration ID after revoking credentials, replacement accepts that ID only with a newer credential generation and a distinct refresh token. Ordinary session refresh may rotate tokens within the same controller revocation epoch; a lower generation or reused refresh token is rejected. Each replacement creates a new local incarnation, preserving other aliases and fencing old outboxes.
+
 The command must wait for the alias lifecycle to quiesce before changing
 identity; operators may revoke an old registration controller-side to fence
 its active leases. The other alias remains active.

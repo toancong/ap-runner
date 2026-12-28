@@ -457,7 +457,7 @@ impl Store {
                 && binding.controller_url == request.controller_url
                 && binding.registration_id == request.registration_id
                 && binding.registration_id == response.registration_id
-                && response.credential_generation > binding.credential_generation
+                && response.credential_generation >= binding.credential_generation
                 && response.refresh_token != binding.refresh_token,
             "stale or mismatched controller session"
         );
@@ -636,8 +636,13 @@ impl Client {
         Self::verify_session(&session)?;
         if replace {
             let previous = store.binding(alias)?;
-            ensure!(previous.registration_id != session.registration_id || controller_url(&previous.controller_url)? != url,
-                "replacement must have an independent registration identity");
+            // A controller may retain the public Runner ID while revoking its
+            // entire credential family. Only an increased fencing epoch and a
+            // new refresh secret can replace that same binding. A fresh local
+            // incarnation isolates all old outbox/workspace state.
+            ensure!(previous.registration_id != session.registration_id || controller_url(&previous.controller_url)? != url
+                || (session.credential_generation > previous.credential_generation && session.refresh_token != previous.refresh_token),
+                "replacement must have an independent registration identity or newer revocation epoch");
         }
         Store::save_enrollment(&path, url, &session, config, Some(Uuid::new_v4().to_string()))?;
         Ok(session)
@@ -665,6 +670,7 @@ impl Client {
         if let Some(session) = cache.as_ref() {
             if session.registration_id == binding.registration_id
                 && session.credential_generation == binding.credential_generation
+                && session.refresh_token == binding.refresh_token
                 && session.access_expires_at > unix_now()?.saturating_add(30) {
                 return Ok(session.clone());
             }
@@ -688,7 +694,8 @@ impl Client {
         let binding: Binding = State::read(&path)?;
         ensure!(
             binding.registration_id == session.registration_id
-                && binding.credential_generation == session.credential_generation,
+                && binding.credential_generation == session.credential_generation
+                && binding.refresh_token == session.refresh_token,
             "controller binding changed before heartbeat"
         );
         let endpoint = controller_url(&binding.controller_url)?.join("heartbeat")?;
@@ -1881,6 +1888,71 @@ mod url_tests {
         assert_eq!(store.begin_refresh("test").unwrap().refresh_token,"fixture-new-refresh");
     }
 
+
+    #[test]
+    fn refresh_allows_rotated_tokens_within_controller_revocation_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("state")).unwrap();
+        let now = unix_now().unwrap();
+        let old = Session { version:1, registration_id:"registration-a".into(), credential_generation:1,
+            token_type:"Bearer".into(), access_token:"old-access".into(), refresh_token:"old-refresh".into(),
+            access_expires_at:now+300, refresh_expires_at:now+3600 };
+        store.enroll("ap", "http://localhost:12345/runner/v1/", &old).unwrap();
+        let request = store.begin_refresh("ap").unwrap();
+        let mut next = old.clone();
+        next.access_token = "new-access".into();
+        next.refresh_token = "new-refresh".into();
+        store.finish_refresh("ap", &request, &next).unwrap();
+        assert_eq!(store.begin_refresh("ap").unwrap().refresh_token, "new-refresh");
+        assert!(store.finish_refresh("ap", &request, &next).is_err());
+    }
+
+    #[tokio::test]
+    async fn re_registration_same_identity_requires_new_revocation_epoch_and_preserves_other_alias() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("state")).unwrap();
+        let now = unix_now().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/runner/v1/", listener.local_addr().unwrap());
+        let old = Session { version:1, registration_id:"registration-a".into(), credential_generation:1,
+            token_type:"Bearer".into(), access_token:"old-access".into(), refresh_token:"old-refresh".into(),
+            access_expires_at:now+300, refresh_expires_at:now+3600 };
+        store.enroll("ap", &base, &old).unwrap();
+        let mut other = old.clone();
+        other.registration_id = "registration-b".into();
+        store.enroll("avg", &base, &other).unwrap();
+        let old_incarnation = store.binding("ap").unwrap().incarnation;
+        let server = tokio::spawn(async move {
+            for generation in [1, 2] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0; 1];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    headers.push(byte[0]);
+                    assert!(headers.len() < 8192);
+                }
+                let text = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                assert!(text.starts_with("post /runner/v1/enroll "));
+                let len: usize = text.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                let mut body = vec![0; len];
+                stream.read_exact(&mut body).await.unwrap();
+                let response = json!({"version":1,"registration_id":"registration-a","credential_generation":generation,
+                    "token_type":"Bearer","access_token":"new-access","refresh_token":"new-refresh",
+                    "access_expires_at":now+300,"refresh_expires_at":now+3600}).to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::new().unwrap();
+        let config = store.binding("ap").unwrap().config;
+        assert!(client.enroll_configured(&store, "ap", &base, "fixture", config.clone(), true).await.is_err());
+        let next = client.enroll_configured(&store, "ap", &base, "fixture", config, true).await.unwrap();
+        assert_eq!(next.credential_generation, 2);
+        assert_ne!(store.binding("ap").unwrap().incarnation, old_incarnation);
+        assert_eq!(store.binding("avg").unwrap().refresh_token, "old-refresh");
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn renewal_refuses_alias_rebound_to_another_controller_even_with_same_registration() {
