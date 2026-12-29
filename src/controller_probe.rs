@@ -700,10 +700,15 @@ impl ProbeOutbox {
     // The caller must hold its binding probe-run lock over load/send/clear.
     pub fn load(&self, alias: &str, registration_id: &str) -> Result<Option<PendingProbe>> {
         let path = self.path(alias)?;
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        let pending: PendingProbe = State::read(&path)?;
+        // Status/admission scans do not hold the slot's execution lock.
+        // A settled ticket may disappear between discovery and open; this
+        // is absence, not ledger corruption. All other read errors stay fatal.
+        let pending: PendingProbe = match State::read(&path) {
+            Ok(pending) => pending,
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         ensure!(
             pending.registration_id == registration_id,
             "pending probe belongs to a different registration"

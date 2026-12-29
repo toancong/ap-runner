@@ -30,8 +30,25 @@ stages; they may overlap. Pending receipts, unsettled claims and unresolved
 artifact attempts are read from durable state. Unavailable measurements remain
 null. CPU is a short host sample; memory and disk are actual host observations,
 not per-job usage. Service state and verified daemon uptime are distinct from
-controller connectivity. Logs carry alias, opaque job/attempt IDs, driver and
-stage for correlation; do not paste raw vendor output or credentials.
+controller connectivity. An incomplete alias observation also makes the total
+claimed count unknown rather than zero. Failure to publish an ephemeral local
+status snapshot does not terminate already-admitted work. The daemon logs a
+storage diagnostic and refreshes the snapshot when storage is available.
+A connection failure reports the fixed
+stage (session or heartbeat), reason and HTTP status when known; use them to
+check the controller address/TLS, protocol revision, credential or controller
+service, without exposing request/response bodies. A successful heartbeat clears
+the connection failure; it still does not verify a provider.
+
+If a durable outbox cannot be read, `recovery_unavailable` pauses fresh claims
+for that alias while already-admitted workers and the other controllers continue.
+The next heartbeat advertises only the admitted count. Retain the original
+durable state and logs for investigation; do not reset registration or delete
+unknown attempts to clear the blocker. Once the durable scan succeeds again,
+the Runner refreshes capacity before resuming admission.
+
+Logs carry alias, opaque job/attempt IDs, driver and stage for correlation; do
+not paste raw vendor output or credentials.
 
 ## Release and recovery
 
