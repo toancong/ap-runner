@@ -325,3 +325,37 @@ fn native_default_requires_explicit_wildcard_cli_permission_and_never_api() {
     req["provider"]["model"]=json!("");
     assert!(select_policy(&[ProbePolicy { profile:"native",driver:"codex",model:"*" }],&req).is_none());
 }
+
+#[test]
+fn concurrent_outbox_observation_tolerates_receipt_settlement_without_hiding_corruption() {
+    use ap_runner::controller_probe::ProbeOutbox;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let reader = ProbeOutbox::open(&state).unwrap();
+    let writer = ProbeOutbox::open(&state).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let done_writer = done.clone();
+        let handle = scope.spawn(move || {
+            for _ in 0..200 {
+                writer.save("alpha", "registration", &json!({"job_key":"fixture"}),
+                    "synthetic-proof", 2_000_000_000).unwrap();
+                writer.clear("alpha").unwrap();
+            }
+            done_writer.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) {
+            let snapshot = reader.load("alpha", "registration");
+            // No NotFound error is allowed when the old ticket disappears
+            // between observing its pathname and opening its receipt.
+            assert!(snapshot.is_ok(), "concurrent settlement observation: {:?}",snapshot.err());
+            if let Some(ticket) = snapshot.unwrap() {
+                assert_eq!(ticket.lease_token, "synthetic-proof");
+            }
+        }
+        handle.join().unwrap();
+    });
+    std::fs::write(state.join("probe-outbox-alpha.json"), b"invalid JSON").unwrap();
+    assert!(reader.load("alpha","registration").is_err());
+}

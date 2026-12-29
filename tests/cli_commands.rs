@@ -142,16 +142,19 @@ fn status_reports_empty_private_state_without_credentials() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_binary_daemon_loads_new_aliases_and_drains() {
     use serde_json::{Value, json};
-    use std::{collections::HashMap, process::Stdio, sync::{Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+    use std::{collections::HashMap, process::Stdio, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, process::Command as AsyncCommand};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/runner/v1/", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
     let records = seen.clone();
+    let beta_failure_phase = Arc::new(AtomicUsize::new(0));
+    let beta_failure_server = beta_failure_phase.clone();
     let server = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let records = records.clone();
+            let beta_failure = beta_failure_server.clone();
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 while !bytes.ends_with(b"\r\n\r\n") {
@@ -183,14 +186,22 @@ async fn one_binary_daemon_loads_new_aliases_and_drains() {
                         let token = request["refresh_token"].as_str().unwrap();
                         assert!(token.starts_with(&format!("refresh-{id}-")));
                         let generation: u64 = token.rsplit('-').next().unwrap().parse().unwrap();
-                        (200, session(id,generation+1))
+                        if id == "beta" && beta_failure.load(Ordering::Acquire) == 0 {
+                            (503, json!({"error":"private-response-body"}))
+                        } else {
+                            (200, session(id,generation+1))
+                        }
                     }
                     "heartbeat" => {
                         let id = request["registration_id"].as_str().unwrap();
                         assert!(header.to_ascii_lowercase().contains(&format!("authorization: bearer access-{id}-")));
                         assert_eq!(request["capacity"],0); // no operator-approved execution profile
-                        *records.lock().unwrap().entry(id.to_owned()).or_default() += 1;
-                        (200,json!({"version":1,"registration_id":id,"poll_after_seconds":1}))
+                        if id == "beta" && beta_failure.load(Ordering::Acquire) == 1 {
+                            (503, json!({"error":"private-response-body"}))
+                        } else {
+                            *records.lock().unwrap().entry(id.to_owned()).or_default() += 1;
+                            (200,json!({"version":1,"registration_id":id,"poll_after_seconds":1}))
+                        }
                     }
                     _ => panic!("Registration-only aliases must not poll jobs"),
                 };
@@ -225,7 +236,44 @@ async fn one_binary_daemon_loads_new_aliases_and_drains() {
             while !seen.lock().unwrap().contains_key(id) { tokio::time::sleep(Duration::from_millis(50)).await; }
         }).await.unwrap();
     }
-    wait_for(&seen,"alpha").await; wait_for(&seen,"beta").await;
+    wait_for(&seen,"alpha").await;
+    // A controller error must be actionable, but response bodies and secrets
+    // must never appear in operator observations. Other aliases stay healthy.
+    for (phase, expected_stage) in ["session", "heartbeat"].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let output = command("status").arg("--json").output().await.unwrap();
+                assert!(output.status.success());
+                let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
+                if let Some(beta) = snapshot["controllers"].as_array().unwrap().iter()
+                    .find(|v| v["alias"] == "beta" && v["connection"] == "reconnecting"
+                        && v["connection_failure"]["stage"] == expected_stage) {
+                    assert_eq!(beta["connection_failure"]["reason"], "http_rejected");
+                    assert_eq!(beta["connection_failure"]["http_status"], 503);
+                    assert!(beta["advertised_capacity"].is_null());
+                    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-response-body"));
+                    assert!(snapshot["controllers"].as_array().unwrap().iter().any(|v|
+                        v["alias"] == "alpha" && v["connection"] == "needs_configuration"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        beta_failure_phase.store(phase + 1, Ordering::Release);
+    }
+    wait_for(&seen,"beta").await;
+    // Heartbeat success is observed only after the status snapshot is persisted.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = command("status").arg("--json").output().await.unwrap();
+            let value: Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+            if value["controllers"].as_array().unwrap().iter().all(|v|
+                v["connection"] == "needs_configuration" && v["connection_failure"].is_null()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
     let status=command("status").output().await.unwrap();
     let text=String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("Runner: Running") && text.contains("Total configured capacity: 6"));
@@ -269,6 +317,35 @@ async fn one_binary_daemon_loads_new_aliases_and_drains() {
     let output=tokio::time::timeout(Duration::from_secs(20), daemon.wait_with_output()).await.unwrap().unwrap();
     assert!(output.status.success(),"{:?}",output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Runner drained."));
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(!diagnostics.contains("private-response-body"));
+    assert!(!diagnostics.contains("refresh-") && !diagnostics.contains("access-"));
+
+    // Restart the actual daemon over the same state and controller sessions,
+    // without re-enrolling either alias or restoring a removed alias.
+    let prior = seen.lock().unwrap().clone();
+    let restarted = command("daemon").stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true).spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let connected = {
+                let records = seen.lock().unwrap();
+                ["alpha2", "gamma"].iter().all(|id|
+                    records.get(*id).copied().unwrap_or(0) > prior.get(*id).copied().unwrap_or(0))
+            };
+            if connected { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(store.aliases().unwrap(), vec!["alpha", "gamma"]);
+    assert_eq!(store.alias_info("alpha").unwrap().registration_id, "alpha2");
+    assert_eq!(store.alias_info("alpha").unwrap().config.capacity, 3);
+    assert_eq!(seen.lock().unwrap().get("beta"), prior.get("beta"));
+    assert_eq!(unsafe { libc::kill(restarted.id().unwrap() as libc::pid_t,libc::SIGTERM) },0);
+    let restarted_output = tokio::time::timeout(Duration::from_secs(20),restarted.wait_with_output())
+        .await.unwrap().unwrap();
+    assert!(restarted_output.status.success());
+    assert!(String::from_utf8_lossy(&restarted_output.stdout).contains("Runner drained."));
     server.abort();
 }
 
@@ -306,4 +383,37 @@ fn state_format_reports_reader_and_writer_compatibility() {
     assert!(output.status.success());
     let format: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(format, serde_json::json!({"minimum_read":1,"maximum_read":2,"write":2}));
+}
+
+#[test]
+fn partial_observation_never_reports_unknown_active_jobs_as_zero() {
+    use fs2::FileExt;
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, time::{SystemTime, UNIX_EPOCH}};
+    use ap_runner::controller::{Store, Session};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let store = Store::open(&state).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    store.enroll("alpha", "http://127.0.0.1:27010/runner/v1/", &Session {
+        version: 1, registration_id: "alpha".into(), credential_generation: 1,
+        token_type: "Bearer".into(), access_token: "private-access".into(),
+        refresh_token: "private-refresh".into(), access_expires_at: now+600,
+        refresh_expires_at: now+3600,
+    }).unwrap();
+    // Deterministically exercise the supervisor-start window before an
+    // alias has published its first observation.
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .mode(0o600).open(state.join("daemon.lock")).unwrap();
+    lock.lock_exclusive().unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear().args(["status", "--json", "--state"]).arg(&state).output().unwrap();
+    assert!(status.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["daemon_running"], true);
+    assert_eq!(value["partial"], true);
+    assert!(value["controllers"][0]["claimed"].is_null());
+    assert!(value["total_claimed"].is_null());
+    let text = Command::new(env!("CARGO_BIN_EXE_ap-runner"))
+        .env_clear().args(["status", "--state"]).arg(&state).output().unwrap();
+    assert!(String::from_utf8_lossy(&text.stdout).contains("Total active jobs: unknown"));
 }

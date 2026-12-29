@@ -71,6 +71,13 @@ impl State {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)?;
         let m = file.metadata()?;
+        // The file may have been atomically removed after open but before
+        // fstat (e.g. a receipt's outbox ticket during settlement). Report
+        // that vanished entry as absence; do not use the detached contents.
+        // A nonregular descriptor or multiple hard links are still invalid.
+        if m.is_file() && m.nlink() == 0 {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
         ensure!(m.is_file() && m.nlink() == 1 && m.len() <= MAX_STATE_BYTES, "invalid state file");
         let mut bytes = Vec::new();
         file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;

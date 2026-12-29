@@ -372,6 +372,58 @@ async fn six_provider_processes_overlap_before_any_receipt() {
     assert_eq!(a.scoped_polls.load(Ordering::Acquire),4);
     assert_eq!(b.scoped_polls.load(Ordering::Acquire),2);
     assert_eq!(a.receipts.load(Ordering::Acquire)+b.receipts.load(Ordering::Acquire),0);
+
+    // Status is an observation, not execution authority. A failed atomic
+    // status replacement must not kill in-flight provider processes.
+    let status_path = store.status_path("overlap-a").unwrap();
+    let mut unavailable = false;
+    for _ in 0..20 {
+        match std::fs::remove_file(&status_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("remove fixture status: {e}"),
+        }
+        match std::fs::create_dir(&status_path) {
+            Ok(()) => { unavailable = true; break; }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("make unavailable fixture status: {e}"),
+        }
+    }
+    assert!(unavailable, "could not inject unavailable status file");
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(!first.is_finished());
+    assert_eq!(fixture.active.load(Ordering::Acquire),6);
+    std::fs::remove_dir(&status_path).unwrap();
+    wait(||store.alias_info("overlap-a").unwrap().executing==4).await;
+
+    // A stale/corrupt durable ticket in another slot must stop new admission
+    // for its controller, not drop the JoinSet and terminate live processes.
+    let binding = store.binding("overlap-a").unwrap();
+    let dir = store.state.root().join("controller-outboxes").join("overlap-a")
+        .join(binding.incarnation.as_deref().unwrap()).join(&binding.registration_id).join("slot-255");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let ticket = dir.join("probe-outbox-overlap-a.json");
+    crate::state::State::write(&ticket, &json!({"damaged_ticket":true})).unwrap();
+    wait(||store.alias_info("overlap-a").unwrap().status=="recovery_unavailable").await;
+    assert!(!first.is_finished());
+    assert!(!second.is_finished());
+    assert_eq!(fixture.active.load(Ordering::Acquire),6);
+    assert_eq!(a.polls.load(Ordering::Acquire),4);
+    assert_eq!(b.polls.load(Ordering::Acquire),2);
+    assert_eq!(store.alias_info("overlap-b").unwrap().status,"connected");
+    let mut expanded = store.alias_config("overlap-a").unwrap();
+    expanded.capacity=5;
+    store.configure_alias("overlap-a",expanded.clone()).unwrap();
+    wait(||store.alias_info("overlap-a").unwrap().config.capacity==5
+        && store.alias_info("overlap-a").unwrap().advertised_capacity==Some(4)).await;
+    assert_eq!(a.polls.load(Ordering::Acquire),4, "corrupt recovery must not claim spare capacity");
+    expanded.capacity=4;
+    store.configure_alias("overlap-a",expanded).unwrap();
+    // External repair of the fixture only; production does not discard an
+    // unreadable durable ticket, and resumes only after it is readable.
+    std::fs::remove_file(ticket).unwrap();
+    wait(||store.alias_info("overlap-a").unwrap().status=="connected").await;
     stop_a.store(true,Ordering::Release);
     stop_b.store(true,Ordering::Release);
     fixture.release.store(true,Ordering::Release);

@@ -136,6 +136,36 @@ impl AliasConfig {
         Ok(())
     }
 }
+/// Fixed local diagnostic metadata. Never persist remote bodies, URLs, or
+/// credentials in the operator status snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionFailure {
+    stage: ConnectionStage,
+    reason: ConnectionReason,
+    http_status: Option<u16>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionStage { Session, Heartbeat }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionReason {
+    TransportUnavailable, HttpRejected, InvalidResponse, Interrupted,
+    LocalOrProtocolError, CredentialExpired,
+}
+impl ConnectionFailure {
+    fn from_error(stage: ConnectionStage, error: &anyhow::Error) -> Self {
+        let (reason, http_status) = match error.downcast_ref::<ControllerError>() {
+            Some(ControllerError::Unavailable) => (ConnectionReason::TransportUnavailable, None),
+            Some(ControllerError::Rejected(code)) => (ConnectionReason::HttpRejected, Some(*code)),
+            Some(ControllerError::InvalidResponse) => (ConnectionReason::InvalidResponse, None),
+            Some(ControllerError::Interrupted) => (ConnectionReason::Interrupted, None),
+            _ => (ConnectionReason::LocalOrProtocolError, None),
+        };
+        Self { stage, reason, http_status }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AliasInfo {
     pub alias: String,
@@ -153,6 +183,8 @@ pub struct AliasInfo {
     pub last_heartbeat_at: Option<u64>,
     #[serde(default)]
     pub active_artifact_transfers: usize,
+    #[serde(default)]
+    pub connection_failure: Option<ConnectionFailure>,
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct AliasStatus {
@@ -170,6 +202,8 @@ struct AliasStatus {
     last_heartbeat_at: Option<u64>,
     #[serde(default)]
     active_artifact_transfers: usize,
+    #[serde(default)]
+    connection_failure: Option<ConnectionFailure>,
     observed_at: u64,
 }
 
@@ -333,11 +367,11 @@ impl Store {
         Ok(self.state.root().join(format!("controller-status-{alias}.json")))
     }
     #[allow(clippy::too_many_arguments)]
-    fn status(&self, alias: &str, registration_id: &str, incarnation: Option<&str>, status: &str, active: usize, executing: usize, advertised_capacity: Option<usize>, effective_capacity: usize, last_heartbeat_at:Option<u64>, active_artifact_transfers:usize) -> Result<()> {
+    fn status(&self, alias: &str, registration_id: &str, incarnation: Option<&str>, status: &str, active: usize, executing: usize, advertised_capacity: Option<usize>, effective_capacity: usize, last_heartbeat_at:Option<u64>, active_artifact_transfers:usize, connection_failure: Option<&ConnectionFailure>) -> Result<()> {
         let path=self.status_path(alias)?;
         let current=AliasStatus { registration_id: registration_id.into(), incarnation: incarnation.map(str::to_owned),
             status: status.into(), active, executing, advertised_capacity, effective_capacity,last_heartbeat_at,
-            active_artifact_transfers, observed_at: unix_now()? };
+            active_artifact_transfers, connection_failure: connection_failure.cloned(), observed_at: unix_now()? };
         // Refresh unchanged liveness every five seconds, instead of fsyncing
         // the same status four times a second per alias.
         if let Ok(mut previous)=State::read::<AliasStatus>(&path) {
@@ -352,7 +386,7 @@ impl Store {
     /// job receipts and credentials are not modified.
     pub(crate) fn mark_connecting(&self, alias: &str) -> Result<()> {
         let binding = self.binding(alias)?;
-        self.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "connecting", 0, 0, None, 0, None, 0)
+        self.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "connecting", 0, 0, None, 0, None, 0, None)
     }
     pub fn alias_info(&self, alias: &str) -> Result<AliasInfo> {
         let binding = self.binding(alias)?;
@@ -364,7 +398,8 @@ impl Store {
             active: live.as_ref().map(|s| s.active).unwrap_or(0),
             executing: live.as_ref().map(|s| s.executing).unwrap_or(0),
             advertised_capacity: live.as_ref().and_then(|s| s.advertised_capacity), effective_capacity: live.as_ref().map_or(0, |s| s.effective_capacity),
-            last_heartbeat_at:live.as_ref().and_then(|s|s.last_heartbeat_at),active_artifact_transfers:live.as_ref().map_or(0,|s|s.active_artifact_transfers) })
+            last_heartbeat_at:live.as_ref().and_then(|s|s.last_heartbeat_at),active_artifact_transfers:live.as_ref().map_or(0,|s|s.active_artifact_transfers),
+            connection_failure:live.and_then(|s|s.connection_failure) })
     }
 
     pub(crate) fn pending_status(&self,alias:&str)->Result<Value> {
@@ -729,10 +764,20 @@ impl Client {
         let mut identity = String::new();
         let mut blocked = false;
         let mut auth_rejected = false;
+        let mut connection_failure = None;
+        let mut recovery_blocked = false;
         let mut status = "connecting";
         let mut delay = 1u64;
         let mut last_config: Option<(AliasConfig, Vec<OwnedPolicy>)> = None;
         let mut last_pressure = None;
+        let mut status_write_failed = false;
+        let mut publish_status = |result: Result<()>| {
+            let failed = result.is_err();
+            if failed && !status_write_failed {
+                eprintln!("[alias:{alias}] Cannot publish local status observation; inspect state storage. Active execution retained.");
+            }
+            status_write_failed = failed;
+        };
         loop {
             while let Some(result) = jobs.try_join_next() {
                 match result {
@@ -781,6 +826,8 @@ impl Client {
                 *cache.lock().await = None;
                 blocked = false;
                 auth_rejected = false;
+                connection_failure = None;
+                recovery_blocked = false;
                 legacy = false;
                 scoped = false;
                 advertised = None;
@@ -801,13 +848,13 @@ impl Client {
                 next_admit = std::time::Instant::now();
                 last_pressure = Some(ready);
             }
-            let effective_capacity = if ready {
+            let effective_capacity = if ready && !recovery_blocked {
                 crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { config.capacity })
             } else { active.load(Ordering::Acquire) };
             if shutdown.load(Ordering::Acquire) {
-                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire))?;
+                publish_status(store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire),connection_failure.as_ref()));
                 if jobs.is_empty() {
-                    store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "stopped", 0, 0, None, 0,last_heartbeat,0)?;
+                    publish_status(store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "stopped", 0, 0, None, 0,last_heartbeat,0,connection_failure.as_ref()));
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -817,7 +864,7 @@ impl Client {
             // registration. Do not initiate another heartbeat or claim.
             let admitted = store.state.lock_shared(&format!("controller-admit-{alias}"));
             if admitted.is_err() {
-                store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire))?;
+                publish_status(store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), "draining", active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire),connection_failure.as_ref()));
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -839,6 +886,8 @@ impl Client {
                 if binding.refresh_expires_at <= unix_now()? {
                     blocked = true;
                     status = "credential_expired";
+                    connection_failure = Some(ConnectionFailure { stage: ConnectionStage::Session,
+                        reason: ConnectionReason::CredentialExpired, http_status: None });
                     advertised = None;
                 } else {
                     let base = controller_url(&binding.controller_url)?;
@@ -848,7 +897,7 @@ impl Client {
                             let endpoint = controller_url(&binding.controller_url)?.join("heartbeat")?;
                             let count = active.load(Ordering::Acquire);
                             let ceiling = crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped);
-                            let capacity = if ready {
+                            let capacity = if ready && !recovery_blocked {
                                 crate::cli_inference::available_capacity(&store.state, &policies, ceiling, count, scoped)
                             } else { count };
                             let body = if legacy { Heartbeat::registration_only(&session.registration_id, env!("CARGO_PKG_VERSION"))? }
@@ -869,7 +918,8 @@ impl Client {
                                 Ok(ack) => {
                                     last_heartbeat=Some(unix_now()?);
                                     advertised = (!legacy).then_some(capacity);
-                                    status = if !ready { "resource_unavailable" } else if profiles.is_empty() { if store.resolved_profiles(&config).is_ok_and(|p| p.is_empty()) { "needs_configuration" } else { "provider_unavailable" } } else if legacy { "connected_legacy" } else { "connected" };
+                                    connection_failure = None;
+                                    status = if recovery_blocked { "recovery_unavailable" } else if !ready { "resource_unavailable" } else if profiles.is_empty() { if store.resolved_profiles(&config).is_ok_and(|p| p.is_empty()) { "needs_configuration" } else { "provider_unavailable" } } else if legacy { "connected_legacy" } else { "connected" };
                                     // A previously legacy controller can opt in after
                                     // an upgrade without restarting or re-registering.
                                     if legacy && ack.scoped_poll { legacy = false; }
@@ -880,6 +930,7 @@ impl Client {
                                     auth_rejected = false;
                                 }
                                 Err(error) => {
+                                    connection_failure = Some(ConnectionFailure::from_error(ConnectionStage::Heartbeat, &error));
                                     if matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::Rejected(401 | 403))) {
                                         *cache.lock().await = None;
                                         // One rejection triggers refresh. A second rejection
@@ -902,6 +953,7 @@ impl Client {
                             }
                         }
                         Err(error) => {
+                            connection_failure = Some(ConnectionFailure::from_error(ConnectionStage::Session, &error));
                             if matches!(error.downcast_ref::<ControllerError>(), Some(ControllerError::Rejected(401 | 403 | 410))) {
                                 blocked = true;
                                 status = "registration_revoked_or_invalid";
@@ -917,57 +969,80 @@ impl Client {
                 }
             }
             drop(running);
-            if !blocked && matches!(status, "connected" | "connected_legacy" | "needs_configuration" | "provider_unavailable" | "resource_unavailable") &&
+            if !blocked && matches!(status, "connected" | "connected_legacy" | "needs_configuration" | "provider_unavailable" | "resource_unavailable" | "recovery_unavailable") &&
                 std::time::Instant::now() >= next_admit {
                 // Do not count unused capacity as active. Legacy controllers
                 // advertise zero and retain the existing one-claim behavior.
                 let capacity = if ready {
                     crate::cli_inference::execution_capacity(&store.state, &policies, config.capacity, scoped).min(if legacy { 1 } else { advertised.unwrap_or(0) })
                 } else { 0 };
-                let pending = crate::controller_probe::ProbeOutbox::pending_slots(store.state.root(), alias, &binding.registration_id, binding.incarnation.as_deref())?;
-                let mut candidates = pending.clone();
-                // A resource or provider limit may permit only one recovery
-                // slot. Rotate pending tickets so an unstarted/unavailable
-                // claim cannot starve another alias-local durable receipt.
-                let pending_count=candidates.len();
-                if pending_count>0 { candidates.rotate_left(poll_round % pending_count); }
-                if !profiles.is_empty() {
-                    candidates.extend((0..capacity).filter(|slot| !pending.contains(slot)));
-                }
-                for slot in candidates.into_iter().filter(|slot| !occupied.contains(slot)).take(capacity.max(if pending.is_empty() { 0 } else { 1 }).saturating_sub(occupied.len())).collect::<Vec<_>>() {
-                    let client = self.clone();
-                    let root = store.state.root().to_owned();
-                    let alias = alias.to_owned();
-                    let cache = Arc::clone(&cache);
-                    let active = Arc::clone(&active);
-                    let executing = Arc::clone(&executing);
-                    let transferring = Arc::clone(&transferring);
-                    let config = config.clone();
-                    let profiles = profiles.clone();
-                    let registration = binding.registration_id.clone();
-                    let incarnation = binding.incarnation.clone();
-                    let shutdown = Arc::clone(&shutdown);
-                    let scope_start = scoped.then_some(poll_round.wrapping_add(slot));
-                    // Recover old slots even after a capacity reduction, but
-                    // don't poll new work beyond the requested capacity.
-                    let recover_only = slot >= capacity || profiles.is_empty();
-                    occupied.insert(slot);
-                    jobs.spawn(async move {
-                        let result = async {
-                            let store = Store::open(&root)?;
-                            let policies = profiles.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>();
-                            let recovery = AtomicBool::new(true);
-                            let drain = if recover_only { &recovery } else { shutdown.as_ref() };
-                            client.run_slot(&store, &alias, slot, &policies, None, config.max_timeout_seconds,
-                                Some(drain), &cache, Some((&active, &executing, &transferring)), Some((&registration, incarnation.as_deref(), &config)), scope_start).await
-                        }.await;
-                        (slot, result)
-                    });
+                match crate::controller_probe::ProbeOutbox::pending_slots(store.state.root(), alias,
+                    &binding.registration_id, binding.incarnation.as_deref()) {
+                    Ok(_) if recovery_blocked => {
+                        // Re-establish an authoritative capacity advertisement
+                        // before admitting work after the recovery scan succeeds.
+                        recovery_blocked = false;
+                        next_heartbeat = std::time::Instant::now();
+                    }
+                    Ok(pending) => {
+                        let mut candidates = pending.clone();
+                        // A resource or provider limit may permit only one recovery
+                        // slot. Rotate pending tickets so an unstarted/unavailable
+                        // claim cannot starve another alias-local durable receipt.
+                        let pending_count=candidates.len();
+                        if pending_count>0 { candidates.rotate_left(poll_round % pending_count); }
+                        if !profiles.is_empty() {
+                            candidates.extend((0..capacity).filter(|slot| !pending.contains(slot)));
+                        }
+                        for slot in candidates.into_iter().filter(|slot| !occupied.contains(slot)).take(capacity.max(if pending.is_empty() { 0 } else { 1 }).saturating_sub(occupied.len())).collect::<Vec<_>>() {
+                            let client = self.clone();
+                            let root = store.state.root().to_owned();
+                            let alias = alias.to_owned();
+                            let cache = Arc::clone(&cache);
+                            let active = Arc::clone(&active);
+                            let executing = Arc::clone(&executing);
+                            let transferring = Arc::clone(&transferring);
+                            let config = config.clone();
+                            let profiles = profiles.clone();
+                            let registration = binding.registration_id.clone();
+                            let incarnation = binding.incarnation.clone();
+                            let shutdown = Arc::clone(&shutdown);
+                            let scope_start = scoped.then_some(poll_round.wrapping_add(slot));
+                            // Recover old slots even after a capacity reduction, but
+                            // don't poll new work beyond the requested capacity.
+                            let recover_only = slot >= capacity || profiles.is_empty();
+                            occupied.insert(slot);
+                            jobs.spawn(async move {
+                                let result = async {
+                                    let store = Store::open(&root)?;
+                                    let policies = profiles.iter().map(OwnedPolicy::borrow).collect::<Vec<_>>();
+                                    let recovery = AtomicBool::new(true);
+                                    let drain = if recover_only { &recovery } else { shutdown.as_ref() };
+                                    client.run_slot(&store, &alias, slot, &policies, None, config.max_timeout_seconds,
+                                        Some(drain), &cache, Some((&active, &executing, &transferring)), Some((&registration, incarnation.as_deref(), &config)), scope_start).await
+                                }.await;
+                                (slot, result)
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        // A corrupt/unavailable ticket is not permission to
+                        // discard durable evidence. Stop fresh admission while
+                        // admitted workers finish and other aliases continue.
+                        if !recovery_blocked {
+                            eprintln!("[alias:{alias}] Durable recovery scan unavailable; admission paused; inspect private state.");
+                            next_heartbeat = std::time::Instant::now();
+                            advertised = None;
+                        }
+                        recovery_blocked = true;
+                        status = "recovery_unavailable";
+                    }
                 }
                 poll_round = poll_round.wrapping_add(1);
                 next_admit = std::time::Instant::now() + Duration::from_secs(config.interval_seconds);
             }
-            store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), status, active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire))?;
+            let effective_capacity = if recovery_blocked { active.load(Ordering::Acquire) } else { effective_capacity };
+            publish_status(store.status(alias, &binding.registration_id, binding.incarnation.as_deref(), status, active.load(Ordering::Acquire), executing.load(Ordering::Acquire), advertised, effective_capacity,last_heartbeat,transferring.load(Ordering::Acquire),connection_failure.as_ref()));
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }

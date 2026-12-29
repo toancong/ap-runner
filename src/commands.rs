@@ -314,19 +314,22 @@ async fn status(#[arg(long)] state: Option<String>, #[arg(long)] json: bool, con
     let mut total_active=0usize;
     let mut total_capacity=0usize;
     let mut incomplete=false;
+    let mut counts_complete=true;
+    let mut config_complete=true;
     for alias in store.aliases().map_err(failure)? {
         let info=match store.alias_info(&alias) {
             Ok(info)=>info,
-            Err(_)=>{controllers.push(json!({"alias":alias,"registration":"invalid_local_state","connection":"unknown"}));incomplete=true;continue;}
+            Err(_)=>{controllers.push(json!({"alias":alias,"registration":"invalid_local_state","connection":"unknown"}));incomplete=true;counts_complete=false;config_complete=false;continue;}
         };
         let observed=running && info.status!="not_running";
         let active=observed.then_some(info.active);
         let effective=observed.then_some(info.effective_capacity);
         let advertised=if observed {info.advertised_capacity} else {None};
-        if running && !observed { incomplete=true; }
+        if running && !observed { incomplete=true; counts_complete=false; }
         let state=if running {info.status.as_str()} else {"daemon_stopped"};
         let limitation=match state {
             "resource_unavailable"=>"host_resource_pressure",
+            "recovery_unavailable"=>"durable_recovery_unavailable",
             "provider_unavailable"=>"local_provider_prerequisites",
             "needs_configuration"=>"no_approved_profiles",
             "connected_legacy"=>"legacy_controller_single_claim",
@@ -354,6 +357,7 @@ async fn status(#[arg(long)] state: Option<String>, #[arg(long)] json: bool, con
             "connection":state,"credential_state":if now==0{"unknown"}else if info.refresh_expires_at<=now{"expired"}else if state=="registration_revoked_or_invalid"{"rejected"}else{"refresh_not_expired"},
             "credential_generation":info.credential_generation,"refresh_expires_at":info.refresh_expires_at,
             "last_heartbeat_at":info.last_heartbeat_at,"configured_capacity":info.config.capacity,
+            "connection_failure":if observed { info.connection_failure.as_ref() } else { None },
             "effective_capacity":effective,"advertised_capacity":advertised,"claimed":active,
             "executing":observed.then_some(info.executing),"active_artifact_transfers":observed.then_some(info.active_artifact_transfers),
             "capacity_limitation":limitation,"pending":pending,"providers":providers}));
@@ -366,10 +370,12 @@ async fn status(#[arg(long)] state: Option<String>, #[arg(long)] json: bool, con
         let prerequisites=crate::cli_inference::profile_configured(&local,&profile,&driver);
         json!({"profile":profile,"driver":driver,"shared_allowed":approved,"local_prerequisites":prerequisites,"live_readiness":"not_inferred"})
     }).collect();
+    let total_claimed=(running && counts_complete).then_some(total_active);
+    let total_configured=config_complete.then_some(total_capacity);
     let observation=json!({"runner_version":env!("CARGO_PKG_VERSION"),"build_commit":option_env!("RUNNER_BUILD_COMMIT"),
         "daemon_running":running,"daemon_pid":pid,"uptime_seconds":uptime,"service":service,
-        "controllers":controllers,"total_claimed":if running{Some(total_active)}else{None},
-        "total_configured_capacity":total_capacity,"partial":incomplete,"host_resources":resources,
+        "controllers":controllers,"total_claimed":total_claimed,
+        "total_configured_capacity":total_configured,"partial":incomplete,"host_resources":resources,
         "integrated_profiles":inventory});
     if json {console.line(serde_json::to_string_pretty(&observation)?);}
     else {
@@ -383,11 +389,15 @@ async fn status(#[arg(long)] state: Option<String>, #[arg(long)] json: bool, con
                 field("configured_capacity"),field("effective_capacity"),field("advertised_capacity")));
             console.line(format!("  Registration: {}  Credential: {}  Heartbeat epoch: {}  Limit: {}",
                 field("registration"),field("credential_state"),field("last_heartbeat_at"),field("capacity_limitation")));
+            if !c["connection_failure"].is_null() {
+                console.line(format!("  Connection failure: {} (inspect controller configuration/logs)", c["connection_failure"]));
+            }
             console.line(format!("  Pending: {}  Active transfers: {}",field("pending"),field("active_artifact_transfers")));
             console.line(format!("  Providers: {}",field("providers")));
         }
-        console.line(format!("Total active jobs: {total_active}"));
-        console.line(format!("Total configured capacity: {total_capacity}"));
+        let active_text = if running { total_claimed.map(|n|n.to_string()).unwrap_or_else(||"unknown".into()) } else { "0".into() };
+        console.line(format!("Total active jobs: {active_text}"));
+        console.line(format!("Total configured capacity: {}",total_configured.map(|n|n.to_string()).unwrap_or_else(||"unknown".into())));
         console.line(format!("Host resources: {}",observation["host_resources"]));
         console.line("Integrated provider profiles (discovery does not grant access):");
         for profile in inventory {console.line(profile.to_string());}
@@ -912,6 +922,11 @@ async fn run_daemon(root: PathBuf, local_capacity: Option<usize>) -> Result<()> 
                     // Never log raw controller or provider errors. Other aliases
                     // continue and the next scan can reconnect this alias.
                     eprintln!("[alias:{alias}] Controller task stopped; retry on next scan.");
+                    if !draining {
+                        // Do not expose the last connected snapshot for a
+                        // supervisor task that has actually exited.
+                        let _ = store.mark_connecting(&alias);
+                    }
                 }
             }
         }
