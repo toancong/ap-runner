@@ -1458,13 +1458,14 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     async fn lease_post(&self, store:&Store, alias:&str, base:&Url, cache:&AliasSession,
         registration:&str, claim:&crate::controller_probe::PendingProbe, endpoint:&str,
-        payload:serde_json::Value) -> Result<serde_json::Value> {
+        payload:serde_json::Value,parallel_catalog:bool) -> Result<serde_json::Value> {
+        ensure!(!parallel_catalog || endpoint=="tools/catalog","parallel read negotiation requires a tool catalog");
         ensure!(matches!(endpoint,"tools/catalog" | "tools/dispatch" | "credential/resolve"), "unexpected lease endpoint");
         let session=self.alias_session(store, alias, cache, Some(registration), Some(base)).await?;
         let body=json!({"version":1,"registration_id":registration,"lease_token":claim.lease_token,
             "job_key":claim.offer["job_key"],"attempt_id":claim.offer["attempt_id"],
             "request_sha256":claim.offer["request_sha256"],"payload":payload});
-        let raw=self.post_bytes_timeout(base.join(endpoint)?,&body,Some(&session.access_token), 1024*1024,Some(Duration::from_secs(300))).await?;
+        let raw=self.post_bytes_timeout(base.join(endpoint)?,&body,Some(&session.access_token), 1024*1024,Some(Duration::from_secs(300)),parallel_catalog).await?;
         crate::controller_jobs::parse_unique(std::str::from_utf8(&raw)?)
     }
 
@@ -1473,13 +1474,14 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_inputs(&self, store:&Store, alias:&str, base:&Url, cache:&AliasSession,
         registration:&str, claim:&crate::controller_probe::PendingProbe, payload:serde_json::Value,
-        retrieved:&Path, known:&std::sync::Mutex<std::collections::HashMap<String,(String,u64)>>, initial_bytes:u64, driver:&str, native:bool) -> Result<serde_json::Value> {
+        retrieved:&Path, known:&std::sync::Mutex<std::collections::HashMap<String,(String,u64)>>, initial_bytes:u64, driver:&str, native:bool, parallel_read:bool) -> Result<serde_json::Value> {
         let is_tool=payload["method"]=="tool";
-        let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload).await?;
+        let response=self.lease_post(store,alias,base,cache,registration,claim,"tools/dispatch",payload,false).await?;
         ensure!(response["version"]==1 && response.as_object().is_some_and(|m|m.len()==2)
             && response.get("result").is_some(),"invalid tool dispatch response");
         let mut result=response["result"].clone();
         let Some(raw)=result.get("input_artifacts") else { return Ok(result); };
+        ensure!(!parallel_read,"parallel read returned an unexpected dynamic input");
         ensure!(is_tool && result.get("outcome").is_none() && result["rejected"]!=true && result["text"].is_string(),
             "dynamic inputs require a successful granted tool result");
         let manifests:Vec<crate::artifact_transfer::Manifest>=serde_json::from_value(raw.clone())?;
@@ -1554,7 +1556,7 @@ impl Client {
                 return Ok(json!({"outcome":"failed","agent_error":"credential_resolution_denied"}));
             };
             let Ok(response)=self.lease_post(store,alias,base,cache,registration,claim,"credential/resolve",
-                json!({"credential_ref":reference,"profile":job.provider,"driver":policy.driver,"model":job.model})).await else {
+                json!({"credential_ref":reference,"profile":job.provider,"driver":policy.driver,"model":job.model}),false).await else {
                 return Ok(json!({"outcome":"failed","agent_error":"credential_resolution_denied"}));
             };
             let Ok(profile)=crate::controller_probe::resolve_lease_profile(profile,&response,reference,unix_now()?,job.timeout) else {
@@ -1565,8 +1567,8 @@ impl Client {
         let refs:Vec<String>=serde_json::from_value(request.get("tool_grant_refs").cloned().unwrap_or(json!([])))?;
         if refs.is_empty() { return crate::controller_probe::execute_api_inputs(store.state.root(),job,policy.driver,None,resolved,attachments).await; }
         let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",
-            json!({"grant_refs":refs})).await?;
-        let mut catalog=crate::bridge::GrantedCatalog::decode(&catalog,&refs)?;
+            json!({"grant_refs":refs}),false).await?;
+        let catalog=crate::bridge::GrantedCatalog::decode(&catalog,&refs)?;
         let socket_dir=crate::managed_jail::private_scratch("runner-tool-bridge-")?;
         let retrieved=socket_dir.path().join("retrieved");
         std::fs::create_dir(&retrieved)?;
@@ -1586,16 +1588,11 @@ impl Client {
         // lease supervisor. The untrusted sandbox cannot invoke arbitrary URLs.
         let work=crate::controller_probe::execute_api_inputs(store.state.root(),&job,policy.driver,Some(socket_dir.path()),resolved,attachments);
         let response={
-            let broker=catalog.serve(&listener, |payload| async move {
-                self.dispatch_tool_inputs(store,alias,base,cache,registration,claim,payload,retrieved,known,initial_bytes,policy.driver,false).await
+            let broker=catalog.serve(&listener,false, |payload,parallel_read| async move {
+                self.dispatch_tool_inputs(store,alias,base,cache,registration,claim,payload,retrieved,known,initial_bytes,policy.driver,false,parallel_read).await
             });
-            tokio::select! {
-                biased;
-                result=broker=>Ok(json!({"outcome":"approval_required","approval_ref":result?})),
-                result=work=>result,
-            }?
+            catalog.supervise(work,broker).await?
         };
-        ensure!(!catalog.tool_in_flight,"provider exited during an uncertain controller tool action");
         Ok(response)
     }
 
@@ -1605,8 +1602,8 @@ impl Client {
         job:&crate::execution::Job, policy:&crate::controller_probe::ProbePolicy<'_>,
         request:&serde_json::Value, workspace:&Path, reservation:&crate::cli_inference::SubscriptionGuard) -> Result<serde_json::Value> {
         let refs:Vec<String>=serde_json::from_value(request["tool_grant_refs"].clone())?;
-        let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",json!({"grant_refs":refs})).await?;
-        let mut catalog=crate::bridge::GrantedCatalog::decode_native(&catalog,&refs)?;
+        let catalog=self.lease_post(store,alias,base,cache,registration,claim,"tools/catalog",json!({"grant_refs":refs}),true).await?;
+        let catalog=crate::bridge::GrantedCatalog::decode_native(&catalog,&refs)?;
         let socket_dir=crate::managed_jail::private_scratch("runner-native-bridge-")?;
         let retrieved=socket_dir.path().join("retrieved");
         std::fs::create_dir(&retrieved)?;
@@ -1623,19 +1620,12 @@ impl Client {
         job.tools=catalog.definitions();
         let response={
             let work=crate::cli_agent::execute_workspace(store.state.root(),&job,policy.driver,request,workspace,Some(socket_dir.path()),reservation);
-            let broker=catalog.serve(&listener, |payload| async move {
-                self.dispatch_tool_inputs(store,alias,base,cache,registration,claim,payload,retrieved,known,initial_bytes,policy.driver,true).await
+            let broker=catalog.serve(&listener,true, |payload,parallel_read| async move {
+                self.dispatch_tool_inputs(store,alias,base,cache,registration,claim,payload,retrieved,known,initial_bytes,policy.driver,true,parallel_read).await
             });
-            tokio::select! {
-                // Poll broker first so a captured approval cannot be discarded
-                // in favor of a concurrently completed provider result.
-                biased;
-                result=broker=>Ok(json!({"outcome":"approval_required","approval_ref":result?})),
-                result=work=>result,
-            }?
+            catalog.supervise(work,broker).await?
         };
-        ensure!(!catalog.tool_in_flight,"provider exited during an uncertain controller tool action");
-        if response["outcome"]=="completed" && !catalog.catalog_seen {
+        if response["outcome"]=="completed" && !catalog.catalog_seen() {
             // A native provider that silently skipped MCP cannot claim this
             // capability. A provider invocation may have occurred, so this
             // is not an automatic retry-safe outcome.
@@ -1785,10 +1775,10 @@ impl Client {
     async fn post_bytes<T: Serialize>(
         &self, endpoint: Url, body: &T, access: Option<&str>, max_body: usize,
     ) -> Result<Vec<u8>> {
-        self.post_bytes_timeout(endpoint,body,access,max_body,None).await
+        self.post_bytes_timeout(endpoint,body,access,max_body,None,false).await
     }
     async fn post_bytes_timeout<T: Serialize>(
-        &self, endpoint: Url, body: &T, access: Option<&str>, max_body: usize, timeout:Option<Duration>,
+        &self, endpoint: Url, body: &T, access: Option<&str>, max_body: usize, timeout:Option<Duration>, parallel_catalog:bool,
     ) -> Result<Vec<u8>> {
         // Recheck every final endpoint before attaching credentials.
         validate_transport_url(&endpoint)?;
@@ -1797,6 +1787,9 @@ impl Client {
             .post(endpoint)
             .header("Accept", "application/json")
             .json(body);
+        if parallel_catalog {
+            request=request.header("X-Runner-Parallel-Read-Only","1");
+        }
         if let Some(access) = access {
             request = request.bearer_auth(access);
         }
@@ -2051,6 +2044,86 @@ mod url_tests {
     }
 
     #[tokio::test]
+    async fn parallel_native_broker_overlaps_actual_controller_http_actions() {
+        use futures_util::{stream,StreamExt};
+        use tokio::io::{AsyncReadExt,AsyncWriteExt,duplex};
+        let now=unix_now().unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=controller_url(&format!("http://{}/runner/v1/",listener.local_addr().unwrap())).unwrap();
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("state");
+        let store=Store::open(&root).unwrap();
+        let session=Session{version:1,registration_id:"registration-a".into(),credential_generation:1,
+            token_type:"Bearer".into(),access_token:"access-fixture".into(),refresh_token:"refresh-fixture".into(),
+            access_expires_at:now+600,refresh_expires_at:now+3600};
+        store.enroll("a",base.as_str(),&session).unwrap();
+        let cache=AliasSession::new(Some(session));
+        let offer=json!({"version":1,"type":"job_offer","job_key":"job","attempt_id":"attempt","request_sha256":"a".repeat(64),"request_json":"{}"});
+        let outbox=crate::controller_probe::ProbeOutbox::open(&root).unwrap();
+        outbox.save("a","registration-a",&offer,"lease-fixture",now+120).unwrap();
+        let claim=outbox.load("a","registration-a").unwrap().unwrap();
+        let retrieved=temp.path().join("retrieved");
+        std::fs::create_dir(&retrieved).unwrap();
+        let known=std::sync::Mutex::new(std::collections::HashMap::new());
+        let client=Client::new().unwrap();
+        let value=json!({"version":1,"definitions":[{"grant_ref":"grant","parallel_read_only":true,
+            "definition":{"name":"read","description":"Read","schema":{"type":"object"}}}]});
+        let catalog=crate::bridge::GrantedCatalog::decode_native(&value,&["grant".into()]).unwrap();
+        let (a,wa)=duplex(4096);let(b,wb)=duplex(4096);
+        let peers=stream::iter([Ok(a),Ok(b)]).chain(stream::pending());
+        let broker=catalog.serve_incoming(peers,true,|payload,parallel_read|{
+            let client=&client;let store=&store;let base=&base;let cache=&cache;let claim=&claim;let retrieved=&retrieved;let known=&known;
+            async move{
+                assert!(parallel_read);
+                client.dispatch_tool_inputs(store,"a",base,cache,"registration-a",claim,payload,retrieved,known,0,"codex",true,parallel_read).await
+            }
+        });
+        let worker=|socket,id|async move {
+            crate::bridge::Bridge::new("unused.sock".into()).exchange(socket,"tool",json!({"name":"read","call_id":id,"arguments":{}})).await
+        };
+        let server=async {
+            let read=||async {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let mut header=Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {let mut one=[0];socket.read_exact(&mut one).await.unwrap();header.push(one[0]);assert!(header.len()<8192);}
+                let head=String::from_utf8(header).unwrap().to_ascii_lowercase();
+                assert!(head.starts_with("post /runner/v1/tools/dispatch "));
+                assert!(head.contains("authorization: bearer access-fixture"));
+                let len=head.lines().find_map(|line|line.strip_prefix("content-length:")).unwrap().trim().parse::<usize>().unwrap();
+                let mut raw=vec![0;len];socket.read_exact(&mut raw).await.unwrap();
+                let body:Value=serde_json::from_slice(&raw).unwrap();
+                assert_eq!(body["lease_token"],"lease-fixture");
+                assert_eq!(body["registration_id"],"registration-a");
+                assert_eq!(body["payload"]["grant_ref"],"grant");
+                (socket,body["payload"]["params"]["call_id"].as_str().unwrap().to_owned())
+            };
+            // Await BOTH complete HTTP requests before replying to either:
+            // serialization of actual dispatched tools would time out here.
+            let ((mut first,id_a),(mut second,id_b))=tokio::join!(read(),read());
+            assert_ne!(id_a,id_b);
+            for (socket,id) in [(&mut first,id_a),(&mut second,id_b)]{
+                let response=json!({"version":1,"result":{"text":id}}).to_string();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
+            }
+        };
+        {
+            tokio::pin!(broker);
+            let completed=async {tokio::join!(server,worker(wa,"a"),worker(wb,"b"))};
+            tokio::time::timeout(Duration::from_secs(5),async {
+                tokio::select! {
+                    result=&mut broker=>panic!("unexpected broker outcome: {result:?}"),
+                    (_,first,second)=completed=>{
+                        assert_eq!(first.unwrap()["text"],"a");
+                        assert_eq!(second.unwrap()["text"],"b");
+                    }
+                }
+            }).await.unwrap();
+        }
+        assert!(!catalog.tool_in_flight());
+        assert!(known.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn dynamic_tool_inputs_reauthorize_cache_and_fence_denied_downloads() {
         use tokio::io::{AsyncReadExt,AsyncWriteExt};
         let now=unix_now().unwrap();
@@ -2074,7 +2147,7 @@ mod url_tests {
         let mut denied=manifest.clone();denied["path"]=json!("history/v2/image.png");
         let server_manifest=manifest.clone();
         let server=tokio::spawn(async move {
-            for (index,endpoint) in ["tools/dispatch","artifact/download","tools/dispatch","tools/dispatch","tools/dispatch","artifact/download","tools/dispatch"].into_iter().enumerate() {
+            for (index,endpoint) in ["tools/dispatch","artifact/download","tools/dispatch","tools/dispatch","tools/dispatch","artifact/download","tools/dispatch","tools/dispatch"].into_iter().enumerate() {
                 let (mut socket,_)=listener.accept().await.unwrap();
                 let mut header=Vec::new();
                 while !header.ends_with(b"\r\n\r\n") {let mut one=[0];socket.read_exact(&mut one).await.unwrap();header.push(one[0]);assert!(header.len()<16384);}
@@ -2094,7 +2167,7 @@ mod url_tests {
                     assert_eq!(body,if index==1 {server_manifest.clone()} else {denied.clone()});
                 }
                 let (status,mime,msg)=match index {
-                    0|2|6=>(200,"application/json",json!({"version":1,"result":{"text":"verified","input_artifacts":[server_manifest]}}).to_string().into_bytes()),
+                    0|2|6|7=>(200,"application/json",json!({"version":1,"result":{"text":"verified","input_artifacts":[server_manifest]}}).to_string().into_bytes()),
                     1=>(200,"image/png",content.to_vec()),
                     4=>(200,"application/json",json!({"version":1,"result":{"text":"new","input_artifacts":[denied]}}).to_string().into_bytes()),
                     _=>(403,"application/json",b"{}".to_vec()),
@@ -2108,17 +2181,21 @@ mod url_tests {
         std::fs::create_dir(&retrieved).unwrap();
         let known=std::sync::Mutex::new(std::collections::HashMap::new());
         let payload=|id:&str|json!({"method":"tool","grant_ref":"grant","params":{"name":"read","call_id":id,"arguments":{}}});
-        let native=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-0"),&retrieved,&known,0,"codex",true).await.unwrap();
+        let native=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-0"),&retrieved,&known,0,"codex",true,false).await.unwrap();
         assert!(native["text"].as_str().unwrap().contains("/workspace/retrieved/history/v1/image.png"));
         assert!(native.get("input_artifacts").is_none());
         assert_eq!(std::fs::read(retrieved.join("history/v1/image.png")).unwrap(),content);
-        let api=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-1"),&retrieved,&known,0,"openai",false).await.unwrap();
+        let api=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-1"),&retrieved,&known,0,"openai",false,false).await.unwrap();
         assert_eq!(api["input_artifacts"],json!([manifest]));
-        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-2"),&retrieved,&known,0,"openai",false).await.is_err());
-        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-3"),&retrieved,&known,0,"openai",false).await.is_err());
+        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-2"),&retrieved,&known,0,"openai",false,false).await.is_err());
+        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("call-3"),&retrieved,&known,0,"openai",false,false).await.is_err());
         assert!(!retrieved.join("history/v2/image.png").exists());
-        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("quota"),&retrieved,&known,32*1024*1024,"openai",false).await.is_err());
+        assert!(client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("quota"),&retrieved,&known,32*1024*1024,"openai",false,false).await.is_err());
         assert_eq!(known.lock().unwrap().len(),1);
+        let before=known.lock().unwrap().clone();
+        let unexpected=client.dispatch_tool_inputs(&store,"a",&base,&cache,"registration-a",&claim,payload("unexpected-parallel-input"),&retrieved,&known,0,"codex",true,true).await.unwrap_err();
+        assert!(unexpected.to_string().contains("unexpected dynamic input"));
+        assert_eq!(*known.lock().unwrap(),before);
         server.await.unwrap();
     }
 
@@ -2157,6 +2234,7 @@ mod url_tests {
                 let headers=String::from_utf8(headers).unwrap().to_ascii_lowercase();
                 assert!(headers.starts_with(&format!("post /runner/v1/{endpoint} ")));
                 assert!(headers.contains("authorization: bearer access-fixture"));
+                assert_eq!(headers.contains("x-runner-parallel-read-only: 1"),endpoint=="tools/catalog");
                 let n=headers.lines().find_map(|s|s.strip_prefix("content-length: ")).unwrap().parse::<usize>().unwrap();
                 let mut bytes=vec![0;n];socket.read_exact(&mut bytes).await.unwrap();
                 let value:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
@@ -2168,14 +2246,14 @@ mod url_tests {
             assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
         });
         let client=Client::new().unwrap();
-        let c=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"tools/catalog",json!({"grant_refs":["grant"]})).await.unwrap();
+        let c=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"tools/catalog",json!({"grant_refs":["grant"]}),true).await.unwrap();
         assert_eq!(c["version"],1);
-        let a=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"tools/dispatch",json!({"method":"tool","grant_ref":"grant","params":{"name":"change","call_id":"call","arguments":{}}})).await.unwrap();
+        let a=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"tools/dispatch",json!({"method":"tool","grant_ref":"grant","params":{"name":"change","call_id":"call","arguments":{}}}),false).await.unwrap();
         assert_eq!(a["result"]["approval_ref"],"review");
-        let key=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"credential/resolve",json!({"credential_ref":"opaque","profile":"profile","driver":"fixture","model":"model"})).await.unwrap();
+        let key=client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"credential/resolve",json!({"credential_ref":"opaque","profile":"profile","driver":"fixture","model":"model"}),false).await.unwrap();
         assert_eq!(key["key"],"synthetic-credential");
-        assert!(client.lease_post(&store,"a",&base,&cache,"another-registration",&claim,"tools/catalog",json!({})).await.is_err());
-        assert!(client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"../arbitrary",json!({})).await.is_err());
+        assert!(client.lease_post(&store,"a",&base,&cache,"another-registration",&claim,"tools/catalog",json!({}),true).await.is_err());
+        assert!(client.lease_post(&store,"a",&base,&cache,"registration-a",&claim,"../arbitrary",json!({}),false).await.is_err());
         server.await.unwrap();
         for path in std::fs::read_dir(&root).unwrap().flatten() {
             if path.path().is_file() {

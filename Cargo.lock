@@ -129,6 +129,7 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "fs2",
+ "futures-util",
  "laravel-ai",
  "laravel-rust",
  "libc",
