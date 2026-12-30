@@ -509,6 +509,44 @@ class IntegrationTest(unittest.TestCase):
                     self.assertEqual(json.loads(network.read_text()), {'mode': 'public_internet'})
                     setup.integrate_cli(*args)
                     self.assertEqual(json.loads(network.read_text()), {'mode': 'public_internet'})
+                codex = ('codex', 'codex', binary, 'codex-cli 0.180.0', user)
+                helper = root / 'codex-code-mode-host'
+                jail, network = setup.paths('codex')
+                legacy, route = jail.read_bytes(), network.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'codex-code-mode-host'):
+                    setup.integrate_cli(*codex, revalidate=True)
+                helper.write_bytes(b'#!/bin/sh')
+                helper.chmod(0o755)
+                with self.assertRaises(ValueError):
+                    setup.integrate_cli(*codex, revalidate=True)
+                helper.write_bytes(b'\x7fELFhost')
+                jail.write_bytes(legacy + b'# custom\n')
+                with self.assertRaisesRegex(ValueError, 'operator jail policy preserved'):
+                    setup.integrate_cli(*codex, revalidate=True)
+                self.assertEqual(jail.read_bytes(), legacy + b'# custom\n')
+                jail.write_bytes(legacy)
+                setup.integrate_cli(*codex, revalidate=True)
+                setup.integrate_cli(*codex)
+                target = root / 'providers/codex' / helper.name
+                self.assertEqual(target.read_bytes(), helper.read_bytes())
+                self.assertEqual(jail.read_bytes(), legacy + (
+                    f'mount {{ src: "{target}" dst: "/usr/local/bin/{helper.name}" is_bind: true rw: false nosuid: true nodev: true }}\n').encode())
+                self.assertEqual(network.read_bytes(), route)
+                self.assertEqual((target.parent / 'account/session').read_text(), 'synthetic')
+                upgraded = jail.read_bytes()
+                jail.write_bytes(legacy)
+                limits = {'address_space_mib': 16384}
+                with self.assertRaisesRegex(ValueError, 'operator jail policy preserved'):
+                    setup.integrate_cli(*codex, jail_limits=limits)
+                setup.integrate_cli(*codex, revalidate=True, jail_limits=limits)
+                self.assertEqual(jail.read_bytes(), upgraded.replace(b'rlimit_as: 8192', b'rlimit_as: 16384'))
+                jail.write_bytes(upgraded)
+                helper.write_bytes(b'\x7fELFnew')
+                with self.assertRaisesRegex(ValueError, 'revalidate'):
+                    setup.integrate_cli(*codex)
+                self.assertEqual(target.read_bytes(), b'\x7fELFhost')
+                setup.integrate_cli(*codex, revalidate=True)
+                self.assertEqual(target.read_bytes(), helper.read_bytes())
                 binary.write_bytes(b'\x7fELFchanged')
                 with self.assertRaisesRegex(ValueError, 'binary changed'):
                     setup.integrate_cli(*args)

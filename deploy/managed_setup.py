@@ -797,12 +797,7 @@ def tool_domain(value):
     return value.lower()
 
 
-def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False, revalidate=False, tool_domains=(), jail_limits=None):
-    """Stage only an operator-installed executable; preserve account and policies."""
-    if driver not in ('codex', 'agy', 'claude') or not version or not re.fullmatch(
-            r'[A-Za-z0-9. ()_+-]{1,128}', version):
-        raise ValueError('supply --cli and the exact locally observed --cli-version')
-    binary = resolve_cli(driver, binary)
+def read_cli_elf(binary):
     with os.fdopen(os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
         info = os.fstat(src.fileno())
         if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or info.st_mode & 0o6002:
@@ -810,6 +805,16 @@ def integrate_cli(profile, driver, binary, version, user, *, allow_internet=Fals
         data = src.read(512 * 1024 * 1024 + 1)
     if not data.startswith(b'\x7fELF') or len(data) > 512 * 1024 * 1024:
         raise ValueError('select a bounded native executable from the official vendor installation')
+    return data
+
+
+def integrate_cli(profile, driver, binary, version, user, *, allow_internet=False, revalidate=False, tool_domains=(), jail_limits=None):
+    """Stage only an operator-installed executable; preserve account and policies."""
+    if driver not in ('codex', 'agy', 'claude') or not version or not re.fullmatch(
+            r'[A-Za-z0-9. ()_+-]{1,128}', version):
+        raise ValueError('supply --cli and the exact locally observed --cli-version')
+    binary = resolve_cli(driver, binary)
+    data = read_cli_elf(binary)
     stage = RUNTIME / 'providers' / profile
     trusted_dir(stage, create=True)
     image = RUNTIME / 'rootfs'
@@ -826,6 +831,17 @@ def integrate_cli(profile, driver, binary, version, user, *, allow_internet=Fals
     # Previously configured gateway layouts keep their ephemeral home. New
     # direct profiles have an independent managed account, never a host home.
     home = previous['home'] if previous else '/home/provider'
+    helper_data = None
+    if driver == 'codex' and home == '/home/provider' and version == 'codex-cli 0.180.0':
+        helper = stage / 'codex-code-mode-host'
+        try:
+            helper_data = read_cli_elf(binary.with_name(helper.name))
+        except OSError as exc:
+            raise ValueError('install codex-code-mode-host alongside the Codex executable') from exc
+        if os.path.lexists(helper):
+            trusted_file(helper, executable=True)
+            if not revalidate and helper.read_bytes() != helper_data:
+                raise ValueError('Codex helper changed; drain jobs and use --revalidate')
     fields = dict(previous or {}, driver=driver, executable=executable, home=home, version=version)
     if tool_domains:
         domains = list(dict.fromkeys(map(tool_domain, tool_domains)))
@@ -892,10 +908,21 @@ def integrate_cli(profile, driver, binary, version, user, *, allow_internet=Fals
     policy = jail_policy(user.pw_uid, user.pw_gid, limits=jail_limits).replace(b'mount_proc: true', b'mount_proc: false')
     policy += b'mount { dst: "/proc" fstype: "proc" rw: true nosuid: true nodev: true }\n'
     policy += mounts.encode()
+    legacy_policy = policy
+    if helper_data is not None:
+        policy += f'mount {{ src: "{helper}" dst: "/usr/local/bin/{helper.name}" is_bind: true rw: false nosuid: true nodev: true }}\n'.encode()
     jail, network = paths(profile)
+    upgrade = False
     if os.path.lexists(jail):
         trusted_file(jail)
-        if jail.read_bytes() != policy:
+        existing = jail.read_bytes()
+        # Only migrate the exact generated pre-helper policy under the idle lock.
+        if revalidate and helper_data is not None:
+            upgrade = existing == legacy_policy
+            if jail_limits == {'address_space_mib': 16384}:
+                # Explicit opt-in for V8 on the old stock 8 GiB profile only.
+                upgrade |= existing == legacy_policy.replace(b'rlimit_as: 16384\n', b'rlimit_as: 8192\n')
+        if existing != policy and not upgrade:
             raise ValueError('existing operator jail policy preserved; review the profile manually before integration')
     # Updating the executable and version is atomic per file. A crash between
     # the two leaves a version mismatch, rejected by Doctor and job preflight.
@@ -903,7 +930,16 @@ def integrate_cli(profile, driver, binary, version, user, *, allow_internet=Fals
         update_managed_file(staged, data, 0o755)
     else:
         install_new(staged, data, 0o755)
-    install_new(jail, policy, 0o644)
+    if helper_data is not None:
+        install_new(image / 'usr/local/bin' / helper.name, b'', 0o644)
+        if revalidate and os.path.lexists(helper):
+            update_managed_file(helper, helper_data, 0o755)
+        else:
+            install_new(helper, helper_data, 0o755)
+    if upgrade:
+        update_managed_file(jail, policy, 0o644)
+    else:
+        install_new(jail, policy, 0o644)
     install_new(network, PUBLIC_INTERNET if allow_internet else OFFLINE, 0o644)
     if allow_internet and network.read_bytes() != PUBLIC_INTERNET:
         print(f'Existing network policy preserved: {network}. Review it before enabling public web access.')
