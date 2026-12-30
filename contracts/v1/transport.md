@@ -216,6 +216,31 @@ revalidates authorization before execution. Approval response stops the
 supervised provider and returns the exact approval receipt, never a fake
 completed result. A silently skipped MCP server is not execution readiness.
 
+A Runner may opt in to bounded native read overlap by supplying
+`X-Runner-Parallel-Read-Only: 1` on the existing tools/catalog request.
+This is compatibility negotiation only, not an authorization claim. A
+controller that supports it may return `parallel_read_only: true` alongside
+an individual granted definition for a native CLI attempt, only if the
+controller independently establishes that the grant is safe to execute
+concurrently, performs no mutation and cannot publish dynamic input
+artifacts. Absence (including older controllers) means false. Older Runners
+do not send the header and must receive the unchanged strict catalog shape.
+The Runner publishes MCP readOnlyHint only from these authoritative flags;
+model/agent-supplied hints cannot expand eligibility.
+
+For each native attempt at most two independently admitted eligible read
+calls may overlap. All other calls use exclusive admission, including
+unknown/unproved tools, mutating tools and any dynamic artifact retrieval;
+dependent calls still await their prerequisites in the native harness.
+Every request retains its original call ID, lease correlation, current
+controller authorization and individual result. Approval or an uncertain
+response stops further admission; admitted reads are drained before
+returning an authoritative approval pause. Cancellation/fencing drops the
+attempt, and unresolved dispatched calls must never yield a successful
+terminal receipt. Unexpected dynamic-input artifacts from a parallel read
+are rejected before any file staging or publication. The managed API
+inference SDK path remains sequential.
+
 Renewable API, restricted CLI and native workspace jobs can return bounded
 text. The CLI continues to use its JSON result mechanism with one text field;
 the Runner unwraps it for a text receipt. The legacy short registration
